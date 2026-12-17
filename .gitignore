@@ -1,0 +1,10 @@
+target/
+**/*.rs.bk
+*.pdb
+*.log
+diagnostics/
+state/
+config/
+.DS_Store
+Thumbs.db
+dist/
