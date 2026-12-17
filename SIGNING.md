@@ -10,7 +10,6 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 
 - Only release binaries built transparently from this public repository (`Eureka-o/MagicDeck`) on **GitHub-hosted Actions runners** (`.github/workflows/build.yml`) are eligible for signing:
   - `MagicDeck.exe`
-  - `MagicDeck-Setup-win-x64.exe`
 - Every signed production release requires manual approval by a project maintainer before publishing.
 - Signed builds do not bundle closed-source vendor binaries or telemetry modules. System configuration changes (BIOS/WMI settings, fan curves, OEM service compatibility mode) are opt-in or clearly documented, and a full uninstaller is provided (`--uninstall` / Windows Apps & Features).
 

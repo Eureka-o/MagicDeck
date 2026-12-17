@@ -86,8 +86,8 @@ Built as a single standalone native binary without .NET, Electron, or WebView2 r
 ## Installation & Usage
 
 ### Download & Run
-1. Grab `MagicDeck-Setup-win-x64.exe` (installer) or `MagicDeck.exe` (standalone executable) from [Releases](https://github.com/Eureka-o/MagicDeck/releases), and verify against `SHA256SUMS.txt` if desired.
-2. Administrator privileges are required for ACPI WMI / BIOS hardware controls and system maintenance tasks.
+1. Download the standalone `MagicDeck.exe` from [Releases](https://github.com/Eureka-o/MagicDeck/releases) and verify it against `SHA256SUMS.txt` if desired.
+2. `MagicDeck.exe` includes a built-in native self-installer, updater, and uninstaller (matching H-Super's setup options): run it directly with administrator privileges to deploy into `%ProgramFiles%\MagicDeck` and start silently in the tray without any separate installer wrapper.
 
 ### CLI Flags
 
@@ -104,17 +104,14 @@ Built as a single standalone native binary without .NET, Electron, or WebView2 r
 
 ## Building from Source
 
-Requirements: Windows 10/11 x64, Rust toolchain (`2021` edition), and optionally [NSIS](https://nsis.sourceforge.io/) for building the setup executable.
+Requirements: Windows 10/11 x64 and Rust toolchain (`2021` edition).
 
 ```powershell
 # Run unit tests
 cargo test
 
-# Build release binary
+# Build standalone release binary (target\release\MagicDeck.exe)
 cargo build --release
-
-# Build NSIS installer (requires staging release artifacts and NSIS)
-makensis /V2 installer\MagicDeck.nsi
 ```
 
 ---

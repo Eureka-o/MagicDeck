@@ -87,8 +87,8 @@
 ## 安装与使用
 
 ### 安装与运行
-1. 从 [Releases](https://github.com/Eureka-o/MagicDeck/releases) 下载 `MagicDeck-Setup-win-x64.exe`（安装版）或 `MagicDeck.exe`（独立可执行文件），可配合 `SHA256SUMS.txt` 校验文件完整性。
-2. 由于访问 BIOS WMI、硬件功耗控制与系统维护功能，程序需要管理员权限运行；安装后会部署到 `%ProgramFiles%\MagicDeck` 并支持开机静默驻留托盘。
+1. 从 [Releases](https://github.com/Eureka-o/MagicDeck/releases) 下载单文件 `MagicDeck.exe`（可配合 `SHA256SUMS.txt` 校验完整性）。
+2. `MagicDeck.exe` 内置原生自安装、升级与卸载向导（与 H-Super 选项一致）：直接运行即可将程序部署至 `%ProgramFiles%\MagicDeck`、配置开机自启并在托盘静默驻留（无需额外安装包）。
 
 ### 常用命令行参数
 
@@ -105,17 +105,14 @@
 
 ## 从源码构建
 
-环境要求：Windows 10/11 x64、Rust 工具链（`2021` edition）；若需生成安装程序另需 [NSIS](https://nsis.sourceforge.io/)。
+环境要求：Windows 10/11 x64、Rust 工具链（`2021` edition）。
 
 ```powershell
 # 运行单元测试
 cargo test
 
-# 编译 Release 单文件
+# 编译 Release 单文件（target\release\MagicDeck.exe）
 cargo build --release
-
-# 打包 NSIS 安装器（需提前准备发布目录并安装 NSIS）
-makensis /V2 installer\MagicDeck.nsi
 ```
 
 ---
