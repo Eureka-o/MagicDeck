@@ -124,12 +124,80 @@ fn step_brightness(up: bool) {
     let _ = crate::native::wmi::step_display_brightness(delta);
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+struct TouchpadListenerGroup {
+    stop_flag: Arc<AtomicBool>,
+    stop_event: isize,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+static TOUCHPAD_LISTENERS: Mutex<Option<TouchpadListenerGroup>> = Mutex::new(None);
+
+pub fn any_gesture_enabled() -> bool {
+    registry::read_hkcu_flag(H_SUPER_KEY, "Touchpad.Edge.Brightness").unwrap_or(true)
+        || registry::read_hkcu_flag(H_SUPER_KEY, "Touchpad.Edge.Volume").unwrap_or(true)
+        || registry::read_hkcu_flag(H_SUPER_KEY, "Touchpad.KnuckleScreenshot").unwrap_or(false)
+}
+
+pub fn stop_event_listeners() {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::SetEvent;
+
+    let group = TOUCHPAD_LISTENERS.lock().ok().and_then(|mut g| g.take());
+    let Some(mut grp) = group else {
+        return;
+    };
+    grp.stop_flag.store(true, Ordering::SeqCst);
+    if grp.stop_event != 0 {
+        unsafe {
+            let _ = SetEvent(HANDLE(grp.stop_event as *mut _));
+        }
+    }
+    for t in grp.threads.drain(..) {
+        let _ = t.join();
+    }
+    if grp.stop_event != 0 {
+        unsafe {
+            let _ = CloseHandle(HANDLE(grp.stop_event as *mut _));
+        }
+    }
+}
+
+pub fn sync_event_listeners() {
+    if any_gesture_enabled() {
+        start_event_listeners();
+    } else {
+        stop_event_listeners();
+    }
+}
+
 /// Starts background HID event readers for left-edge brightness swipe (`0x03`),
 /// right-edge volume swipe (`0x04`), and knuckle double-tap screenshot (`0x06`).
+/// Only runs when at least one gesture is enabled and a matching HID device exists.
 /// Automatically re-opens the HID handle if sleep/driver restart closes it.
 pub fn start_event_listeners() {
-    use std::io::Read;
     use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::Storage::FileSystem::{ReadFile, FILE_FLAG_OVERLAPPED};
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows::Win32::System::Threading::{
+        CreateEventW, ResetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+    };
+
+    if !any_gesture_enabled() {
+        return;
+    }
+
+    let mut slot = match TOUCHPAD_LISTENERS.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if slot.is_some() {
+        return;
+    }
 
     let count = win32::list_hid_devices()
         .into_iter()
@@ -139,71 +207,178 @@ pub fn start_event_listeners() {
         return;
     }
 
-    for idx in 0..count {
-        std::thread::spawn(move || loop {
-            let sources: Vec<HidDevice> = win32::list_hid_devices()
-                .into_iter()
-                .filter(|d| is_model(d) && d.usage_page >= VENDOR_PAGE)
-                .collect();
-            let Some(src) = sources.into_iter().nth(idx) else {
-                std::thread::sleep(std::time::Duration::from_secs(3));
-                continue;
-            };
-            let Ok(mut file) = std::fs::OpenOptions::new()
-                .read(true)
-                .share_mode(3)
-                .open(&src.path)
-            else {
-                std::thread::sleep(std::time::Duration::from_secs(3));
-                continue;
-            };
-            let size = usize::from(src.input_report_len.max(64));
-            let mut buf = vec![0u8; size];
-            let mut last_bright_step = std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_secs(1))
-                .unwrap_or_else(std::time::Instant::now);
-            let mut last_vol_step = last_bright_step;
+    let Ok(stop_ev) = (unsafe { CreateEventW(None, true, false, None) }) else {
+        return;
+    };
+    let stop_raw = stop_ev.0 as isize;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let mut threads = Vec::with_capacity(count);
 
-            while let Ok(n) = file.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                if n < 3 || buf[0] != REPORT_ID {
-                    continue;
-                }
-                match buf[1] {
-                    0x03 if (buf[2] == 1 || buf[2] == 2) => {
-                        if registry::read_hkcu_flag(H_SUPER_KEY, "Touchpad.Edge.Brightness")
-                            .unwrap_or(true)
-                            && last_bright_step.elapsed().as_millis() >= 150
-                        {
-                            last_bright_step = std::time::Instant::now();
-                            step_brightness(buf[2] == 1);
-                        }
-                    }
-                    0x04 if (buf[2] == 1 || buf[2] == 2) => {
-                        if registry::read_hkcu_flag(H_SUPER_KEY, "Touchpad.Edge.Volume")
-                            .unwrap_or(true)
-                            && last_vol_step.elapsed().as_millis() >= 150
-                        {
-                            last_vol_step = std::time::Instant::now();
-                            win32::tap_key(if buf[2] == 1 { 0xAF } else { 0xAE });
-                        }
-                    }
-                    0x06 => {
-                        if registry::read_hkcu_flag(H_SUPER_KEY, "Touchpad.KnuckleScreenshot")
-                            .unwrap_or(false)
-                        {
-                            let _ = win32::open_shell_target("ms-screenclip:");
-                        }
-                    }
-                    _ => {}
+    struct EvGuard(HANDLE);
+    impl Drop for EvGuard {
+        fn drop(&mut self) {
+            if !self.0 .0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
                 }
             }
-            // Wait briefly after sleep or HID disconnect before re-opening handle
-            std::thread::sleep(std::time::Duration::from_secs(2));
-        });
+        }
     }
+
+    for idx in 0..count {
+        let stop_t = Arc::clone(&stop_flag);
+
+        let spawned = std::thread::Builder::new()
+            .name(format!("md-touchpad-{idx}"))
+            .spawn(move || {
+                let Ok(io_ev) = (unsafe { CreateEventW(None, true, false, None) }) else {
+                    return;
+                };
+                let _io_guard = EvGuard(io_ev);
+                let stop_handle = HANDLE(stop_raw as *mut _);
+                let wait_handles = [stop_handle, io_ev];
+
+                while !stop_t.load(Ordering::SeqCst) {
+                    let sources: Vec<HidDevice> = win32::list_hid_devices()
+                        .into_iter()
+                        .filter(|d| is_model(d) && d.usage_page >= VENDOR_PAGE)
+                        .collect();
+                    let Some(src) = sources.into_iter().nth(idx) else {
+                        if unsafe { WaitForSingleObject(stop_handle, 3000) }.0 == WAIT_OBJECT_0.0 {
+                            break;
+                        }
+                        continue;
+                    };
+                    let Ok(file) = std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(3)
+                        .custom_flags(FILE_FLAG_OVERLAPPED.0)
+                        .open(&src.path)
+                    else {
+                        if unsafe { WaitForSingleObject(stop_handle, 3000) }.0 == WAIT_OBJECT_0.0 {
+                            break;
+                        }
+                        continue;
+                    };
+
+                    let fhandle = HANDLE(file.as_raw_handle() as *mut _);
+                    let size = usize::from(src.input_report_len.max(64));
+                    let mut buf = vec![0u8; size];
+                    let mut last_bright_step = std::time::Instant::now()
+                        .checked_sub(std::time::Duration::from_secs(1))
+                        .unwrap_or_else(std::time::Instant::now);
+                    let mut last_vol_step = last_bright_step;
+
+                    while !stop_t.load(Ordering::SeqCst) {
+                        unsafe {
+                            let _ = ResetEvent(io_ev);
+                        }
+                        let mut ov = OVERLAPPED::default();
+                        ov.hEvent = io_ev;
+                        let mut bytes_read = 0u32;
+                        let read_res = unsafe {
+                            ReadFile(fhandle, Some(&mut buf), Some(&mut bytes_read), Some(&mut ov))
+                        };
+                        let n = match read_res {
+                            Ok(()) => bytes_read as usize,
+                            Err(e) if e.code() == ERROR_IO_PENDING.into() => {
+                                let wait =
+                                    unsafe { WaitForMultipleObjects(&wait_handles, false, INFINITE) };
+                                if wait.0 == WAIT_OBJECT_0.0 {
+                                    unsafe {
+                                        let _ = CancelIoEx(fhandle, Some(&ov));
+                                        let mut dummy = 0u32;
+                                        let _ = GetOverlappedResult(fhandle, &ov, &mut dummy, true);
+                                    }
+                                    break;
+                                }
+                                if wait.0 != WAIT_OBJECT_0.0 + 1 {
+                                    unsafe {
+                                        let _ = CancelIoEx(fhandle, Some(&ov));
+                                        let mut dummy = 0u32;
+                                        let _ = GetOverlappedResult(fhandle, &ov, &mut dummy, true);
+                                    }
+                                    break;
+                                }
+                                let mut transferred = 0u32;
+                                if unsafe {
+                                    GetOverlappedResult(fhandle, &ov, &mut transferred, false)
+                                }
+                                .is_err()
+                                {
+                                    break;
+                                }
+                                transferred as usize
+                            }
+                            Err(_) => break,
+                        };
+                        if stop_t.load(Ordering::SeqCst) || n == 0 {
+                            break;
+                        }
+                        if n < 3 || buf[0] != REPORT_ID {
+                            continue;
+                        }
+                        match buf[1] {
+                            0x03 if (buf[2] == 1 || buf[2] == 2) => {
+                                if registry::read_hkcu_flag(H_SUPER_KEY, "Touchpad.Edge.Brightness")
+                                    .unwrap_or(true)
+                                    && last_bright_step.elapsed().as_millis() >= 150
+                                {
+                                    last_bright_step = std::time::Instant::now();
+                                    step_brightness(buf[2] == 1);
+                                }
+                            }
+                            0x04 if (buf[2] == 1 || buf[2] == 2) => {
+                                if registry::read_hkcu_flag(H_SUPER_KEY, "Touchpad.Edge.Volume")
+                                    .unwrap_or(true)
+                                    && last_vol_step.elapsed().as_millis() >= 150
+                                {
+                                    last_vol_step = std::time::Instant::now();
+                                    win32::tap_key(if buf[2] == 1 { 0xAF } else { 0xAE });
+                                }
+                            }
+                            0x06 => {
+                                if registry::read_hkcu_flag(
+                                    H_SUPER_KEY,
+                                    "Touchpad.KnuckleScreenshot",
+                                )
+                                .unwrap_or(false)
+                                {
+                                    let _ = win32::open_shell_target("ms-screenclip:");
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    drop(file);
+
+                    if stop_t.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    // Wait briefly after sleep or HID disconnect before re-opening handle
+                    if unsafe { WaitForSingleObject(stop_handle, 2000) }.0 == WAIT_OBJECT_0.0 {
+                        break;
+                    }
+                }
+            });
+        if let Ok(t) = spawned {
+            threads.push(t);
+        }
+    }
+
+    if threads.is_empty() {
+        unsafe {
+            let _ = CloseHandle(stop_ev);
+        }
+        return;
+    }
+
+    *slot = Some(TouchpadListenerGroup {
+        stop_flag,
+        stop_event: stop_raw,
+        threads,
+    });
 }
 
 #[cfg(test)]

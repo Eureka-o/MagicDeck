@@ -2,10 +2,17 @@ use crate::features::{charge_limit, keyboard_light, performance_mode};
 use crate::hardware::{bios, specs};
 use crate::native::win32;
 use serde::Serialize;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const MAX_PLAUSIBLE_RPM: u16 = 8000;
 const CPU_ZONE: u8 = 0x00;
 const BATTERY_ZONE: u8 = 0x0E;
+const SENSOR_CACHE_TTL: Duration = Duration::from_millis(1200);
+
+static SENSOR_CACHE: Mutex<Option<(SensorSnapshot, Instant)>> = Mutex::new(None);
+static LAST_LIGHT_WRITTEN: Mutex<Option<String>> = Mutex::new(None);
+static LAST_CHARGE_WRITTEN: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -94,6 +101,13 @@ pub fn resolve_dgpu_telemetry(
 }
 
 pub fn read_all() -> SensorSnapshot {
+    if let Ok(g) = SENSOR_CACHE.lock() {
+        if let Some((ref snap, at)) = *g {
+            if at.elapsed() < SENSOR_CACHE_TTL {
+                return snap.clone();
+            }
+        }
+    }
     let elevated = win32::is_elevated();
     let dgpu_state = win32::read_dgpu_power_state();
     let dgpu_power_state = dgpu_state.as_str().to_string();
@@ -122,7 +136,7 @@ pub fn read_all() -> SensorSnapshot {
         None => (None, 0.0, 0.0),
     };
     if !elevated {
-        return SensorSnapshot {
+        let snap = SensorSnapshot {
             elevated,
             cpu_load_pct,
             gpu_temp_c,
@@ -135,6 +149,10 @@ pub fn read_all() -> SensorSnapshot {
             mem_total_gb,
             ..Default::default()
         };
+        if let Ok(mut g) = SENSOR_CACHE.lock() {
+            *g = Some((snap.clone(), Instant::now()));
+        }
+        return snap;
     }
 
     let (fan1_rpm, fan1_target_rpm) = read_fan(0);
@@ -144,11 +162,20 @@ pub fn read_all() -> SensorSnapshot {
     let perf = performance_mode::sync_from_bios();
 
     if let Some(ref l) = light {
-        let _ = crate::native::registry::write_hkcu_string(
-            crate::native::registry::H_SUPER_KEY,
-            "Light.Current",
-            Some(l),
-        );
+        let changed = LAST_LIGHT_WRITTEN
+            .lock()
+            .ok()
+            .is_some_and(|prev| prev.as_deref() != Some(l.as_str()));
+        if changed {
+            let _ = crate::native::registry::write_hkcu_string(
+                crate::native::registry::H_SUPER_KEY,
+                "Light.Current",
+                Some(l),
+            );
+            if let Ok(mut prev) = LAST_LIGHT_WRITTEN.lock() {
+                *prev = Some(l.clone());
+            }
+        }
     }
     if let (Some(s), Some(e)) = (charge_start, charge_end) {
         let label = charge_limit::from_range(s, e)
@@ -159,15 +186,24 @@ pub fn read_all() -> SensorSnapshot {
                     .map(|(cs, ce)| format!("Custom:{cs}-{ce}"))
             });
         if let Some(val) = label {
-            let _ = crate::native::registry::write_hkcu_string(
-                crate::native::registry::H_SUPER_KEY,
-                "Charge.Current",
-                Some(&val),
-            );
+            let changed = LAST_CHARGE_WRITTEN
+                .lock()
+                .ok()
+                .is_some_and(|prev| prev.as_deref() != Some(val.as_str()));
+            if changed {
+                let _ = crate::native::registry::write_hkcu_string(
+                    crate::native::registry::H_SUPER_KEY,
+                    "Charge.Current",
+                    Some(&val),
+                );
+                if let Ok(mut prev) = LAST_CHARGE_WRITTEN.lock() {
+                    *prev = Some(val);
+                }
+            }
         }
     }
 
-    SensorSnapshot {
+    let snap = SensorSnapshot {
         elevated,
         fan1_rpm,
         fan2_rpm,
@@ -189,7 +225,11 @@ pub fn read_all() -> SensorSnapshot {
         charge_end,
         performance_mode: perf,
         charger_watts: read_charger_watts(),
+    };
+    if let Ok(mut g) = SENSOR_CACHE.lock() {
+        *g = Some((snap.clone(), Instant::now()));
     }
+    snap
 }
 
 #[cfg(test)]

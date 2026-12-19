@@ -121,6 +121,70 @@ fn persist_user_state(name: &str, value: &str) {
                 let _ = registry::write_hkcu_flag(H_SUPER_KEY, "Power.Unlock", Some(en));
             }
         }
+        "gpu-oc" => {
+            if let Some((c_s, m_s)) = value.split_once(',') {
+                if let (Ok(core), Ok(mem)) = (c_s.parse::<i32>(), m_s.parse::<i32>()) {
+                    let c = core.clamp(
+                        crate::features::gpu_oc::CORE_MIN_MHZ,
+                        crate::features::gpu_oc::CORE_MAX_MHZ,
+                    );
+                    let m = mem.clamp(
+                        crate::features::gpu_oc::MEM_MIN_MHZ,
+                        crate::features::gpu_oc::MEM_MAX_MHZ,
+                    );
+                    let _ = registry::write_hkcu_dword(H_SUPER_KEY, "GpuOc.CoreMhz", Some(c as u32));
+                    let _ = registry::write_hkcu_dword(H_SUPER_KEY, "GpuOc.MemMhz", Some(m as u32));
+                }
+            }
+        }
+        "gpu-power" => {
+            let parts: Vec<&str> = value.split(',').collect();
+            if parts.len() == 3 {
+                if let (Ok(tgp), Ok(temp), Ok(cpu)) = (
+                    parts[0].parse::<u32>(),
+                    parts[1].parse::<u32>(),
+                    parts[2].parse::<u32>(),
+                ) {
+                    let _ = registry::write_hkcu_dword(
+                        H_SUPER_KEY,
+                        "GpuOc.MaxTgpW",
+                        Some(tgp.clamp(
+                            crate::features::gpu_oc::TGP_MIN_W,
+                            crate::features::gpu_oc::TGP_MAX_W,
+                        )),
+                    );
+                    let _ = registry::write_hkcu_dword(
+                        H_SUPER_KEY,
+                        "GpuOc.MaxTempC",
+                        Some(temp.clamp(
+                            crate::features::gpu_oc::TEMP_MIN_C,
+                            crate::features::gpu_oc::TEMP_MAX_C,
+                        )),
+                    );
+                    let _ = registry::write_hkcu_dword(
+                        H_SUPER_KEY,
+                        "GpuOc.CpuWattW",
+                        Some(cpu.clamp(
+                            crate::features::gpu_oc::CPU_MIN_W,
+                            crate::features::gpu_oc::CPU_MAX_W,
+                        )),
+                    );
+                }
+            }
+        }
+        "nv-fps-limit" => {
+            if let Ok(fps) = value.parse::<u32>() {
+                let _ = registry::write_hkcu_dword(
+                    H_SUPER_KEY,
+                    "GpuOc.FpsLimit",
+                    Some(crate::features::gpu_oc::clamp_fps_limit(fps)),
+                );
+            }
+        }
+        "nv-power-mode" => {
+            let (canonical, _) = crate::features::gpu_oc::canonical_nv_power_mode(value);
+            let _ = registry::write_hkcu_string(H_SUPER_KEY, "GpuOc.NvPowerMode", Some(canonical));
+        }
         _ => {}
     }
 }

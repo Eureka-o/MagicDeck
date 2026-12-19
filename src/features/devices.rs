@@ -461,11 +461,11 @@ fn query_wifi_enabled_native() -> Option<bool> {
     type FreeMibTableFn = unsafe extern "system" fn(*mut u8);
 
     unsafe {
-        let hmod = LoadLibraryW(windows::core::w!("iphlpapi.dll")).ok()?;
+        let lib = win32::LibGuard(LoadLibraryW(windows::core::w!("iphlpapi.dll")).ok()?);
         let get_tbl: GetIfTable2Fn =
-            std::mem::transmute(GetProcAddress(hmod, windows::core::s!("GetIfTable2"))?);
+            std::mem::transmute(GetProcAddress(lib.as_raw(), windows::core::s!("GetIfTable2"))?);
         let free_tbl: FreeMibTableFn =
-            std::mem::transmute(GetProcAddress(hmod, windows::core::s!("FreeMibTable"))?);
+            std::mem::transmute(GetProcAddress(lib.as_raw(), windows::core::s!("FreeMibTable"))?);
 
         let mut tbl: *mut u8 = std::ptr::null_mut();
         if get_tbl(&mut tbl) != 0 || tbl.is_null() {

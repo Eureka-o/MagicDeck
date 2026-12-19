@@ -137,6 +137,9 @@ fn main() {
         if first == "--self-test" {
             std::process::exit(maintenance::self_test::run());
         }
+        if first == "--apply-startup" {
+            std::process::exit(reactor::run_apply_startup_cli());
+        }
         if first == "--reconcile-autostart" {
             let is_fresh = args.get(1).is_some_and(|a| a == "fresh");
             match maintenance::autostart::reconcile_on_install(is_fresh) {

@@ -45,6 +45,7 @@ const HUAWEI_REFRESH_TOGGLE: u32 = 0x2C0; // 704 (REFR_ID_RATE_CHANGE in Huawei 
 static DEBOUNCE: OnceLock<Mutex<std::collections::HashMap<u32, Instant>>> = OnceLock::new();
 static OPEN_MAIN: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 static STATE_CHANGED: OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+static BIOS_WATCHER: Mutex<Option<wmi::OemWmiWatcher>> = Mutex::new(None);
 
 fn should_handle(code: u32, min_ms: u64) -> bool {
     let map = DEBOUNCE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
@@ -136,12 +137,61 @@ fn show_perf_fail_osd() {
     );
 }
 
+pub fn should_listen_bios_keys() -> bool {
+    crate::features::pc_manager_compat::read_mode() != "yield"
+}
+
+pub fn stop_bios_key_listener(wait_timeout: Option<Duration>) {
+    let watcher = BIOS_WATCHER.lock().ok().and_then(|mut g| g.take());
+    if let Some(w) = watcher {
+        if let Some(timeout) = wait_timeout {
+            w.stop_and_wait(timeout);
+        } else {
+            w.request_stop();
+        }
+    }
+}
+
+pub fn sync_bios_key_listener() {
+    if !should_listen_bios_keys() {
+        stop_bios_key_listener(None);
+        return;
+    }
+    let Some(cb) = STATE_CHANGED.get().cloned() else {
+        return;
+    };
+    let mut guard = match BIOS_WATCHER.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if guard.is_some() {
+        return;
+    }
+    *guard = Some(spawn_bios_key_listener(cb));
+}
+
 pub fn start_bios_key_listener<F>(on_state_change: F)
 where
     F: Fn() + Send + Sync + 'static,
 {
     let cb = std::sync::Arc::new(on_state_change);
     let _ = STATE_CHANGED.set(cb.clone());
+    if !should_listen_bios_keys() {
+        stop_bios_key_listener(None);
+        return;
+    }
+    let mut guard = match BIOS_WATCHER.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if guard.is_some() {
+        return;
+    }
+    let use_cb = STATE_CHANGED.get().cloned().unwrap_or(cb);
+    *guard = Some(spawn_bios_key_listener(use_cb));
+}
+
+fn spawn_bios_key_listener(cb: std::sync::Arc<dyn Fn() + Send + Sync>) -> wmi::OemWmiWatcher {
     wmi::watch_oem_wmi_events(move |code| {
         if !win32::is_active_console_session()
             || crate::features::pc_manager_compat::should_yield_hotkeys()
@@ -368,7 +418,7 @@ where
                 }
             }
         }
-    });
+    })
 }
 
 pub fn set_hotkey(key: &str, action: &str, custom_cmd: Option<&str>) -> Result<(), String> {

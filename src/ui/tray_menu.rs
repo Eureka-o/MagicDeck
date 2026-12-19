@@ -5,6 +5,7 @@ use crate::maintenance::autostart;
 use crate::native::{registry, win32};
 use crate::state::read_appearance;
 use crate::ui::tray_tooltip::{format_memory_info, Rows};
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
@@ -105,10 +106,20 @@ pub fn set_item_visible(id: &str, visible: bool) {
 
 // The menu and tooltip use the same sample. Never poll firmware in TrackPopupMenu's thread.
 static MENU: std::sync::Mutex<Vec<TrayEntry>> = std::sync::Mutex::new(Vec::new());
+static MENU_DIRTY: AtomicBool = AtomicBool::new(true);
+
+pub fn mark_dirty() {
+    MENU_DIRTY.store(true, Ordering::Release);
+}
+
+pub fn is_dirty() -> bool {
+    MENU_DIRTY.load(Ordering::Acquire)
+}
 
 pub fn refresh_entries(sens: &sensors::SensorSnapshot) {
     let entries = collect_entries(sens);
     *MENU.lock().unwrap() = entries;
+    MENU_DIRTY.store(false, Ordering::Release);
 }
 
 fn menu_snapshot() -> Vec<TrayEntry> {

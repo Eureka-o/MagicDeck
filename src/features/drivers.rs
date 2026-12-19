@@ -735,9 +735,11 @@ pub fn verify_authenticode_signature(path: &std::path::Path) -> Result<(), Strin
         .collect();
 
     unsafe {
-        let hmod = LoadLibraryW(windows::core::w!("wintrust.dll"))
-            .map_err(|e| format!("wintrust.dll unavailable: {e}"))?;
-        let proc_addr = GetProcAddress(hmod, windows::core::s!("WinVerifyTrust"))
+        let lib = win32::LibGuard(
+            LoadLibraryW(windows::core::w!("wintrust.dll"))
+                .map_err(|e| format!("wintrust.dll unavailable: {e}"))?,
+        );
+        let proc_addr = GetProcAddress(lib.as_raw(), windows::core::s!("WinVerifyTrust"))
             .ok_or_else(|| "WinVerifyTrust export missing".to_string())?;
         let win_verify_trust: WinVerifyTrustFn = std::mem::transmute(proc_addr);
 

@@ -108,6 +108,14 @@ pub fn level() -> String {
         .unwrap_or_else(|| "Dim".into())
 }
 
+/// Computes milliseconds until the next local hour boundary (+1 s margin so `hour()` has rolled over).
+pub fn ms_until_next_hour(now: NaiveDateTime) -> u32 {
+    let cur_secs = now.minute() * 60 + now.second();
+    let cur_ms = cur_secs * 1000 + (now.nanosecond() / 1_000_000);
+    let remaining = 3_600_000u64.saturating_sub(u64::from(cur_ms)).saturating_add(1_000);
+    remaining.clamp(1_000, 3_601_000) as u32
+}
+
 pub fn tick() -> bool {
     if !is_enabled() || !keyboard_light::is_supported() || !win32::is_elevated() {
         return false;
@@ -176,5 +184,16 @@ mod tests {
         assert_eq!(current_window_tag(evening, 19, 7), "ON:2026-12-15:19");
         assert_eq!(current_window_tag(after_midnight, 19, 7), "ON:2026-12-15:19");
         assert_eq!(current_window_tag(morning_off, 19, 7), "OFF:2026-12-16:07");
+    }
+
+    #[test]
+    fn ms_until_next_hour_targets_next_boundary_with_margin() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        assert_eq!(ms_until_next_hour(d.and_hms_opt(20, 59, 50).unwrap()), 11_000);
+        assert_eq!(ms_until_next_hour(d.and_hms_opt(20, 0, 0).unwrap()), 3_601_000);
+        assert_eq!(
+            ms_until_next_hour(d.and_hms_milli_opt(23, 59, 59, 500).unwrap()),
+            1_500
+        );
     }
 }

@@ -20,7 +20,27 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
     HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetHidGuid, HidD_GetPreparsedData,
     HidP_GetCaps, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS,
 };
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LUID};
+use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, LUID};
+
+/// RAII wrapper for dynamically loaded DLL handles (`FreeLibrary` on drop).
+pub struct LibGuard(pub HMODULE);
+
+impl LibGuard {
+    #[inline]
+    pub fn as_raw(&self) -> HMODULE {
+        self.0
+    }
+}
+
+impl Drop for LibGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
+}
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
@@ -708,21 +728,29 @@ struct NvmlFns {
 }
 
 struct NvmlSession {
+    hmod: usize,
     fns: Option<NvmlFns>,
     loaded: bool,
+    failed_at: Option<std::time::Instant>,
+    last_active_at: Option<std::time::Instant>,
     dev_ptr: usize,
     initialized: bool,
 }
 
 static NVML_STATE: std::sync::Mutex<NvmlSession> = std::sync::Mutex::new(NvmlSession {
+    hmod: 0,
     fns: None,
     loaded: false,
+    failed_at: None,
+    last_active_at: None,
     dev_ptr: 0,
     initialized: false,
 });
 static NVML_SUSPENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const NVML_IDLE_UNLOAD: std::time::Duration = std::time::Duration::from_secs(120);
+const NVML_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
 
-fn shutdown_nvml_locked(st: &mut NvmlSession) {
+fn shutdown_nvml_locked(st: &mut NvmlSession, unload_dll: bool) {
     if st.initialized {
         if let Some(shutdown) = st.fns.as_ref().and_then(|f| f.shutdown) {
             unsafe {
@@ -732,20 +760,38 @@ fn shutdown_nvml_locked(st: &mut NvmlSession) {
         st.initialized = false;
         st.dev_ptr = 0;
     }
-}
-
-/// Releases NVML handle state when idle without permanently blocking future active-dGPU polls.
-pub fn shutdown_nvml_idle() {
-    if let Ok(mut st) = NVML_STATE.lock() {
-        shutdown_nvml_locked(&mut st);
+    if unload_dll && st.hmod != 0 {
+        let raw = st.hmod;
+        st.fns = None;
+        st.loaded = false;
+        st.hmod = 0;
+        unsafe {
+            let _ = FreeLibrary(HMODULE(raw as *mut _));
+        }
     }
 }
 
-/// Cleanly shuts down NVML and blocks further queries while the discrete GPU is unplugged
-/// or mid-transition, preventing `nvml.dll` 0xC0000005 crashes on stale device handles.
+/// Releases NVML handle and DLL only when suspended or idle past `NVML_IDLE_UNLOAD`,
+/// avoiding `nvmlShutdown`/`nvmlInit_v2` churn while the dGPU is actively polled.
+pub fn shutdown_nvml_idle() {
+    if let Ok(mut st) = NVML_STATE.lock() {
+        let suspended = NVML_SUSPENDED.load(std::sync::atomic::Ordering::SeqCst);
+        let stale = st
+            .last_active_at
+            .is_none_or(|at| at.elapsed() >= NVML_IDLE_UNLOAD);
+        if suspended || stale {
+            shutdown_nvml_locked(&mut st, true);
+        }
+    }
+}
+
+/// Cleanly shuts down and unloads NVML while blocking further queries during dGPU sleep
+/// or transition, preventing `nvml.dll` 0xC0000005 crashes on stale device handles.
 pub fn suspend_nvml() {
     NVML_SUSPENDED.store(true, std::sync::atomic::Ordering::SeqCst);
-    shutdown_nvml_idle();
+    if let Ok(mut st) = NVML_STATE.lock() {
+        shutdown_nvml_locked(&mut st, true);
+    }
 }
 
 /// Re-enables NVML queries after the discrete GPU has been plugged back in.
@@ -927,37 +973,64 @@ pub fn read_nvidia_gpu_temp() -> Option<i32> {
         return None;
     }
     if !st.loaded {
-        st.loaded = true;
-        st.fns = unsafe {
+        if st
+            .failed_at
+            .is_some_and(|at| at.elapsed() < NVML_RETRY_BACKOFF)
+        {
+            return None;
+        }
+        let loaded = unsafe {
             let wname = to_wide("nvml.dll");
-            let hmod = LoadLibraryExW(PCWSTR(wname.as_ptr()), None, Default::default()).ok()?;
-            let init_ptr = GetProcAddress(hmod, windows::core::s!("nvmlInit_v2"))?;
-            let get_handle_ptr =
-                GetProcAddress(hmod, windows::core::s!("nvmlDeviceGetHandleByIndex_v2"))?;
-            let get_temp_ptr =
-                GetProcAddress(hmod, windows::core::s!("nvmlDeviceGetTemperature"))?;
-            let get_power_ptr =
-                GetProcAddress(hmod, windows::core::s!("nvmlDeviceGetPowerUsage"));
-            let get_clock_ptr =
-                GetProcAddress(hmod, windows::core::s!("nvmlDeviceGetClockInfo"));
-            let get_util_ptr =
-                GetProcAddress(hmod, windows::core::s!("nvmlDeviceGetUtilizationRates"));
-            let shutdown_ptr = GetProcAddress(hmod, windows::core::s!("nvmlShutdown"));
-            Some(NvmlFns {
-                init: std::mem::transmute(init_ptr),
-                shutdown: shutdown_ptr.map(|p| std::mem::transmute(p)),
-                get_handle: std::mem::transmute(get_handle_ptr),
-                get_temp: std::mem::transmute(get_temp_ptr),
-                get_power: get_power_ptr.map(|p| std::mem::transmute(p)),
-                get_clock: get_clock_ptr.map(|p| std::mem::transmute(p)),
-                get_util: get_util_ptr.map(|p| std::mem::transmute(p)),
-            })
+            LoadLibraryExW(PCWSTR(wname.as_ptr()), None, Default::default())
+                .ok()
+                .and_then(|hmod| {
+                    let guard = LibGuard(hmod);
+                    let init_ptr = GetProcAddress(guard.as_raw(), windows::core::s!("nvmlInit_v2"))?;
+                    let get_handle_ptr = GetProcAddress(
+                        guard.as_raw(),
+                        windows::core::s!("nvmlDeviceGetHandleByIndex_v2"),
+                    )?;
+                    let get_temp_ptr =
+                        GetProcAddress(guard.as_raw(), windows::core::s!("nvmlDeviceGetTemperature"))?;
+                    let get_power_ptr =
+                        GetProcAddress(guard.as_raw(), windows::core::s!("nvmlDeviceGetPowerUsage"));
+                    let get_clock_ptr =
+                        GetProcAddress(guard.as_raw(), windows::core::s!("nvmlDeviceGetClockInfo"));
+                    let get_util_ptr = GetProcAddress(
+                        guard.as_raw(),
+                        windows::core::s!("nvmlDeviceGetUtilizationRates"),
+                    );
+                    let shutdown_ptr =
+                        GetProcAddress(guard.as_raw(), windows::core::s!("nvmlShutdown"));
+                    let fns = NvmlFns {
+                        init: std::mem::transmute(init_ptr),
+                        shutdown: shutdown_ptr.map(|p| std::mem::transmute(p)),
+                        get_handle: std::mem::transmute(get_handle_ptr),
+                        get_temp: std::mem::transmute(get_temp_ptr),
+                        get_power: get_power_ptr.map(|p| std::mem::transmute(p)),
+                        get_clock: get_clock_ptr.map(|p| std::mem::transmute(p)),
+                        get_util: get_util_ptr.map(|p| std::mem::transmute(p)),
+                    };
+                    let raw_hmod = guard.0.0 as usize;
+                    std::mem::forget(guard); // Owned by NvmlSession; freed inside shutdown_nvml_locked(_, true).
+                    Some((raw_hmod, fns))
+                })
         };
+        if let Some((raw_hmod, fns)) = loaded {
+            st.hmod = raw_hmod;
+            st.fns = Some(fns);
+            st.loaded = true;
+            st.failed_at = None;
+        } else {
+            st.failed_at = Some(std::time::Instant::now());
+            return None;
+        }
     }
 
     let fns = st.fns?;
     if !st.initialized || st.dev_ptr == 0 {
         if unsafe { (fns.init)() } != 0 {
+            st.failed_at = Some(std::time::Instant::now());
             return None;
         }
         let mut dev = null_mut();
@@ -967,25 +1040,22 @@ pub fn read_nvidia_gpu_temp() -> Option<i32> {
                     let _ = shutdown();
                 }
             }
+            st.failed_at = Some(std::time::Instant::now());
             return None;
         }
         st.initialized = true;
         st.dev_ptr = dev as usize;
+        st.failed_at = None;
     }
 
     let mut temp = 0u32;
     let rc = unsafe { (fns.get_temp)(st.dev_ptr as *mut _, 0, &mut temp) };
     if rc == 0 && temp > 0 && temp < 150 {
+        st.last_active_at = Some(std::time::Instant::now());
         Some(temp as i32)
     } else {
         // GPU may have been lost or unplugged; tear down handle cleanly
-        if let Some(shutdown) = fns.shutdown {
-            unsafe {
-                let _ = shutdown();
-            }
-        }
-        st.initialized = false;
-        st.dev_ptr = 0;
+        shutdown_nvml_locked(&mut st, false);
         None
     }
 }
@@ -1233,8 +1303,10 @@ const GUID_PERFORMANCE: GUID = GUID::from_u128(0xded574b5_45a0_4f42_8737_46345c0
 pub fn get_power_overlay_mode() -> Option<&'static str> {
     type FnGetOverlay = unsafe extern "system" fn(*mut GUID) -> u32;
     let wlib = to_wide("powrprof.dll");
-    let hmod = unsafe { LoadLibraryExW(PCWSTR(wlib.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()?;
-    let ptr = unsafe { GetProcAddress(hmod, windows::core::s!("PowerGetEffectiveOverlayScheme")) }?;
+    let lib = LibGuard(
+        unsafe { LoadLibraryExW(PCWSTR(wlib.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()?,
+    );
+    let ptr = unsafe { GetProcAddress(lib.as_raw(), windows::core::s!("PowerGetEffectiveOverlayScheme")) }?;
     let func: FnGetOverlay = unsafe { std::mem::transmute(ptr) };
     let mut guid = GUID::zeroed();
     if unsafe { func(&mut guid) } != 0 {
@@ -1255,9 +1327,11 @@ pub fn set_power_overlay_mode(mode: &str) -> Result<(), String> {
     use windows::Win32::System::Power::PowerSetActiveScheme;
     type FnSetOverlay = unsafe extern "system" fn(*const GUID) -> u32;
     let wlib = to_wide("powrprof.dll");
-    let hmod = unsafe { LoadLibraryExW(PCWSTR(wlib.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
-        .map_err(|e| format!("powrprof.dll load failed: {e}"))?;
-    let ptr = unsafe { GetProcAddress(hmod, windows::core::s!("PowerSetActiveOverlayScheme")) }
+    let lib = LibGuard(
+        unsafe { LoadLibraryExW(PCWSTR(wlib.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+            .map_err(|e| format!("powrprof.dll load failed: {e}"))?,
+    );
+    let ptr = unsafe { GetProcAddress(lib.as_raw(), windows::core::s!("PowerSetActiveOverlayScheme")) }
         .ok_or_else(|| "PowerSetActiveOverlayScheme not found".to_string())?;
     let func: FnSetOverlay = unsafe { std::mem::transmute(ptr) };
     // Windows 11 power overlays (Efficiency / Balanced / Performance) only take effect when
@@ -1372,26 +1446,125 @@ pub fn signal_show_event(event_name: &str) -> bool {
     false
 }
 
-pub fn wait_for_show_event<F>(event_name: &str, on_signal: F)
-where
-    F: Fn() + Send + 'static,
-{
-    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
-    let wname = to_wide(event_name);
-    let Ok(h) = (unsafe { CreateEventW(None, false, false, PCWSTR(wname.as_ptr())) }) else {
-        return;
-    };
-    let h_raw = h.0 as usize;
-    std::thread::spawn(move || {
-        let handle = HANDLE(h_raw as *mut _);
-        loop {
-            let res = unsafe { WaitForSingleObject(handle, INFINITE) };
-            if res.0 != 0 {
-                break;
+pub struct NamedEventGroup {
+    stop_event: isize,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl NamedEventGroup {
+    pub fn stop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::SetEvent;
+
+        if self.stop_event != 0 {
+            unsafe {
+                let _ = SetEvent(HANDLE(self.stop_event as *mut _));
             }
-            on_signal();
         }
-    });
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        if self.stop_event != 0 {
+            let raw = std::mem::replace(&mut self.stop_event, 0);
+            unsafe {
+                let _ = CloseHandle(HANDLE(raw as *mut _));
+            }
+        }
+    }
+}
+
+impl Drop for NamedEventGroup {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct OwnedHandlesGuard(Vec<isize>);
+
+impl Drop for OwnedHandlesGuard {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        for raw in self.0.drain(..) {
+            if raw != 0 {
+                unsafe {
+                    let _ = CloseHandle(HANDLE(raw as *mut _));
+                }
+            }
+        }
+    }
+}
+
+/// Waits on multiple named auto-reset events using a single `WaitForMultipleObjects` thread.
+/// Closing/dropping the returned `NamedEventGroup` signals the internal stop event, joins the
+/// waiter thread, and closes all event handles.
+pub fn wait_for_named_events(
+    events: Vec<(&'static str, Box<dyn Fn() + Send + 'static>)>,
+) -> Option<NamedEventGroup> {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForMultipleObjects, INFINITE};
+
+    const MAX_NAMED_WAIT_EVENTS: usize = 63; // MAXIMUM_WAIT_OBJECTS (64) minus stop event
+    if events.is_empty() || events.len() > MAX_NAMED_WAIT_EVENTS {
+        return None;
+    }
+
+    let stop = unsafe { CreateEventW(None, true, false, None) }.ok()?;
+    let stop_raw = stop.0 as isize;
+    let mut named_raws = Vec::with_capacity(events.len());
+    let mut callbacks = Vec::with_capacity(events.len());
+
+    for (name, cb) in events {
+        let wname = to_wide(name);
+        if let Ok(h) = unsafe { CreateEventW(None, false, false, PCWSTR(wname.as_ptr())) } {
+            named_raws.push(h.0 as isize);
+            callbacks.push(cb);
+        }
+    }
+
+    if named_raws.is_empty() {
+        unsafe {
+            let _ = CloseHandle(stop);
+        }
+        return None;
+    }
+
+    let owned = OwnedHandlesGuard(named_raws);
+    let thread = std::thread::Builder::new()
+        .name("md-ipc-wait".into())
+        .spawn(move || {
+            let owned = owned;
+            let mut wait_handles = Vec::with_capacity(1 + owned.0.len());
+            wait_handles.push(HANDLE(stop_raw as *mut _));
+            for raw in &owned.0 {
+                wait_handles.push(HANDLE(*raw as *mut _));
+            }
+            loop {
+                let res = unsafe { WaitForMultipleObjects(&wait_handles, false, INFINITE) };
+                let base = WAIT_OBJECT_0.0;
+                if res.0 == base {
+                    break;
+                }
+                if res.0 > base && res.0 <= base + callbacks.len() as u32 {
+                    let idx = (res.0 - base - 1) as usize;
+                    callbacks[idx]();
+                } else {
+                    break;
+                }
+            }
+        })
+        .ok();
+
+    let Some(thread) = thread else {
+        unsafe {
+            let _ = CloseHandle(stop);
+        }
+        return None;
+    };
+
+    Some(NamedEventGroup {
+        stop_event: stop_raw,
+        thread: Some(thread),
+    })
 }
 
 pub fn is_russian_ui() -> bool {
@@ -1597,36 +1770,63 @@ pub fn run_elevated_self(args: &str) -> Result<u32, String> {
     }
 }
 
-/// Returns unused working-set pages to Windows, drastically reducing Task Manager RAM in tray.
-pub fn trim_working_set() {
-    use windows::Win32::Foundation::HMODULE;
-    use windows::Win32::System::Com::CoFreeUnusedLibrariesEx;
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, SetProcessWorkingSetSizeEx};
+const IDLE_TRIM_WS_THRESHOLD_BYTES: usize = 24 * 1024 * 1024;
+const IDLE_TRIM_PRESSURE_WS_BYTES: usize = 16 * 1024 * 1024;
+const IDLE_TRIM_COOLDOWN_MS: u64 = 60_000;
+static LAST_IDLE_TRIM_TICK_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub fn current_working_set_bytes() -> Option<usize> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
     unsafe {
-        CoFreeUnusedLibrariesEx(0, 0);
-        if let Ok(heap) = GetProcessHeap() {
-            let _ = HeapCompact(heap, windows::Win32::System::Memory::HEAP_FLAGS(0));
-        }
-        let proc = GetCurrentProcess();
-        let _ = SetProcessWorkingSetSizeEx(proc, usize::MAX, usize::MAX, Default::default());
-        if let Ok(k32) = GetModuleHandleW(windows::core::w!("kernel32.dll")) {
-            let h = HMODULE(k32.0);
-            if let Some(p) = GetProcAddress(h, windows::core::s!("K32EmptyWorkingSet")) {
-                type EmptyWsFn = unsafe extern "system" fn(windows::Win32::Foundation::HANDLE) -> i32;
-                let empty_ws: EmptyWsFn = std::mem::transmute(p);
-                let _ = empty_ws(proc);
-            }
+        let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if K32GetProcessMemoryInfo(GetCurrentProcess().0, &mut pmc, pmc.cb) != 0 {
+            Some(pmc.WorkingSetSize)
+        } else {
+            None
         }
     }
 }
 
-/// Aggressively releases optional GPU telemetry DLLs, engages EcoQoS, and trims working set
-/// whenever no foreground WinUI windows are open.
+fn should_idle_trim(ws_bytes: Option<usize>, mem_load_pct: Option<u8>, elapsed_ms: Option<u64>) -> bool {
+    if elapsed_ms.is_some_and(|ms| ms < IDLE_TRIM_COOLDOWN_MS) {
+        return false;
+    }
+    let threshold = if mem_load_pct.is_some_and(|p| p >= 80) {
+        IDLE_TRIM_PRESSURE_WS_BYTES
+    } else {
+        IDLE_TRIM_WS_THRESHOLD_BYTES
+    };
+    ws_bytes.is_some_and(|ws| ws > threshold)
+}
+
+/// Empties unused working-set pages once via `SetProcessWorkingSetSizeEx(-1, -1)`
+/// (same effect as `EmptyWorkingSet`, without redundant `HeapCompact` or duplicate call).
+pub fn trim_working_set() {
+    use windows::Win32::System::Com::CoFreeUnusedLibrariesEx;
+    use windows::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+    unsafe {
+        CoFreeUnusedLibrariesEx(0, 0);
+        let proc = GetCurrentProcess();
+        let _ = SetProcessWorkingSetSizeEx(proc, usize::MAX, usize::MAX, Default::default());
+    }
+}
+
+/// Conditionally releases idle NVML resources and empties own working set only when
+/// above threshold and past cooldown (decoupled from EcoQoS mode changes).
 pub fn trim_idle_memory() {
     shutdown_nvml_idle();
-    set_efficiency_mode(true);
-    trim_working_set();
+    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    let prev = LAST_IDLE_TRIM_TICK_MS.load(std::sync::atomic::Ordering::Relaxed);
+    let elapsed = (prev != 0).then(|| now.saturating_sub(prev));
+    let mem_load = read_ram_stats().map(|(pct, _, _)| pct);
+    if should_idle_trim(current_working_set_bytes(), mem_load, elapsed) {
+        LAST_IDLE_TRIM_TICK_MS.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
+        trim_working_set();
+    }
 }
 
 /// Brings `hwnd_raw` cleanly to foreground even when launched from Explorer taskbar click.
@@ -2230,5 +2430,19 @@ mod tests {
         buf[4..8].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(parse_cm_power_data(&buf), DgpuPowerState::Unknown);
         assert_eq!(parse_cm_power_data(&buf[..16]), DgpuPowerState::Unknown);
+    }
+
+    #[test]
+    fn idle_trim_respects_cooldown_threshold_and_pressure() {
+        // Unknown WS -> skip conservatively
+        assert!(!should_idle_trim(None, Some(50), None));
+        // Inside 60s cooldown -> skip even when WS is large
+        assert!(!should_idle_trim(Some(64 * 1024 * 1024), Some(90), Some(30_000)));
+        // Normal memory pressure: 24 MiB threshold
+        assert!(!should_idle_trim(Some(20 * 1024 * 1024), Some(50), None));
+        assert!(should_idle_trim(Some(25 * 1024 * 1024), Some(50), Some(60_000)));
+        // High memory pressure (>=80%): 16 MiB threshold
+        assert!(!should_idle_trim(Some(15 * 1024 * 1024), Some(85), None));
+        assert!(should_idle_trim(Some(20 * 1024 * 1024), Some(85), None));
     }
 }

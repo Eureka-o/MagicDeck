@@ -69,6 +69,8 @@ static LAST_PLUGGED: Mutex<Option<bool>> = Mutex::new(None);
 static LOW_BATT_NOTIFIED: Mutex<bool> = Mutex::new(false);
 static FULL_BATT_NOTIFIED: Mutex<bool> = Mutex::new(false);
 static POWER_NOTIFIES: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+static TRAY_EVENTS: Mutex<Option<win32::NamedEventGroup>> = Mutex::new(None);
+static UI_EVENTS: Mutex<Option<win32::NamedEventGroup>> = Mutex::new(None);
 static PENDING_TOOLTIP: Mutex<Option<String>> = Mutex::new(None);
 static LAST_TOOLTIP_TEXT: Mutex<Option<String>> = Mutex::new(None);
 static LAST_TIP_POLL: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -240,12 +242,17 @@ impl Application for WindowOnlyApp {
             WindowMsg::OpenUninstall => {
                 ctx.show_window("setup");
             }
-            WindowMsg::Exit => unsafe {
-                let _ = windows::Win32::System::Threading::TerminateProcess(
-                    windows::Win32::System::Threading::GetCurrentProcess(),
-                    0,
-                );
-            },
+            WindowMsg::Exit => {
+                if let Ok(mut g) = UI_EVENTS.lock() {
+                    g.take();
+                }
+                unsafe {
+                    let _ = windows::Win32::System::Threading::TerminateProcess(
+                        windows::Win32::System::Threading::GetCurrentProcess(),
+                        0,
+                    );
+                }
+            }
         }
     }
 
@@ -307,23 +314,41 @@ fn init_ui_ipc_bridge() {
     let hwnd_raw = hwnd.0 as isize;
     UI_HWND.store(hwnd_raw, Ordering::SeqCst);
 
-    win32::wait_for_show_event("Local\\MagicDeckUiShow", move || unsafe {
-        let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_UI_SHOW, WPARAM(0), LPARAM(0));
-    });
-    win32::wait_for_show_event("Local\\MagicDeckUiRefresh", move || unsafe {
-        let _ = PostMessageW(
-            HWND(hwnd_raw as *mut _),
-            WM_APP_UI_REFRESH,
-            WPARAM(0),
-            LPARAM(0),
-        );
-    });
-    win32::wait_for_show_event("Local\\MagicDeckUiQuit", move || unsafe {
-        let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_QUIT, WPARAM(0), LPARAM(0));
-    });
-    win32::wait_for_show_event("Local\\MagicDeckQuit", move || unsafe {
-        let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_QUIT, WPARAM(0), LPARAM(0));
-    });
+    let group = win32::wait_for_named_events(vec![
+        (
+            "Local\\MagicDeckUiShow",
+            Box::new(move || unsafe {
+                let _ =
+                    PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_UI_SHOW, WPARAM(0), LPARAM(0));
+            }),
+        ),
+        (
+            "Local\\MagicDeckUiRefresh",
+            Box::new(move || unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_UI_REFRESH,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }),
+        ),
+        (
+            "Local\\MagicDeckUiQuit",
+            Box::new(move || unsafe {
+                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_QUIT, WPARAM(0), LPARAM(0));
+            }),
+        ),
+        (
+            "Local\\MagicDeckQuit",
+            Box::new(move || unsafe {
+                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_QUIT, WPARAM(0), LPARAM(0));
+            }),
+        ),
+    ]);
+    if let Ok(mut slot) = UI_EVENTS.lock() {
+        *slot = group;
+    }
 }
 
 unsafe extern "system" fn ui_bridge_wnd_proc(
@@ -497,15 +522,32 @@ fn open_or_focus_main_window(page: Option<&str>) {
     let _ = win32::spawn_self(&arg);
 }
 
+fn sync_watchers() {
+    touchpad::sync_event_listeners();
+    crate::features::app_profiles::sync_watcher();
+    hotkeys::sync_bios_key_listener();
+}
+
+fn stop_watchers() {
+    if let Ok(mut slot) = TRAY_EVENTS.lock() {
+        slot.take();
+    }
+    touchpad::stop_event_listeners();
+    crate::features::app_profiles::stop_watcher();
+    hotkeys::stop_bios_key_listener(Some(std::time::Duration::from_millis(250)));
+    crate::features::gpu_oc::unload_nvapi();
+}
+
 fn run_tray_daemon() {
     win32::opt_out_thread_efficiency_mode(false);
     let icon_path = ensure_tray_icon_file();
     init_tray_window(&icon_path);
     std::thread::spawn(|| {
-        touchpad::reapply();
-        touchpad::start_event_listeners();
+        if !win32::is_elevated() {
+            touchpad::reapply();
+        }
+        touchpad::sync_event_listeners();
     });
-    crate::maintenance::updater::maybe_check_weekly_in_background();
     win32::set_efficiency_mode(true);
 
     unsafe {
@@ -1086,15 +1128,9 @@ fn bg_worker() -> &'static Arc<(Mutex<BgWork>, Condvar)> {
                 }
 
                 if run_schedule {
-                    if win32::is_active_console_session() {
-                        let changed = schedule::tick()
-                            || crate::features::keyboard_light::reconcile_theme(false);
-                        if changed {
-                            notify_refresh();
-                        }
-                        check_battery_alerts();
+                    if win32::is_active_console_session() && schedule::tick() {
+                        notify_refresh();
                     }
-                    win32::trim_idle_memory();
                 }
             });
         pair
@@ -1103,10 +1139,11 @@ fn bg_worker() -> &'static Arc<(Mutex<BgWork>, Condvar)> {
 
 fn spawn_tooltip_refresh_throttled(force: bool) {
     if !force {
+        let min_gap_ms = if tray_menu::is_dirty() { 300 } else { 1500 };
         let Ok(mut last) = LAST_TIP_POLL.lock() else {
             return;
         };
-        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500)) {
+        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(min_gap_ms)) {
             return;
         }
         *last = Some(std::time::Instant::now());
@@ -1133,6 +1170,11 @@ fn restart_elevated_tray(hwnd: HWND) {
     }
 }
 
+fn signal_external_refresh() {
+    let _ = win32::signal_show_event("Local\\MagicDeckRefresh");
+    let _ = win32::signal_show_event("Local\\MagicDeckUiRefresh");
+}
+
 // OEM processes can start before Explorer or several seconds after logon.
 // Keep the checks independent of the power calibration and never re-arm full mode.
 fn reconcile_startup_osd(hardware_ready: std::sync::mpsc::Receiver<()>) {
@@ -1155,7 +1197,7 @@ fn reconcile_startup_osd(hardware_ready: std::sync::mpsc::Receiver<()>) {
         } else {
             crate::maintenance::logger::info("Startup OEM takeover verified");
         }
-        notify_refresh();
+        signal_external_refresh();
         // Re-apply AC preferences only after the normal boot writes have finished.
         // The sender is dropped once, so subsequent checks never block.
         let _ = hardware_ready.recv();
@@ -1173,6 +1215,119 @@ fn reconcile_startup_osd(hardware_ready: std::sync::mpsc::Receiver<()>) {
     }
 }
 
+/// Short-lived elevated startup helper (`MagicDeck.exe --apply-startup`).
+pub fn run_apply_startup_cli() -> i32 {
+    if !win32::is_elevated() {
+        crate::maintenance::logger::warn("--apply-startup denied: process is not elevated");
+        return 1;
+    }
+    win32::opt_out_thread_efficiency_mode(true);
+    let initial_plugged = win32::get_power_state().plugged_in;
+    crate::maintenance::logger::info(&format!(
+        "Startup helper started (plugged_in={initial_plugged})"
+    ));
+
+    let (hardware_ready, ready) = std::sync::mpsc::channel();
+    let oem_thread = (crate::features::pc_manager_compat::read_mode() == "full")
+        .then(|| std::thread::spawn(move || reconcile_startup_osd(ready)));
+
+    if !registry::read_hkcu_flag(registry::H_SUPER_KEY, "Charge.Once").unwrap_or(false) {
+        if let Some(chosen) = registry::read_hkcu_string(registry::H_SUPER_KEY, "Charge.Chosen") {
+            let _ = charge_limit::apply_preset(&chosen);
+        }
+    }
+    if initial_plugged {
+        let _ = crate::features::performance_mode::restore_ac_preference_on_boot_or_resume();
+    } else {
+        let _ = crate::features::performance_mode::sync_from_bios();
+    }
+
+    let _ = crate::features::power_tuning::apply_refresh_for_power_source(initial_plugged);
+    crate::features::power_tuning::handle_power_source_change(initial_plugged);
+
+    crate::features::cooling::apply_startup();
+    crate::features::gpu_oc::apply_startup();
+    crate::features::keyboard_light::probe_auto_supported_once();
+    if crate::features::keyboard_light::is_theme_enabled() {
+        let _ = crate::features::keyboard_light::reconcile_theme(true);
+    } else if schedule::is_enabled() {
+        let _ = schedule::tick();
+    }
+    let _ = crate::features::devices::sync_touchpad_with_mouse(false);
+    touchpad::reapply();
+    crate::maintenance::autostart::migrate_legacy_if_needed();
+    drop(hardware_ready);
+    signal_external_refresh();
+
+    if let Some(t) = oem_thread {
+        let _ = t.join();
+    }
+    crate::features::gpu_oc::unload_nvapi();
+    crate::maintenance::logger::info("Startup helper finished");
+    0
+}
+
+fn spawn_apply_startup_helper() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let Ok(exe) = std::env::current_exe() else {
+        crate::maintenance::logger::warn("Failed to locate current exe for --apply-startup");
+        return;
+    };
+    let child = std::process::Command::new(exe)
+        .arg("--apply-startup")
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            crate::maintenance::logger::warn(&format!("Failed to spawn --apply-startup: {e}"));
+            return;
+        }
+    };
+    crate::maintenance::logger::info(&format!(
+        "Spawned --apply-startup helper (pid={})",
+        child.id()
+    ));
+    std::thread::Builder::new()
+        .name("md-startup-wait".into())
+        .spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        crate::maintenance::logger::info(&format!(
+                            "--apply-startup exited with status={status}"
+                        ));
+                        break;
+                    }
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                    Ok(None) => {
+                        crate::maintenance::logger::warn(
+                            "--apply-startup timed out after 60s; terminating helper",
+                        );
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    Err(e) => {
+                        crate::maintenance::logger::warn(&format!(
+                            "--apply-startup wait error: {e}"
+                        ));
+                        break;
+                    }
+                }
+            }
+            sync_watchers();
+            notify_refresh();
+            win32::trim_idle_memory();
+        })
+        .ok();
+}
+
 fn apply_early_boot_hardware_defaults() {
     let seen = registry::read_hkcu_flag(registry::H_SUPER_KEY, "App.FirstRunDone")
         .unwrap_or(false);
@@ -1185,44 +1340,7 @@ fn apply_early_boot_hardware_defaults() {
     let initial_plugged = win32::get_power_state().plugged_in;
     *LAST_PLUGGED.lock().unwrap() = Some(initial_plugged);
     if win32::is_elevated() {
-        let (hardware_ready, ready) = std::sync::mpsc::channel();
-        if crate::features::pc_manager_compat::read_mode() == "full" {
-            std::thread::spawn(move || reconcile_startup_osd(ready));
-        }
-        // Restore hardware performance/charge/power immediately in parallel with taskbar startup
-        // so Berserk mode and power tuning take effect within milliseconds instead of waiting ~20s.
-        std::thread::spawn(move || {
-            win32::opt_out_thread_efficiency_mode(true);
-            if !registry::read_hkcu_flag(registry::H_SUPER_KEY, "Charge.Once").unwrap_or(false) {
-                if let Some(chosen) =
-                    registry::read_hkcu_string(registry::H_SUPER_KEY, "Charge.Chosen")
-                {
-                    let _ = charge_limit::apply_preset(&chosen);
-                }
-            }
-            if initial_plugged {
-                let _ = crate::features::performance_mode::restore_ac_preference_on_boot_or_resume();
-            } else {
-                let _ = crate::features::performance_mode::sync_from_bios();
-            }
-
-            let _ = crate::features::power_tuning::apply_refresh_for_power_source(initial_plugged);
-            crate::features::power_tuning::handle_power_source_change(initial_plugged);
-
-            crate::features::cooling::apply_startup();
-            crate::features::gpu_oc::apply_startup();
-            crate::features::keyboard_light::probe_auto_supported_once();
-            if crate::features::keyboard_light::is_theme_enabled() {
-                let _ = crate::features::keyboard_light::reconcile_theme(true);
-            } else if schedule::is_enabled() {
-                let _ = schedule::tick();
-            }
-            let _ = crate::features::devices::sync_touchpad_with_mouse(false);
-            crate::maintenance::autostart::migrate_legacy_if_needed();
-            drop(hardware_ready);
-            notify_refresh();
-            win32::trim_idle_memory();
-        });
+        spawn_apply_startup_helper();
     }
 }
 
@@ -1272,7 +1390,7 @@ fn init_tray_window(icon_path: &Path) {
     let hicon = load_small_tray_icon(icon_path);
     TRAY_ICON_HANDLE.store(hicon.0 as isize, Ordering::SeqCst);
     add_tray_icon(hwnd);
-    spawn_tooltip_refresh_throttled(true);
+    tray_menu::mark_dirty();
 
     unsafe {
         let mut notifies = POWER_NOTIFIES.lock().unwrap();
@@ -1280,6 +1398,7 @@ fn init_tray_window(icon_path: &Path) {
             windows::core::GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548), // GUID_ACDC_POWER_SOURCE
             windows::core::GUID::from_u128(0x245d8541_3943_4422_b025_13a784f679b7), // GUID_POWERSCHEME_PERSONALITY
             windows::core::GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced20ee20), // GUID_POWER_SAVING_STATUS
+            windows::core::GUID::from_u128(0xa7ad8041_b45a_4cae_87a3_eecbb468a9e1), // GUID_BATTERY_PERCENTAGE_REMAINING
         ] {
             if let Ok(pn) = RegisterPowerSettingNotification(
                 HANDLE(hwnd.0),
@@ -1300,29 +1419,51 @@ fn init_tray_window(icon_path: &Path) {
                 let _ = reg(hwnd, 0);
             }
         }
-        let _ = SetTimer(hwnd, TIMER_SCHEDULE, 60_000, None);
         let _ = SetTimer(hwnd, TIMER_IDLE_TRIM, 2500, None);
     }
+    sync_timers(hwnd);
 
     let hwnd_raw = hwnd.0 as isize;
-    win32::wait_for_show_event("Local\\MagicDeckShow", move || unsafe {
-        let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_SHOW_MAIN, WPARAM(0), LPARAM(0));
-    });
-    win32::wait_for_show_event("Local\\MagicDeckRefresh", move || unsafe {
-        // UI-originated changes already refresh the window. Don't echo them back.
-        let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_REFRESH, WPARAM(1), LPARAM(0));
-    });
-    win32::wait_for_show_event("Local\\MagicDeckBlackCurtain", move || unsafe {
-        let _ = PostMessageW(
-            HWND(hwnd_raw as *mut _),
-            WM_APP_BLACK_CURTAIN,
-            WPARAM(0),
-            LPARAM(0),
-        );
-    });
-    win32::wait_for_show_event("Local\\MagicDeckQuit", move || unsafe {
-        let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_QUIT, WPARAM(0), LPARAM(0));
-    });
+    let group = win32::wait_for_named_events(vec![
+        (
+            "Local\\MagicDeckShow",
+            Box::new(move || unsafe {
+                let _ =
+                    PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_SHOW_MAIN, WPARAM(0), LPARAM(0));
+            }),
+        ),
+        (
+            "Local\\MagicDeckRefresh",
+            Box::new(move || unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_REFRESH,
+                    WPARAM(1),
+                    LPARAM(0),
+                );
+            }),
+        ),
+        (
+            "Local\\MagicDeckBlackCurtain",
+            Box::new(move || unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_BLACK_CURTAIN,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }),
+        ),
+        (
+            "Local\\MagicDeckQuit",
+            Box::new(move || unsafe {
+                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_QUIT, WPARAM(0), LPARAM(0));
+            }),
+        ),
+    ]);
+    if let Ok(mut slot) = TRAY_EVENTS.lock() {
+        *slot = group;
+    }
 
     hotkeys::register_open_main(move || unsafe {
         let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_SHOW_MAIN, WPARAM(0), LPARAM(0));
@@ -1330,11 +1471,31 @@ fn init_tray_window(icon_path: &Path) {
     hotkeys::start_bios_key_listener(move || unsafe {
         let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
     });
-    crate::features::app_profiles::start_watcher();
+    if crate::features::app_profiles::is_enabled() {
+        crate::features::app_profiles::start_watcher();
+    }
+}
+
+fn sync_timers(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        if schedule::is_enabled()
+            && win32::is_elevated()
+            && crate::features::keyboard_light::is_supported()
+        {
+            let ms = schedule::ms_until_next_hour(chrono::Local::now().naive_local());
+            let _ = SetTimer(hwnd, TIMER_SCHEDULE, ms, None);
+        } else {
+            let _ = KillTimer(hwnd, TIMER_SCHEDULE);
+        }
+    }
 }
 
 fn fast_exit_tray(hwnd: HWND) {
     crate::maintenance::logger::info("Exiting MagicDeck tray daemon");
+    stop_watchers();
     let h = MSG_HWND.swap(0, Ordering::SeqCst);
     let target = if !hwnd.0.is_null() {
         hwnd
@@ -1635,12 +1796,13 @@ unsafe extern "system" fn tray_wnd_proc(
                         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                     {
-                        spawn_tooltip_refresh_throttled(false);
+                        spawn_tooltip_refresh_throttled(tray_menu::is_dirty());
                         let chosen = tray_menu::show_win32_context_menu(hwnd);
                         MENU_OPEN.store(false, Ordering::SeqCst);
                         if let Some(key) = chosen {
                             crate::maintenance::logger::info(&format!("Tray command: {key}"));
                             handle_tray_cmd(&key, hwnd);
+                            tray_menu::mark_dirty();
                         }
                     }
                 }
@@ -1660,7 +1822,9 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_APP_REFRESH => {
-            spawn_tooltip_refresh_throttled(true);
+            sync_watchers();
+            sync_timers(hwnd);
+            tray_menu::mark_dirty();
             if wparam.0 == 0 {
                 win32::signal_show_event("Local\\MagicDeckUiRefresh");
             }
@@ -1707,14 +1871,18 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_POWERBROADCAST => {
             const PBT_APMRESUMESUSPEND: usize = 0x0007;
             const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+            tray_menu::mark_dirty();
             if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
                 on_system_resume();
             } else {
                 on_power_change();
+                check_battery_alerts();
             }
+            sync_timers(hwnd);
             LRESULT(1)
         }
         0x02B1 => {
+            tray_menu::mark_dirty();
             if wparam.0 == 7 {
                 crate::features::keyboard_light::on_session_lock_change(true);
             } else if wparam.0 == 8 {
@@ -1734,11 +1902,12 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         0x007E /* WM_DISPLAYCHANGE */ | 0x02E0 /* WM_DPICHANGED */ => {
             osd_window::invalidate_display_cache();
-            spawn_tooltip_refresh_throttled(true);
+            tray_menu::mark_dirty();
             win32::signal_show_event("Local\\MagicDeckUiRefresh");
             LRESULT(0)
         }
         0x0219 /* WM_DEVICECHANGE */ => {
+            tray_menu::mark_dirty();
             static SYNC: Mutex<RefreshQueue> = Mutex::new(RefreshQueue { running: false, pending: false });
             if SYNC.lock().unwrap().request(true) {
                 std::thread::spawn(|| loop {
@@ -1760,12 +1929,16 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_SCHEDULE => {
-            let pair = bg_worker();
-            match pair.0.lock() {
-                Ok(mut g) => g.schedule_due = true,
-                Err(poisoned) => poisoned.into_inner().schedule_due = true,
+            let _ = KillTimer(hwnd, TIMER_SCHEDULE);
+            if schedule::is_enabled() {
+                let pair = bg_worker();
+                match pair.0.lock() {
+                    Ok(mut g) => g.schedule_due = true,
+                    Err(poisoned) => poisoned.into_inner().schedule_due = true,
+                }
+                pair.1.notify_one();
             }
-            pair.1.notify_one();
+            sync_timers(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {

@@ -250,69 +250,167 @@ pub fn invoke_oem_wmi_fun(input_bytes: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|_| "WMI worker dropped reply".to_string())?
 }
 
-/// Watches `root\wmi` `SELECT * FROM OemWMIEvent` and invokes `on_event(force_code)` until `stop` is true.
-pub fn watch_oem_wmi_events<F>(on_event: F)
+struct EventHandleGuard(isize);
+
+impl Drop for EventHandleGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(
+                    windows::Win32::Foundation::HANDLE(self.0 as *mut _),
+                );
+            }
+        }
+    }
+}
+
+pub struct OemWmiWatcher {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop_event: std::sync::Arc<EventHandleGuard>,
+    done: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl OemWmiWatcher {
+    pub fn request_stop(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if self.stop_event.0 != 0 {
+            unsafe {
+                let _ = windows::Win32::System::Threading::SetEvent(
+                    windows::Win32::Foundation::HANDLE(self.stop_event.0 as *mut _),
+                );
+            }
+        }
+    }
+
+    pub fn stop_and_wait(&self, timeout: std::time::Duration) {
+        self.request_stop();
+        let (lock, cv) = &*self.done;
+        let guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !*guard {
+            let _ = cv.wait_timeout_while(guard, timeout, |finished| !*finished);
+        }
+    }
+}
+
+/// Watches `root\wmi` `SELECT * FROM OemWMIEvent` and invokes `on_event(force_code)` until stopped.
+pub fn watch_oem_wmi_events<F>(on_event: F) -> OemWmiWatcher
 where
     F: Fn(u32) + Send + 'static,
 {
-    std::thread::spawn(move || {
-        crate::native::win32::opt_out_thread_efficiency_mode(true);
-        let _com = match ComGuard::init_mta() {
-            Ok(c) => c,
-            Err(e) => {
-                crate::maintenance::logger::info(&format!("OemWMIEvent COM init failed: {e}"));
-                return;
-            }
-        };
-        let services = match connect(r"root\wmi") {
-            Ok(s) => s,
-            Err(e) => {
-                crate::maintenance::logger::info(&format!("OemWMIEvent connect failed: {e}"));
-                return;
-            }
-        };
-        let wql = BSTR::from("WQL");
-        let query = BSTR::from("SELECT * FROM OemWMIEvent");
-        let enumerator = match unsafe {
-            services.ExecNotificationQuery(
-                &wql,
-                &query,
-                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-                None,
-            )
-        } {
-            Ok(e) => e,
-            Err(e) => {
-                crate::maintenance::logger::info(&format!(
-                    "OemWMIEvent ExecNotificationQuery failed: {e}"
-                ));
-                return;
-            }
-        };
-        crate::maintenance::logger::info("OemWMIEvent listener started");
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-        loop {
-            let mut objs = [None];
-            let mut returned = 0u32;
-            let hr = unsafe { enumerator.Next(5000, &mut objs, &mut returned) };
-            if hr.is_err() {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                continue;
-            }
-            if returned == 0 {
-                continue;
-            }
-            if let Some(obj) = objs[0].take() {
-                if let Some(code) = read_u32_prop(&obj, "Force") {
-                    crate::maintenance::logger::info(&format!(
-                        "OemWMIEvent Force=0x{code:X} (low16=0x{:X})",
-                        code & 0xFFFF
-                    ));
-                    on_event(code & 0xFFFF);
+    let stop = Arc::new(AtomicBool::new(false));
+    let raw_event = unsafe { CreateEventW(None, true, false, None) }
+        .map(|h| h.0 as isize)
+        .unwrap_or(0);
+    let stop_event = Arc::new(EventHandleGuard(raw_event));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let stop_t = Arc::clone(&stop);
+    let event_t = Arc::clone(&stop_event);
+    let done_t = Arc::clone(&done);
+
+    let spawned = std::thread::Builder::new()
+        .name("md-oem-wmi".into())
+        .spawn(move || {
+            struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    let (lock, cv) = &*self.0;
+                    if let Ok(mut g) = lock.lock() {
+                        *g = true;
+                    }
+                    cv.notify_all();
                 }
             }
+            let _done_guard = DoneGuard(done_t);
+            crate::native::win32::opt_out_thread_efficiency_mode(true);
+            let _com = match ComGuard::init_mta() {
+                Ok(c) => c,
+                Err(e) => {
+                    crate::maintenance::logger::info(&format!("OemWMIEvent COM init failed: {e}"));
+                    return;
+                }
+            };
+            let services = match connect(r"root\wmi") {
+                Ok(s) => s,
+                Err(e) => {
+                    crate::maintenance::logger::info(&format!("OemWMIEvent connect failed: {e}"));
+                    return;
+                }
+            };
+            let wql = BSTR::from("WQL");
+            let query = BSTR::from("SELECT * FROM OemWMIEvent");
+            let enumerator = match unsafe {
+                services.ExecNotificationQuery(
+                    &wql,
+                    &query,
+                    WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                    None,
+                )
+            } {
+                Ok(e) => e,
+                Err(e) => {
+                    crate::maintenance::logger::info(&format!(
+                        "OemWMIEvent ExecNotificationQuery failed: {e}"
+                    ));
+                    return;
+                }
+            };
+            crate::maintenance::logger::info("OemWMIEvent listener started");
+
+            while !stop_t.load(Ordering::Acquire) {
+                let mut objs = [None];
+                let mut returned = 0u32;
+                let hr = unsafe { enumerator.Next(5000, &mut objs, &mut returned) };
+                if stop_t.load(Ordering::Acquire) {
+                    break;
+                }
+                if hr.is_err() {
+                    if event_t.0 != 0 {
+                        let _ = unsafe {
+                            WaitForSingleObject(HANDLE(event_t.0 as *mut _), 2000)
+                        };
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    }
+                    continue;
+                }
+                if returned == 0 {
+                    continue;
+                }
+                if let Some(obj) = objs[0].take() {
+                    if let Some(code) = read_u32_prop(&obj, "Force") {
+                        crate::maintenance::logger::info(&format!(
+                            "OemWMIEvent Force=0x{code:X} (low16=0x{:X})",
+                            code & 0xFFFF
+                        ));
+                        on_event(code & 0xFFFF);
+                    }
+                }
+            }
+            crate::maintenance::logger::info("OemWMIEvent listener stopped");
+        });
+
+    if spawned.is_err() {
+        let (lock, cv) = &*done;
+        if let Ok(mut g) = lock.lock() {
+            *g = true;
         }
-    });
+        cv.notify_all();
+    }
+
+    OemWmiWatcher {
+        stop,
+        stop_event,
+        done,
+    }
 }
 
 /// Executes a read-only WQL query and returns the string value of `prop` from the first row.

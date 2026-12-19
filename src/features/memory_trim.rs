@@ -148,7 +148,7 @@ use windows_sys::Win32::{
     Security::*,
     System::{
         LibraryLoader::{GetModuleHandleW, GetProcAddress},
-        ProcessStatus::{EmptyWorkingSet, EnumProcesses},
+        ProcessStatus::{EmptyWorkingSet, EnumProcesses, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
         Threading::*,
     },
@@ -231,11 +231,31 @@ fn owner(process: HANDLE) -> Result<Vec<usize>, String> {
             &mut len,
         )
     } == 0
+        || (len as usize) < size_of::<TOKEN_USER>()
     {
         return Err(last_error());
     }
     Ok(buf)
 }
+const MIN_TRIM_WS_BYTES: usize = 24 * 1024 * 1024;
+
+fn process_working_set_bytes(process: HANDLE) -> Option<usize> {
+    unsafe {
+        let mut pmc: PROCESS_MEMORY_COUNTERS = zeroed();
+        pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if K32GetProcessMemoryInfo(process, &mut pmc, pmc.cb) != 0 {
+            Some(pmc.WorkingSetSize)
+        } else {
+            None
+        }
+    }
+}
+
+/// Conservative threshold: skip processes below 24 MiB or with unreadable working set.
+fn should_trim_working_set(ws_bytes: Option<usize>) -> bool {
+    ws_bytes.is_some_and(|ws| ws >= MIN_TRIM_WS_BYTES)
+}
+
 fn should_skip_pid(
     pid: u32,
     current_pid: u32,
@@ -311,6 +331,9 @@ fn trim_candidate(
             return CandidateResult::Skipped;
         };
         if excluded(name) || excluded_app_path(Path::new(&path), app_dir) {
+            return CandidateResult::Skipped;
+        }
+        if !should_trim_working_set(process_working_set_bytes(h.0)) {
             return CandidateResult::Skipped;
         }
         if EmptyWorkingSet(h.0) != 0 {
@@ -501,10 +524,13 @@ fn resolve_effective_tier(tier: u8, privileged: bool) -> u8 {
         tier
     }
 }
+/// Global memory-list commands (tier 2/3) purge Standby lists system-wide and cannot enforce
+/// per-process exclusions; global Empty Working Sets (cmd=2) is intentionally omitted so
+/// foreground/excluded processes keep their resident working sets intact.
 fn commands_for_tier(tier: u8) -> &'static [u32] {
     match tier {
-        2 => &[2, 5],
-        3 => &[2, 5, 4],
+        2 => &[5],
+        3 => &[5, 4],
         _ => &[],
     }
 }
@@ -682,8 +708,16 @@ mod tests {
     #[test]
     fn deep_commands_never_flush_modified_pages() {
         assert!(commands_for_tier(1).is_empty());
-        assert_eq!(commands_for_tier(2), &[2, 5]);
-        assert_eq!(commands_for_tier(3), &[2, 5, 4]);
+        assert_eq!(commands_for_tier(2), &[5]);
+        assert_eq!(commands_for_tier(3), &[5, 4]);
+    }
+
+    #[test]
+    fn working_set_threshold_skips_small_and_unknown_processes() {
+        assert!(!should_trim_working_set(None));
+        assert!(!should_trim_working_set(Some(MIN_TRIM_WS_BYTES - 1)));
+        assert!(should_trim_working_set(Some(MIN_TRIM_WS_BYTES)));
+        assert!(should_trim_working_set(Some(128 * 1024 * 1024)));
     }
 
     #[test]

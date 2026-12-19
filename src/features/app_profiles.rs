@@ -3,7 +3,7 @@ use crate::hardware::privileged;
 use crate::maintenance::logger;
 use crate::native::registry::{self, H_SUPER_KEY};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -33,6 +33,9 @@ struct SavedBaseline {
 }
 
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+static WATCHER_STOP: AtomicBool = AtomicBool::new(false);
+static WATCHER_TID: AtomicU32 = AtomicU32::new(0);
+static WATCHER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 static ACTIVE_STATE: OnceLock<Mutex<(Option<String>, Option<SavedBaseline>)>> = OnceLock::new();
 
 fn state_lock() -> &'static Mutex<(Option<String>, Option<SavedBaseline>)> {
@@ -60,8 +63,11 @@ pub fn is_enabled() -> bool {
 pub fn set_enabled(enabled: bool) -> Result<(), String> {
     registry::write_hkcu_flag(H_SUPER_KEY, "AppProfiles.Enabled", Some(enabled))?;
     if enabled {
-        start_watcher();
+        if !crate::reactor::is_window_only_mode() {
+            start_watcher();
+        }
     } else {
+        stop_watcher();
         restore_baseline_if_active();
     }
     Ok(())
@@ -229,56 +235,119 @@ fn on_foreground_changed(hwnd: windows::Win32::Foundation::HWND) {
     }
 }
 
+/// Stops the foreground window watcher thread cleanly and ensures `UnhookWinEvent` runs.
+pub fn stop_watcher() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+
+    WATCHER_STOP.store(true, Ordering::SeqCst);
+    let tid = WATCHER_TID.load(Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+    let handle = WATCHER_THREAD.lock().ok().and_then(|mut g| g.take());
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
+    WATCHER_STARTED.store(false, Ordering::SeqCst);
+    WATCHER_TID.store(0, Ordering::SeqCst);
+}
+
+pub fn sync_watcher() {
+    if is_enabled() {
+        start_watcher();
+    } else {
+        stop_watcher();
+        restore_baseline_if_active();
+    }
+}
+
 /// Starts the zero-polling `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` watcher thread.
 pub fn start_watcher() {
-    if !is_enabled() || WATCHER_STARTED.swap(true, Ordering::SeqCst) {
+    if !is_enabled() {
         return;
     }
-    std::thread::spawn(|| {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-        use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, GetMessageW, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG,
-            WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-        };
+    if WATCHER_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    WATCHER_STOP.store(false, Ordering::SeqCst);
+    let handle = std::thread::Builder::new()
+        .name("md-app-profiles".into())
+        .spawn(|| {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::System::Threading::GetCurrentThreadId;
+            use windows::Win32::UI::Accessibility::{
+                SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{
+                DispatchMessageW, GetMessageW, PeekMessageW, TranslateMessage,
+                EVENT_SYSTEM_FOREGROUND, MSG, PM_NOREMOVE, WINEVENT_OUTOFCONTEXT,
+                WINEVENT_SKIPOWNPROCESS,
+            };
 
-        unsafe extern "system" fn hook_proc(
-            _hook: HWINEVENTHOOK,
-            event: u32,
-            hwnd: HWND,
-            _id_object: i32,
-            _id_child: i32,
-            _event_thread: u32,
-            _event_time: u32,
-        ) {
-            if event == EVENT_SYSTEM_FOREGROUND {
-                on_foreground_changed(hwnd);
+            unsafe extern "system" fn hook_proc(
+                _hook: HWINEVENTHOOK,
+                event: u32,
+                hwnd: HWND,
+                _id_object: i32,
+                _id_child: i32,
+                _event_thread: u32,
+                _event_time: u32,
+            ) {
+                if event == EVENT_SYSTEM_FOREGROUND {
+                    on_foreground_changed(hwnd);
+                }
+            }
+
+            unsafe {
+                // Force creation of this thread's message queue before publishing its TID.
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                WATCHER_TID.store(GetCurrentThreadId(), Ordering::SeqCst);
+
+                if WATCHER_STOP.load(Ordering::SeqCst) || !is_enabled() {
+                    WATCHER_TID.store(0, Ordering::SeqCst);
+                    WATCHER_STARTED.store(false, Ordering::SeqCst);
+                    return;
+                }
+
+                let hook = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(hook_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                if hook.is_invalid() {
+                    WATCHER_TID.store(0, Ordering::SeqCst);
+                    WATCHER_STARTED.store(false, Ordering::SeqCst);
+                    return;
+                }
+                while !WATCHER_STOP.load(Ordering::SeqCst)
+                    && GetMessageW(&mut msg, None, 0, 0).as_bool()
+                {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let _ = UnhookWinEvent(hook);
+            }
+            WATCHER_TID.store(0, Ordering::SeqCst);
+            WATCHER_STARTED.store(false, Ordering::SeqCst);
+        });
+    match handle {
+        Ok(h) => {
+            if let Ok(mut slot) = WATCHER_THREAD.lock() {
+                *slot = Some(h);
             }
         }
-
-        unsafe {
-            let hook = SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
-                None,
-                Some(hook_proc),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            );
-            if hook.is_invalid() {
-                WATCHER_STARTED.store(false, Ordering::SeqCst);
-                return;
-            }
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            let _ = UnhookWinEvent(hook);
+        Err(_) => {
+            WATCHER_STARTED.store(false, Ordering::SeqCst);
         }
-        WATCHER_STARTED.store(false, Ordering::SeqCst);
-    });
+    }
 }
 
 #[cfg(test)]

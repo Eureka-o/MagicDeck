@@ -160,8 +160,10 @@ pub enum MainMsg {
     FanPreset(&'static str),
     FanCurvePoint { idx: usize, value: u8 },
     // GPU OC & Power Limits
+    GpuOcDraft { core: i32, mem: i32 },
+    GpuOcApply,
     GpuOcClocks { core: i32, mem: i32 },
-    GpuOcWorkerDone(Result<(), String>),
+    GpuOcWorkerDone { applied: (i32, i32), result: Result<(), String> },
     ToggleGpuOcBoot(bool),
     GpuPowerLimits { tgp: u32, temp: u32, cpu: u32 },
     NvFpsLimit(u32),
@@ -241,7 +243,7 @@ pub struct MainWindow {
     backup_timer: Option<ComponentTimer>,
     snapshots: RefreshQueue,
     gpu_oc_in_flight: bool,
-    gpu_oc_pending: Option<(i32, i32)>,
+    gpu_oc_draft: Option<(i32, i32)>,
     error: Option<String>,
     info: Option<String>,
     driver_profile: drivers::DriverProfile,
@@ -310,9 +312,13 @@ impl Component for MainWindow {
                 Some((tag, url)) => (Some(tf("Version {0} is out", &[&tag])), Some(url)),
                 None => (None, None),
             };
-        let snap = collect_snapshot(true);
+        let snap = collect_snapshot(false);
         let custom_charge_start = snap.charge.custom_start;
         let custom_charge_end = snap.charge.custom_end;
+        let mut snapshots = RefreshQueue::default();
+        if snapshots.request(false) {
+            Self::start_snapshot(ctx, false);
+        }
         let mut this = Self {
             snap,
             page: initial_page,
@@ -320,9 +326,9 @@ impl Component for MainWindow {
             last_nav_seq: input.nav_seq,
             sensor_timer,
             backup_timer,
-            snapshots: RefreshQueue::default(),
+            snapshots,
             gpu_oc_in_flight: false,
-            gpu_oc_pending: None,
+            gpu_oc_draft: None,
             error: None,
             info: None,
             driver_profile: drivers::read_profile(),
@@ -374,11 +380,15 @@ impl Component for MainWindow {
 
         match msg {
             MainMsg::ExternalRefresh => self.request_snapshot(ctx, false),
-            MainMsg::SnapshotReady(s) => {
+            MainMsg::SnapshotReady(mut s) => {
                 if self.snapshots.finish() {
                     // A change arrived during the read. Don't revert the user's selection.
                     Self::start_snapshot(ctx, false);
                 } else {
+                    if self.gpu_oc_in_flight {
+                        s.gpu_oc.core_offset_mhz = self.snap.gpu_oc.core_offset_mhz;
+                        s.gpu_oc.mem_offset_mhz = self.snap.gpu_oc.mem_offset_mhz;
+                    }
                     self.snap = s;
                 }
             }
@@ -393,14 +403,16 @@ impl Component for MainWindow {
             }
             MainMsg::Navigate(None) => {}
             MainMsg::TickSensors => {
+                let is_fg = win32::is_app_foreground();
+                win32::set_efficiency_mode(!is_fg);
                 let active_sensor_view =
                     matches!(self.page.as_str(), "home" | "performance" | "gpu" | "cooling")
-                        && win32::is_app_foreground();
+                        && is_fg;
                 let next_delay = if active_sensor_view {
                     self.request_snapshot(ctx, true);
                     Duration::from_secs(3)
                 } else {
-                    if !win32::is_app_foreground() {
+                    if !is_fg {
                         win32::trim_idle_memory();
                     }
                     Duration::from_secs(10)
@@ -820,7 +832,7 @@ impl Component for MainWindow {
                     self.run_priv_quiet("fan-point", &arg, ctx);
                 }
             }
-            MainMsg::GpuOcClocks { core, mem } => {
+            MainMsg::GpuOcDraft { core, mem } => {
                 let c_mhz = core.clamp(
                     crate::features::gpu_oc::CORE_MIN_MHZ,
                     crate::features::gpu_oc::CORE_MAX_MHZ,
@@ -829,34 +841,87 @@ impl Component for MainWindow {
                     crate::features::gpu_oc::MEM_MIN_MHZ,
                     crate::features::gpu_oc::MEM_MAX_MHZ,
                 );
-                self.snap.gpu_oc.core_offset_mhz = c_mhz;
-                self.snap.gpu_oc.mem_offset_mhz = m_mhz;
+                if c_mhz == self.snap.gpu_oc.core_offset_mhz
+                    && m_mhz == self.snap.gpu_oc.mem_offset_mhz
+                {
+                    self.gpu_oc_draft = None;
+                } else {
+                    self.gpu_oc_draft = Some((c_mhz, m_mhz));
+                }
                 self.error = None;
-                if self.gpu_oc_in_flight {
-                    self.gpu_oc_pending = Some((c_mhz, m_mhz));
-                } else {
-                    self.gpu_oc_in_flight = true;
-                    let arg = format!("{c_mhz},{m_mhz}");
-                    let done = ctx.completion();
-                    std::thread::spawn(move || {
-                        let res = privileged::run_action("gpu-oc", &arg, true);
-                        let _ = done.complete(MainMsg::GpuOcWorkerDone(res));
-                    });
-                }
             }
-            MainMsg::GpuOcWorkerDone(res) => {
-                if let Err(e) = res {
-                    self.error = Some(t(&e));
+            MainMsg::GpuOcApply => {
+                if self.gpu_oc_in_flight {
+                    return;
                 }
-                if let Some((next_c, next_m)) = self.gpu_oc_pending.take() {
-                    let arg = format!("{next_c},{next_m}");
-                    let done = ctx.completion();
-                    std::thread::spawn(move || {
-                        let res = privileged::run_action("gpu-oc", &arg, true);
-                        let _ = done.complete(MainMsg::GpuOcWorkerDone(res));
+                let (c_mhz, m_mhz) = self.gpu_oc_draft.unwrap_or((
+                    self.snap.gpu_oc.core_offset_mhz,
+                    self.snap.gpu_oc.mem_offset_mhz,
+                ));
+                let c_mhz = c_mhz.clamp(
+                    crate::features::gpu_oc::CORE_MIN_MHZ,
+                    crate::features::gpu_oc::CORE_MAX_MHZ,
+                );
+                let m_mhz = m_mhz.clamp(
+                    crate::features::gpu_oc::MEM_MIN_MHZ,
+                    crate::features::gpu_oc::MEM_MAX_MHZ,
+                );
+                self.error = None;
+                self.info = None;
+                self.gpu_oc_in_flight = true;
+                let arg = format!("{c_mhz},{m_mhz}");
+                let done = ctx.completion();
+                std::thread::spawn(move || {
+                    let result = privileged::run_action("gpu-oc", &arg, true);
+                    let _ = done.complete(MainMsg::GpuOcWorkerDone {
+                        applied: (c_mhz, m_mhz),
+                        result,
                     });
-                } else {
-                    self.gpu_oc_in_flight = false;
+                });
+            }
+            MainMsg::GpuOcClocks { core, mem } => {
+                if self.gpu_oc_in_flight {
+                    return;
+                }
+                let c_mhz = core.clamp(
+                    crate::features::gpu_oc::CORE_MIN_MHZ,
+                    crate::features::gpu_oc::CORE_MAX_MHZ,
+                );
+                let m_mhz = mem.clamp(
+                    crate::features::gpu_oc::MEM_MIN_MHZ,
+                    crate::features::gpu_oc::MEM_MAX_MHZ,
+                );
+                self.error = None;
+                self.info = None;
+                self.gpu_oc_in_flight = true;
+                let arg = format!("{c_mhz},{m_mhz}");
+                let done = ctx.completion();
+                std::thread::spawn(move || {
+                    let result = privileged::run_action("gpu-oc", &arg, true);
+                    let _ = done.complete(MainMsg::GpuOcWorkerDone {
+                        applied: (c_mhz, m_mhz),
+                        result,
+                    });
+                });
+            }
+            MainMsg::GpuOcWorkerDone { applied, result } => {
+                self.gpu_oc_in_flight = false;
+                match result {
+                    Ok(()) => {
+                        self.snap.gpu_oc.core_offset_mhz = applied.0;
+                        self.snap.gpu_oc.mem_offset_mhz = applied.1;
+                        self.gpu_oc_draft = None;
+                        self.error = None;
+                        self.info = Some(format!(
+                            "已应用并保存超频：核心 +{} MHz · 显存 +{} MHz",
+                            applied.0, applied.1
+                        ));
+                    }
+                    Err(e) => {
+                        self.error = Some(t(&e));
+                        self.info = None;
+                        self.snap.gpu_oc = crate::features::gpu_oc::read_state();
+                    }
                 }
             }
             MainMsg::ToggleGpuOcBoot(on) => {
@@ -4143,11 +4208,33 @@ impl MainWindow {
         }
         // NVIDIA overclock — dimmed when dGPU is off
         let oc_ok = g.is_dgpu_active();
+        let oc_busy = self.gpu_oc_in_flight;
         out.push(section_title(&t("NVIDIA overclock")));
-        let core = oc.core_offset_mhz;
-        let mem = oc.mem_offset_mhz;
+        let saved_core = oc.core_offset_mhz;
+        let saved_mem = oc.mem_offset_mhz;
+        let (core, mem) = self.gpu_oc_draft.unwrap_or((saved_core, saved_mem));
+        let draft_dirty = self.gpu_oc_draft.is_some();
         let core_str = format!("+{core} MHz");
         let mem_str = format!("+{mem} MHz");
+        let core_sub = if draft_dirty && core != saved_core {
+            format!("范围 0 至 +200 MHz（步进 25 MHz） · 当前已应用 +{saved_core} MHz")
+        } else {
+            t("Range 0 to +200 MHz (step 25 MHz).")
+        };
+        let mem_sub = if draft_dirty && mem != saved_mem {
+            format!("范围 0 至 +500 MHz（步进 50 MHz） · 当前已应用 +{saved_mem} MHz")
+        } else {
+            t("Range 0 to +500 MHz (step 50 MHz).")
+        };
+        let apply_sub = if oc_busy {
+            "正在下发超频参数…".to_string()
+        } else if draft_dirty {
+            format!(
+                "待应用：核心 +{core} MHz · 显存 +{mem} MHz（已保存 +{saved_core} / +{saved_mem}）"
+            )
+        } else {
+            format!("当前已应用并保存：核心 +{saved_core} MHz · 显存 +{saved_mem} MHz")
+        };
         let mut oc_rows = Vec::new();
         if !oc_ok {
             let reason = if !oc.nvapi_supported {
@@ -4160,41 +4247,49 @@ impl MainWindow {
         oc_rows.extend([
             stepper_row(
                 &t("Core clock offset"),
-                Some(&t("Range 0 to +200 MHz (step 25 MHz).")),
+                Some(&core_sub),
                 &core_str,
-                oc_ok && core > crate::features::gpu_oc::CORE_MIN_MHZ,
-                oc_ok && core < crate::features::gpu_oc::CORE_MAX_MHZ,
+                oc_ok && !oc_busy && core > crate::features::gpu_oc::CORE_MIN_MHZ,
+                oc_ok && !oc_busy && core < crate::features::gpu_oc::CORE_MAX_MHZ,
                 c,
-                ctx.message(MainMsg::GpuOcClocks {
+                ctx.message(MainMsg::GpuOcDraft {
                     core: (core - 25).max(0),
                     mem,
                 }),
-                ctx.message(MainMsg::GpuOcClocks {
+                ctx.message(MainMsg::GpuOcDraft {
                     core: (core + 25).min(crate::features::gpu_oc::CORE_MAX_MHZ),
                     mem,
                 }),
             ),
             stepper_row(
                 &t("Memory clock offset"),
-                Some(&t("Range 0 to +500 MHz (step 50 MHz).")),
+                Some(&mem_sub),
                 &mem_str,
-                oc_ok && mem > crate::features::gpu_oc::MEM_MIN_MHZ,
-                oc_ok && mem < crate::features::gpu_oc::MEM_MAX_MHZ,
+                oc_ok && !oc_busy && mem > crate::features::gpu_oc::MEM_MIN_MHZ,
+                oc_ok && !oc_busy && mem < crate::features::gpu_oc::MEM_MAX_MHZ,
                 c,
-                ctx.message(MainMsg::GpuOcClocks {
+                ctx.message(MainMsg::GpuOcDraft {
                     core,
                     mem: (mem - 50).max(0),
                 }),
-                ctx.message(MainMsg::GpuOcClocks {
+                ctx.message(MainMsg::GpuOcDraft {
                     core,
                     mem: (mem + 50).min(crate::features::gpu_oc::MEM_MAX_MHZ),
                 }),
             ),
             button_row(
-                &t("Factory preset"),
-                Some(&t("+150 MHz core · +300 MHz memory")),
-                &t("Apply"),
-                oc_ok && !(core == 150 && mem == 300),
+                "应用超频",
+                Some(&apply_sub),
+                "应用超频",
+                oc_ok && !oc_busy,
+                c,
+                ctx.message(MainMsg::GpuOcApply),
+            ),
+            button_row(
+                "回滚到原厂预设",
+                Some("+150 MHz 核心 · +300 MHz 显存（直接下发并保存）"),
+                "回滚到原厂预设",
+                oc_ok && !oc_busy && !(saved_core == 150 && saved_mem == 300 && !draft_dirty),
                 c,
                 ctx.message(MainMsg::GpuOcClocks {
                     core: 150,
@@ -4205,7 +4300,7 @@ impl MainWindow {
                 &t("Reset overclock"),
                 Some(&t("Restore stock GPU clocks (0 / 0).")),
                 &t("Reset"),
-                oc_ok && (core != 0 || mem != 0),
+                oc_ok && !oc_busy && (saved_core != 0 || saved_mem != 0 || draft_dirty),
                 c,
                 ctx.message(MainMsg::GpuOcClocks { core: 0, mem: 0 }),
             ),

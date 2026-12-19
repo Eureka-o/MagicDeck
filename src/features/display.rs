@@ -668,21 +668,23 @@ pub fn apply_custom_icc_profile(path: &str) -> Result<String, String> {
 
     unsafe {
         let dll_w: Vec<u16> = "mscms.dll".encode_utf16().chain(std::iter::once(0)).collect();
-        let hmod = LoadLibraryW(PCWSTR(dll_w.as_ptr()))
-            .map_err(|e| format!("Failed to load mscms.dll: {e}"))?;
+        let lib = win32::LibGuard(
+            LoadLibraryW(PCWSTR(dll_w.as_ptr()))
+                .map_err(|e| format!("Failed to load mscms.dll: {e}"))?,
+        );
         let install: InstallFn = std::mem::transmute(
-            GetProcAddress(hmod, windows::core::s!("InstallColorProfileW"))
+            GetProcAddress(lib.as_raw(), windows::core::s!("InstallColorProfileW"))
                 .ok_or_else(|| "InstallColorProfileW missing".to_string())?,
         );
         let use_per_user: Option<UsePerUserFn> =
-            GetProcAddress(hmod, windows::core::s!("WcsSetUsePerUserProfiles"))
+            GetProcAddress(lib.as_raw(), windows::core::s!("WcsSetUsePerUserProfiles"))
                 .map(|p| std::mem::transmute(p));
         let assoc: AssocFn = std::mem::transmute(
-            GetProcAddress(hmod, windows::core::s!("WcsAssociateColorProfileWithDevice"))
+            GetProcAddress(lib.as_raw(), windows::core::s!("WcsAssociateColorProfileWithDevice"))
                 .ok_or_else(|| "WcsAssociateColorProfileWithDevice missing".to_string())?,
         );
         let set_def: Option<SetDefFn> =
-            GetProcAddress(hmod, windows::core::s!("WcsSetDefaultColorProfile"))
+            GetProcAddress(lib.as_raw(), windows::core::s!("WcsSetDefaultColorProfile"))
                 .map(|p| std::mem::transmute(p));
 
         let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
@@ -730,8 +732,9 @@ pub fn reset_custom_icc_profile() -> Result<(), String> {
     unsafe {
         let dll_w: Vec<u16> = "mscms.dll".encode_utf16().chain(std::iter::once(0)).collect();
         if let Ok(hmod) = LoadLibraryW(PCWSTR(dll_w.as_ptr())) {
+            let lib = win32::LibGuard(hmod);
             if let Some(p) =
-                GetProcAddress(hmod, windows::core::s!("WcsDisassociateColorProfileFromDevice"))
+                GetProcAddress(lib.as_raw(), windows::core::s!("WcsDisassociateColorProfileFromDevice"))
             {
                 let disassoc: DisassocFn = std::mem::transmute(p);
                 let name_w: Vec<u16> = file_name.encode_utf16().chain(std::iter::once(0)).collect();

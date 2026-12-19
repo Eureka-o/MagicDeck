@@ -44,10 +44,14 @@ pub fn is_nvapi_supported() -> bool {
                 windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::w!(
                     "nvapi64.dll"
                 ))
-                .is_ok()
+                .map(|h| {
+                    let _guard = win32::LibGuard(h);
+                    true
+                })
+                .unwrap_or(false)
             };
         }
-        probe_nvapi_gpu_handle().is_some()
+        probe_nvapi_gpu_handle()
     })
 }
 
@@ -101,16 +105,14 @@ pub fn apply_clocks(core_mhz: i32, mem_mhz: i32) -> Result<(), String> {
     }
     let core = core_mhz.clamp(CORE_MIN_MHZ, CORE_MAX_MHZ);
     let mem = mem_mhz.clamp(MEM_MIN_MHZ, MEM_MAX_MHZ);
-    let prev_core = registry::read_hkcu_dword(H_SUPER_KEY, "GpuOc.CoreMhz").map(|v| v as i32);
-    let prev_mem = registry::read_hkcu_dword(H_SUPER_KEY, "GpuOc.MemMhz").map(|v| v as i32);
-    if prev_core != Some(core) || (core == 0 && mem == 0) {
-        nvapi_set_pstate20_delta(0, core * 1000)?;
-        let _ = registry::write_hkcu_dword(H_SUPER_KEY, "GpuOc.CoreMhz", Some(core as u32));
-    }
-    if prev_mem != Some(mem) || (core == 0 && mem == 0) {
-        nvapi_set_pstate20_delta(4, mem * 1000)?;
-        let _ = registry::write_hkcu_dword(H_SUPER_KEY, "GpuOc.MemMhz", Some(mem as u32));
-    }
+    // Always write both domains to NVAPI so re-applying after driver reset or wake takes effect.
+    nvapi_set_pstate20_delta(0, core * 1000)?;
+    let _ = registry::write_hkcu_dword(H_SUPER_KEY, "GpuOc.CoreMhz", Some(core as u32));
+    nvapi_set_pstate20_delta(4, mem * 1000)?;
+    let _ = registry::write_hkcu_dword(H_SUPER_KEY, "GpuOc.MemMhz", Some(mem as u32));
+    crate::maintenance::logger::info(&format!(
+        "Applied GPU OC clocks: core=+{core} MHz, mem=+{mem} MHz"
+    ));
     Ok(())
 }
 
@@ -211,67 +213,70 @@ fn nvapi_drs_set_u32(setting_id: u32, value: u32) -> Result<(), String> {
     type DrsSetSettingFn =
         unsafe extern "C" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, *const u8) -> i32;
 
-    let qi = load_nvapi_query().ok_or_else(|| "nvapi64.dll not available".to_string())?;
-    unsafe {
-        let init_ptr = qi(0x0150_E828);
-        let create_ptr = qi(0x0694_D52E); // NvAPI_DRS_CreateSession
-        let load_ptr = qi(0x375D_BD6B); // NvAPI_DRS_LoadSettings
-        let base_ptr = qi(0xDA84_66A0); // NvAPI_DRS_GetBaseProfile
-        let set_ptr = qi(0x577D_D202); // NvAPI_DRS_SetSetting
-        let save_ptr = qi(0xFCBC_7E14); // NvAPI_DRS_SaveSettings
-        let destroy_ptr = qi(0xDAD9_CFF8); // NvAPI_DRS_DestroySession
-        if init_ptr.is_null()
-            || create_ptr.is_null()
-            || load_ptr.is_null()
-            || base_ptr.is_null()
-            || set_ptr.is_null()
-            || save_ptr.is_null()
-            || destroy_ptr.is_null()
-        {
-            return Err("NVAPI DRS functions not available".into());
+    let out = with_nvapi_session(|session| {
+        let qi = session.qi;
+        unsafe {
+            let init_ptr = qi(0x0150_E828);
+            let create_ptr = qi(0x0694_D52E); // NvAPI_DRS_CreateSession
+            let load_ptr = qi(0x375D_BD6B); // NvAPI_DRS_LoadSettings
+            let base_ptr = qi(0xDA84_66A0); // NvAPI_DRS_GetBaseProfile
+            let set_ptr = qi(0x577D_D202); // NvAPI_DRS_SetSetting
+            let save_ptr = qi(0xFCBC_7E14); // NvAPI_DRS_SaveSettings
+            let destroy_ptr = qi(0xDAD9_CFF8); // NvAPI_DRS_DestroySession
+            if init_ptr.is_null()
+                || create_ptr.is_null()
+                || load_ptr.is_null()
+                || base_ptr.is_null()
+                || set_ptr.is_null()
+                || save_ptr.is_null()
+                || destroy_ptr.is_null()
+            {
+                return Some(Err("NVAPI DRS functions not available".into()));
+            }
+            let init: NvApiInitFn = std::mem::transmute(init_ptr);
+            let _ = init();
+
+            let create: DrsCreateSessionFn = std::mem::transmute(create_ptr);
+            let load: DrsSessionFn = std::mem::transmute(load_ptr);
+            let get_base: DrsGetBaseProfileFn = std::mem::transmute(base_ptr);
+            let set_setting: DrsSetSettingFn = std::mem::transmute(set_ptr);
+            let save: DrsSessionFn = std::mem::transmute(save_ptr);
+            let destroy: DrsSessionFn = std::mem::transmute(destroy_ptr);
+
+            let mut session_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+            let rc = create(&mut session_ptr);
+            if rc != 0 || session_ptr.is_null() {
+                return Some(Err(format!("NvAPI_DRS_CreateSession failed ({rc})")));
+            }
+
+            let res = (|| -> Result<(), String> {
+                let rc = load(session_ptr);
+                if rc != 0 {
+                    return Err(format!("NvAPI_DRS_LoadSettings failed ({rc})"));
+                }
+                let mut profile: *mut core::ffi::c_void = core::ptr::null_mut();
+                let rc = get_base(session_ptr, &mut profile);
+                if rc != 0 || profile.is_null() {
+                    return Err(format!("NvAPI_DRS_GetBaseProfile failed ({rc})"));
+                }
+
+                let setting = build_drs_setting_buf(setting_id, value);
+                let rc = set_setting(session_ptr, profile, setting.as_ptr());
+                if rc != 0 {
+                    return Err(format!("NvAPI_DRS_SetSetting failed ({rc})"));
+                }
+                let rc = save(session_ptr);
+                if rc != 0 {
+                    return Err(format!("NvAPI_DRS_SaveSettings failed ({rc})"));
+                }
+                Ok(())
+            })();
+
+            let _ = destroy(session_ptr);
+            Some(res)
         }
-        let init: NvApiInitFn = std::mem::transmute(init_ptr);
-        let _ = init();
-
-        let create: DrsCreateSessionFn = std::mem::transmute(create_ptr);
-        let load: DrsSessionFn = std::mem::transmute(load_ptr);
-        let get_base: DrsGetBaseProfileFn = std::mem::transmute(base_ptr);
-        let set_setting: DrsSetSettingFn = std::mem::transmute(set_ptr);
-        let save: DrsSessionFn = std::mem::transmute(save_ptr);
-        let destroy: DrsSessionFn = std::mem::transmute(destroy_ptr);
-
-        let mut session: *mut core::ffi::c_void = core::ptr::null_mut();
-        let rc = create(&mut session);
-        if rc != 0 || session.is_null() {
-            return Err(format!("NvAPI_DRS_CreateSession failed ({rc})"));
-        }
-
-        let res = (|| -> Result<(), String> {
-            let rc = load(session);
-            if rc != 0 {
-                return Err(format!("NvAPI_DRS_LoadSettings failed ({rc})"));
-            }
-            let mut profile: *mut core::ffi::c_void = core::ptr::null_mut();
-            let rc = get_base(session, &mut profile);
-            if rc != 0 || profile.is_null() {
-                return Err(format!("NvAPI_DRS_GetBaseProfile failed ({rc})"));
-            }
-
-            let setting = build_drs_setting_buf(setting_id, value);
-            let rc = set_setting(session, profile, setting.as_ptr());
-            if rc != 0 {
-                return Err(format!("NvAPI_DRS_SetSetting failed ({rc})"));
-            }
-            let rc = save(session);
-            if rc != 0 {
-                return Err(format!("NvAPI_DRS_SaveSettings failed ({rc})"));
-            }
-            Ok(())
-        })();
-
-        let _ = destroy(session);
-        res
-    }
+    });
+    out.unwrap_or_else(|| Err("nvapi64.dll not available".to_string()))
 }
 
 pub fn apply_startup() {
@@ -293,45 +298,62 @@ type NvApiInitFn = unsafe extern "C" fn() -> i32;
 type NvApiEnumGpusFn = unsafe extern "C" fn(*mut *mut core::ffi::c_void, *mut u32) -> i32;
 type NvApiSetPstates20Fn = unsafe extern "C" fn(*mut core::ffi::c_void, *const u8) -> i32;
 
-static NVAPI_READY: OnceLock<bool> = OnceLock::new();
-static GPU_HANDLE_CACHE: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
-
-fn ensure_nvapi_initialized(qi: QueryInterfaceFn) -> bool {
-    *NVAPI_READY.get_or_init(|| unsafe {
-        let init_ptr = qi(0x0150_E828); // NvAPI_Initialize
-        if init_ptr.is_null() {
-            return false;
-        }
-        let init: NvApiInitFn = std::mem::transmute(init_ptr);
-        init() == 0
-    })
+struct NvApiSession {
+    // `_lib` MUST outlive all resolved NVAPI function pointers and GPU handle in this struct.
+    _lib: win32::LibGuard,
+    qi: QueryInterfaceFn,
+    initialized: bool,
+    gpu_handle: Option<usize>,
+    set_pstate20: Option<NvApiSetPstates20Fn>,
 }
 
-fn load_nvapi_query() -> Option<QueryInterfaceFn> {
-    static QI: OnceLock<Option<usize>> = OnceLock::new();
-    let ptr = *QI.get_or_init(|| {
+// SAFETY: `HMODULE` and NVAPI function pointers/GPU handle are protected by `NVAPI_SESSION`'s mutex
+// and remain valid until `_lib` is dropped (after clearing all cached pointers).
+unsafe impl Send for NvApiSession {}
+
+static NVAPI_SESSION: std::sync::Mutex<Option<NvApiSession>> = std::sync::Mutex::new(None);
+
+fn with_nvapi_session<R>(f: impl FnOnce(&mut NvApiSession) -> Option<R>) -> Option<R> {
+    let mut guard = NVAPI_SESSION.lock().ok()?;
+    if guard.is_none() {
         use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        unsafe {
-            let hmod = LoadLibraryW(windows::core::w!("nvapi64.dll")).ok()?;
-            let proc = GetProcAddress(hmod, windows::core::s!("nvapi_QueryInterface"))?;
-            Some(proc as usize)
-        }
-    });
-    ptr.map(|addr| unsafe { std::mem::transmute::<usize, QueryInterfaceFn>(addr) })
+        let hmod = unsafe { LoadLibraryW(windows::core::w!("nvapi64.dll")) }.ok()?;
+        let lib = win32::LibGuard(hmod);
+        let proc = unsafe { GetProcAddress(lib.as_raw(), windows::core::s!("nvapi_QueryInterface")) }?;
+        let qi: QueryInterfaceFn = unsafe { std::mem::transmute(proc) };
+        *guard = Some(NvApiSession {
+            _lib: lib,
+            qi,
+            initialized: false,
+            gpu_handle: None,
+            set_pstate20: None,
+        });
+    }
+    f(guard.as_mut()?)
 }
 
-fn probe_nvapi_gpu_handle() -> Option<*mut core::ffi::c_void> {
-    let qi = load_nvapi_query()?;
-    if !ensure_nvapi_initialized(qi) {
+fn ensure_session_initialized(session: &mut NvApiSession) -> bool {
+    if session.initialized {
+        return true;
+    }
+    let init_ptr = unsafe { (session.qi)(0x0150_E828) }; // NvAPI_Initialize
+    if init_ptr.is_null() {
+        return false;
+    }
+    let init: NvApiInitFn = unsafe { std::mem::transmute(init_ptr) };
+    session.initialized = unsafe { init() } == 0;
+    session.initialized
+}
+
+fn session_gpu_handle(session: &mut NvApiSession) -> Option<*mut core::ffi::c_void> {
+    if !ensure_session_initialized(session) {
         return None;
     }
-    if let Ok(g) = GPU_HANDLE_CACHE.lock() {
-        if let Some(addr) = *g {
-            return Some(addr as *mut core::ffi::c_void);
-        }
+    if let Some(addr) = session.gpu_handle {
+        return Some(addr as *mut core::ffi::c_void);
     }
     unsafe {
-        let enum_ptr = qi(0xE5AC_921F); // NvAPI_EnumPhysicalGPUs
+        let enum_ptr = (session.qi)(0xE5AC_921F); // NvAPI_EnumPhysicalGPUs
         if enum_ptr.is_null() {
             return None;
         }
@@ -341,37 +363,50 @@ fn probe_nvapi_gpu_handle() -> Option<*mut core::ffi::c_void> {
         if enum_gpus(handles.as_mut_ptr(), &mut count) != 0 || count == 0 {
             return None;
         }
-        if let Ok(mut g) = GPU_HANDLE_CACHE.lock() {
-            *g = Some(handles[0] as usize);
-        }
+        session.gpu_handle = Some(handles[0] as usize);
         Some(handles[0])
     }
+}
+
+/// Releases the cached `nvapi64.dll` module handle and clears all derived function pointers.
+pub fn unload_nvapi() {
+    if let Ok(mut guard) = NVAPI_SESSION.lock() {
+        *guard = None;
+    }
+}
+
+fn probe_nvapi_gpu_handle() -> bool {
+    with_nvapi_session(|session| session_gpu_handle(session).map(|_| ())).is_some()
 }
 
 /// Calls `NvAPI_GPU_SetPstates20` (`0x0F4DAE6B`) with `NV_GPU_PERF_PSTATES20_INFO_V2` (`0x00031CF8`).
 /// `domain_id`: `0` = Graphics/Core, `4` = Memory/VRAM.
 fn nvapi_set_pstate20_delta(domain_id: u32, delta_khz: i32) -> Result<(), String> {
-    let qi = load_nvapi_query().ok_or_else(|| "nvapi64.dll not available".to_string())?;
-    let gpu = probe_nvapi_gpu_handle().ok_or_else(|| "No active NVIDIA GPU found".to_string())?;
-    static SET_FN: OnceLock<Option<usize>> = OnceLock::new();
-    let set_addr = *SET_FN.get_or_init(|| {
-        let p = unsafe { qi(0x0F4D_AE6B) }; // NvAPI_GPU_SetPstates20
-        (!p.is_null()).then_some(p as usize)
-    });
-    let Some(set_addr) = set_addr else {
-        return Err("NvAPI_GPU_SetPstates20 not exported".into());
-    };
-
     let buf = build_pstate20_buf(domain_id, delta_khz);
-    let set_fn: NvApiSetPstates20Fn = unsafe { std::mem::transmute(set_addr) };
-    let rc = unsafe { set_fn(gpu, buf.as_ptr()) };
-    if rc != 0 {
-        if let Ok(mut g) = GPU_HANDLE_CACHE.lock() {
-            *g = None;
+    let out = with_nvapi_session(|session| {
+        let gpu = match session_gpu_handle(session) {
+            Some(g) => g,
+            None => return Some(Err("No active NVIDIA GPU found".to_string())),
+        };
+        if session.set_pstate20.is_none() {
+            let p = unsafe { (session.qi)(0x0F4D_AE6B) }; // NvAPI_GPU_SetPstates20
+            if p.is_null() {
+                return Some(Err("NvAPI_GPU_SetPstates20 not exported".into()));
+            }
+            session.set_pstate20 = Some(unsafe { std::mem::transmute::<_, NvApiSetPstates20Fn>(p) });
         }
-        return Err(format!("NvAPI_GPU_SetPstates20 failed (code {rc})"));
-    }
-    Ok(())
+        let set_fn = session.set_pstate20?;
+        let rc = unsafe { set_fn(gpu, buf.as_ptr()) };
+        if rc != 0 {
+            session.gpu_handle = None;
+            crate::maintenance::logger::warn(&format!(
+                "NvAPI_GPU_SetPstates20(domain={domain_id}, delta_khz={delta_khz}) failed (code {rc})"
+            ));
+            return Some(Err(format!("NvAPI_GPU_SetPstates20 failed (code {rc})")));
+        }
+        Some(Ok(()))
+    });
+    out.unwrap_or_else(|| Err("nvapi64.dll not available".to_string()))
 }
 
 #[cfg(test)]

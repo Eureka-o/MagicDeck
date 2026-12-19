@@ -37,6 +37,29 @@ impl CleanerPreferences {
     }
 }
 
+fn actionable_found(items: &[CleanItemReport], elevated: bool) -> HashSet<String> {
+    items
+        .iter()
+        .filter(|i| i.scanned && !manual_only(&i.id) && i.actionable(elevated))
+        .map(|i| i.id.clone())
+        .collect()
+}
+
+fn extract_sample_path(entry: &str) -> Option<&str> {
+    let trimmed = entry.trim();
+    let raw = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split_once("] ").map(|(_, p)| p.trim())?
+    } else {
+        trimmed
+    };
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
 fn recommended(items: &[CleanItemReport]) -> HashSet<String> {
     items
         .iter()
@@ -150,6 +173,7 @@ pub struct CleanerState {
     report: DiskCleanScanReport,
     checked_ids: HashSet<String>,
     last_scanned_batch: Vec<String>,
+    last_scan_incremental: bool,
     collapsed_cats: HashSet<String>,
     results_only: bool,
     selected_id: Option<String>,
@@ -184,6 +208,7 @@ impl Default for CleanerState {
             report: skeleton,
             checked_ids,
             last_scanned_batch: Vec::new(),
+            last_scan_incremental: false,
             results_only: false,
             collapsed_cats: CATEGORY_ORDER
                 .iter()
@@ -196,7 +221,7 @@ impl Default for CleanerState {
             busy: false,
             confirm_action: None,
             progress_pct: 0,
-            status_text: "全面扫描会检查所有项目，保留当前勾选。勾选和删除方式自动保存。".into(),
+            status_text: "勾选项目后扫描（新增项自动补扫，保留已有结果）；选项与删除方式自动保存。".into(),
             space_targets,
             space_target_root,
             space_scanning: false,
@@ -244,6 +269,31 @@ impl CleanerState {
             .count()
     }
 
+    fn scan_batch(&self, all: bool) -> (Vec<String>, bool) {
+        if all {
+            return (
+                self.report.items.iter().map(|i| i.id.clone()).collect(),
+                false,
+            );
+        }
+        let checked_items: Vec<&CleanItemReport> = self
+            .report
+            .items
+            .iter()
+            .filter(|i| self.checked_ids.contains(&i.id))
+            .collect();
+        let unscanned: Vec<String> = checked_items
+            .iter()
+            .filter(|i| !i.scanned)
+            .map(|i| i.id.clone())
+            .collect();
+        if !unscanned.is_empty() && unscanned.len() < checked_items.len() {
+            (unscanned, true)
+        } else {
+            (checked_items.iter().map(|i| i.id.clone()).collect(), false)
+        }
+    }
+
     fn start_scan(&mut self, ctx: &ComponentContext<MainWindow>, all: bool) -> Option<String> {
         if self.scanning || self.busy {
             return None;
@@ -251,25 +301,25 @@ impl CleanerState {
         if !all && self.checked_ids.is_empty() {
             return Some("请先勾选至少一个需要扫描的清理项".into());
         }
-        let selected: Vec<String> = self
-            .report
-            .items
-            .iter()
-            .filter(|i| all || self.checked_ids.contains(&i.id))
-            .map(|i| i.id.clone())
-            .collect();
+        let (selected, incremental) = self.scan_batch(all);
+        let selected_set: HashSet<&str> = selected.iter().map(String::as_str).collect();
         self.results_only = false;
         self.last_scanned_batch = selected.clone();
+        self.last_scan_incremental = incremental;
         for item in &mut self.report.items {
-            item.invalidate(if all || self.checked_ids.contains(&item.id) {
-                "扫描中…"
-            } else {
-                "未扫描"
-            });
+            if selected_set.contains(item.id.as_str()) {
+                item.invalidate("扫描中…");
+            } else if !incremental && !all && !item.scanned {
+                item.invalidate("未扫描");
+            }
         }
         self.scanning = true;
         self.progress_pct = 2;
-        self.status_text = format!("正在扫描 {} 项，勾选范围保持不变…", selected.len());
+        self.status_text = if incremental {
+            format!("正在补扫新增 {} 项，保留已有扫描结果…", selected.len())
+        } else {
+            format!("正在扫描 {} 项，勾选范围保持不变…", selected.len())
+        };
         let sender = ctx.completion();
         let elev = win32::is_elevated();
         std::thread::spawn(move || {
@@ -423,8 +473,13 @@ impl CleanerState {
                     })
                     .map(|s| s.to_string())
                     .collect();
+                let verb = if self.last_scan_incremental {
+                    "已补扫"
+                } else {
+                    "已扫描"
+                };
                 self.status_text = format!(
-                    "已扫描 {} 项，用时 {:.1} 秒。{}",
+                    "{verb} {} 项，用时 {:.1} 秒。{}",
                     self.last_scanned_batch.len(),
                     report.scan_ms as f64 / 1000.0,
                     if issue.is_some() {
@@ -485,6 +540,10 @@ impl CleanerState {
                         return (None, None);
                     }
                     "default" => self.checked_ids = recommended(&self.report.items),
+                    "found" => {
+                        let elev = win32::is_elevated();
+                        self.checked_ids = actionable_found(&self.report.items, elev);
+                    }
                     "all" => {
                         self.checked_ids = self
                             .report
@@ -1235,10 +1294,15 @@ impl CleanerState {
         let scan_label = if self.scanning {
             "扫描中…".to_string()
         } else if unscanned_cnt > 0 && !self.checked_ids.is_empty() {
-            format!("扫描选中项 ({selected})")
+            if unscanned_cnt < selected {
+                format!("补扫新增 ({unscanned_cnt})")
+            } else {
+                format!("扫描选中项 ({selected})")
+            }
         } else {
             "重新扫描".to_string()
         };
+        let has_scanned = self.report.items.iter().any(|i| i.scanned);
 
         let action_bar = Grid::new()
             .columns([GridLength::Star(1.0), GridLength::Auto])
@@ -1265,6 +1329,12 @@ impl CleanerState {
                             false,
                             !is_locked,
                             ctx.message(MainMsg::Cleaner(CleanerMsg::SelectPreset("all"))),
+                        ),
+                        hand_btn(
+                            "选可清",
+                            false,
+                            !is_locked && has_scanned,
+                            ctx.message(MainMsg::Cleaner(CleanerMsg::SelectPreset("found"))),
                         ),
                         hand_btn(
                             "清空结果",
@@ -1646,6 +1716,18 @@ impl CleanerState {
         }
 
         if !item.sample_paths.is_empty() {
+            if let Some(first_path) = item.sample_paths.iter().find_map(|s| extract_sample_path(s))
+            {
+                children.push(hand_btn_wide(
+                    "定位首位样本",
+                    false,
+                    !self.scanning && !self.busy,
+                    120.0,
+                    ctx.message(MainMsg::Cleaner(CleanerMsg::RevealSpacePath(
+                        first_path.to_string(),
+                    ))),
+                ));
+            }
             children.push(
                 TextBlock::new()
                     .text(format!(
@@ -1931,5 +2013,30 @@ mod tests {
             .iter()
             .all(|i| CATEGORY_ORDER.contains(&i.category.as_str())));
         assert!(report.items.iter().all(|i| !i.actionable(true)));
+    }
+
+    #[test]
+    fn sample_path_extraction_and_incremental_scan_behave_safely() {
+        assert_eq!(
+            extract_sample_path(r"[12.3 MB] C:\Users\me\AppData\Local\Temp\foo.tmp"),
+            Some(r"C:\Users\me\AppData\Local\Temp\foo.tmp")
+        );
+        assert_eq!(
+            extract_sample_path(r"D:\Cache\item.bin"),
+            Some(r"D:\Cache\item.bin")
+        );
+        assert_eq!(extract_sample_path("无可用路径说明"), None);
+
+        let mut st = CleanerState::default();
+        st.checked_ids = HashSet::from(["win_user_temp".into(), "dev_cargo".into()]);
+        if let Some(it) = st.report.items.iter_mut().find(|i| i.id == "win_user_temp") {
+            it.scanned = true;
+            it.reclaimable_bytes = 1024;
+            it.file_count = 1;
+        }
+        let (batch, inc) = st.scan_batch(false);
+        assert!(inc);
+        assert_eq!(batch, vec!["dev_cargo".to_string()]);
+        assert!(!actionable_found(&st.report.items, true).contains(BIN));
     }
 }
