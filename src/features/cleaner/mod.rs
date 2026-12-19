@@ -279,6 +279,7 @@ mod tests;
 
 use catalog::*;
 #[cfg(test)]
+#[cfg(test)]
 use execute::*;
 use policy::*;
 use space::*;
@@ -291,7 +292,7 @@ pub use catalog::{
 pub use execute::{execute_disk_cleanup, execute_disk_cleanup_with_progress};
 pub use policy::{
     compare_version_parts, dedup_numeric_plugin_dirs, dedup_semver_files, dedup_wps_addon_dirs,
-    is_excluded_path, is_recent_file, parse_semver_like,
+    is_excluded_path, is_recent_file, parse_semver_like, query_drive_spaces, DriveSpaceInfo,
 };
 pub use scan::scan_selected_disk_cleanup_with_progress;
 pub use space::{

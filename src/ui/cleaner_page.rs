@@ -1,12 +1,11 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 use windows_reactor::*;
 
 use super::main_window::{MainMsg, MainWindow, UiColors};
 use crate::features::cleaner::{
     self, CleanItemReport, DiskCleanExecuteCmd, DiskCleanExecuteResult, DiskCleanScanReport,
-    DiskSpaceAnalysisReport, SpaceHogEntry,
+    DriveSpaceInfo,
 };
 use crate::native::{registry, win32};
 use serde::{Deserialize, Serialize};
@@ -113,26 +112,46 @@ const CATEGORY_ORDER: &[&str] = &[
     "深度优化与驱动",
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CleanerTab {
-    Clean,
-    Space,
+fn category_check_state(
+    cat_items: &[&CleanItemReport],
+    checked_ids: &HashSet<String>,
+) -> Option<bool> {
+    let selectable: Vec<_> = cat_items.iter().filter(|i| !manual_only(&i.id)).collect();
+    if !selectable.is_empty() {
+        let checked = selectable
+            .iter()
+            .filter(|i| checked_ids.contains(&i.id))
+            .count();
+        if checked == 0 {
+            Some(false)
+        } else if checked == selectable.len() {
+            Some(true)
+        } else {
+            None
+        }
+    } else {
+        let checked = cat_items
+            .iter()
+            .filter(|i| checked_ids.contains(&i.id))
+            .count();
+        if checked == 0 {
+            Some(false)
+        } else if checked == cat_items.len() {
+            Some(true)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone)]
 enum ConfirmAction {
     CleanSelected,
     RestoreWinsxsHealth,
-    RecycleSpaceFile {
-        path: String,
-        name: String,
-        bytes: u64,
-    },
 }
 
 #[derive(Clone)]
 pub enum CleanerMsg {
-    SwitchTab(u8),   // 0 = Clean, 1 = Space
     StartScan(bool), // true scans the whole catalog without changing checked items
     ScanProgress {
         pct: u8,
@@ -150,27 +169,19 @@ pub enum CleanerMsg {
         checked: bool,
     },
     ToggleRecycleBin(bool),
-    SelectPreset(&'static str), // "default" | "all" | "none" | "reset"
+    SelectPreset(&'static str), // "default" | "all" | "none" | "reset" | "found" | "collapse"
+    MenuAction(Option<usize>),
     RequestClean,
     RequestRestoreHealth,
     ConfirmDialogClosed(ContentDialogResult),
     OpDone(Result<DiskCleanExecuteResult, String>),
-    SpaceFileDone {
-        path: String,
-        result: Result<u64, String>,
-    },
     CancelCurrent,
-    SelectSpaceTarget(String),
-    StartSpaceAnalysis,
-    SpaceProgress { pct: u8, stage: String },
-    SpaceDone(DiskSpaceAnalysisReport),
     RevealSpacePath(String),
-    RequestRecycleSpaceFile { path: String, name: String, bytes: u64 },
 }
 
 pub struct CleanerState {
-    tab: CleanerTab,
     report: DiskCleanScanReport,
+    drive_spaces: Vec<DriveSpaceInfo>,
     checked_ids: HashSet<String>,
     last_scanned_batch: Vec<String>,
     last_scan_incremental: bool,
@@ -183,29 +194,20 @@ pub struct CleanerState {
     confirm_action: Option<ConfirmAction>,
     progress_pct: u8,
     status_text: String,
-    space_targets: Vec<(String, String)>,
-    space_target_root: String,
-    space_scanning: bool,
-    space_progress_pct: u8,
-    space_status_text: String,
-    space_report: Option<DiskSpaceAnalysisReport>,
+    menu_seq: u64,
 }
 
 impl Default for CleanerState {
     fn default() -> Self {
         let skeleton = cleaner::preset_catalog_skeleton();
+        let drive_spaces = cleaner::query_drive_spaces();
         let value = registry::get_hkcu_string(PREFERENCES_KEY);
         let (checked_ids, use_recycle_bin) =
             CleanerPreferences::load(&skeleton.items, value.as_deref());
         let selected_id = Some("win_user_temp".to_owned());
-        let space_targets = cleaner::space_analysis_targets();
-        let space_target_root = space_targets
-            .first()
-            .map(|(p, _)| p.clone())
-            .unwrap_or_else(|| r"C:\".to_string());
         Self {
-            tab: CleanerTab::Clean,
             report: skeleton,
+            drive_spaces,
             checked_ids,
             last_scanned_batch: Vec::new(),
             last_scan_incremental: false,
@@ -221,18 +223,33 @@ impl Default for CleanerState {
             busy: false,
             confirm_action: None,
             progress_pct: 0,
-            status_text: "勾选项目后扫描（新增项自动补扫，保留已有结果）；选项与删除方式自动保存。".into(),
-            space_targets,
-            space_target_root,
-            space_scanning: false,
-            space_progress_pct: 0,
-            space_status_text: "选择目标盘或用户目录后，点击“开始分析空间”".into(),
-            space_report: None,
+            status_text: "点击“扫描垃圾”检测可释放空间，勾选与删除方式自动保存。".into(),
+            menu_seq: 0,
         }
     }
 }
 
 impl CleanerState {
+    pub fn background_banner(&self) -> Option<(String, String)> {
+        if self.scanning {
+            Some((
+                format!("正在扫描垃圾（{}%）", self.progress_pct),
+                "请勿关闭前台窗口；切换到其他页面不会中断后台扫描。".into(),
+            ))
+        } else if self.busy {
+            Some((
+                format!("正在清理垃圾（{}%）", self.progress_pct),
+                "请勿关闭前台窗口；切换到其他页面不会中断后台清理。".into(),
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub fn completion_banner(&self) -> String {
+        self.status_text.clone()
+    }
+
     fn save_choices(&self) -> (Option<String>, Option<String>) {
         let prefs = CleanerPreferences {
             checked: self
@@ -345,34 +362,12 @@ impl CleanerState {
         None
     }
 
-    fn start_space_analysis(&mut self, ctx: &ComponentContext<MainWindow>) {
-        if self.space_scanning {
-            return;
-        }
-        self.space_scanning = true;
-        self.space_progress_pct = 3;
-        self.space_status_text = format!("正在分析 {} 的大目录与大文件…", self.space_target_root);
-        let root = PathBuf::from(&self.space_target_root);
-        let sender = ctx.completion();
-        std::thread::spawn(move || {
-            let report = cleaner::analyze_disk_space_with_progress(&root, |pct, stage| {
-                let _ = sender.clone().complete(MainMsg::Cleaner(
-                    CleanerMsg::SpaceProgress {
-                        pct,
-                        stage: stage.to_string(),
-                    },
-                ));
-            });
-            let _ = sender.complete(MainMsg::Cleaner(CleanerMsg::SpaceDone(report)));
-        });
-    }
-
     pub fn update(
         &mut self,
         msg: CleanerMsg,
         ctx: &ComponentContext<MainWindow>,
     ) -> (Option<String>, Option<String>) {
-        if (self.busy || self.scanning || self.space_scanning || self.confirm_action.is_some())
+        if (self.busy || self.scanning || self.confirm_action.is_some())
             && matches!(
                 &msg,
                 CleanerMsg::StartScan(_)
@@ -380,34 +375,22 @@ impl CleanerState {
                     | CleanerMsg::SetCategoryChecked { .. }
                     | CleanerMsg::ToggleRecycleBin(_)
                     | CleanerMsg::SelectPreset(_)
+                    | CleanerMsg::MenuAction(_)
                     | CleanerMsg::RequestClean
                     | CleanerMsg::RequestRestoreHealth
-                    | CleanerMsg::StartSpaceAnalysis
-                    | CleanerMsg::SelectSpaceTarget(_)
-                    | CleanerMsg::RequestRecycleSpaceFile { .. }
             )
         {
             return (None, None);
         }
         match msg {
-            CleanerMsg::SwitchTab(idx) => {
-                self.tab = if idx == 1 {
-                    CleanerTab::Space
-                } else {
-                    CleanerTab::Clean
-                };
-                (None, None)
-            }
             CleanerMsg::StartScan(all) => (self.start_scan(ctx, all), None),
             CleanerMsg::CancelCurrent => {
-                if self.scanning || self.busy || self.space_scanning {
+                if self.scanning || self.busy {
                     cleaner::request_cancel();
                     if self.scanning {
                         self.status_text = "正在取消扫描…".into();
                     } else if self.busy {
                         self.status_text = "正在取消后续清理（等待当前文件/数据库收尾）…".into();
-                    } else if self.space_scanning {
-                        self.space_status_text = "正在取消空间分析…".into();
                     }
                 }
                 (None, None)
@@ -436,9 +419,31 @@ impl CleanerState {
                 self.use_recycle_bin = checked;
                 self.save_choices()
             }
+            CleanerMsg::MenuAction(Some(idx)) => {
+                self.menu_seq = self.menu_seq.wrapping_add(1);
+                match idx {
+                    0 => self.update(CleanerMsg::SelectPreset("default"), ctx),
+                    1 => self.update(CleanerMsg::SelectPreset("all"), ctx),
+                    2 => {
+                        if self.report.items.iter().any(|i| i.scanned) {
+                            self.update(CleanerMsg::SelectPreset("found"), ctx)
+                        } else {
+                            (None, Some("请先点击“扫描垃圾”完成扫描。".into()))
+                        }
+                    }
+                    3 => self.update(CleanerMsg::SelectPreset("none"), ctx),
+                    4 => self.update(CleanerMsg::StartScan(true), ctx),
+                    5 => self.update(CleanerMsg::SelectPreset("collapse"), ctx),
+                    6 => self.update(CleanerMsg::ToggleResults, ctx),
+                    7 => self.update(CleanerMsg::SelectPreset("reset"), ctx),
+                    _ => (None, None),
+                }
+            }
+            CleanerMsg::MenuAction(None) => (None, None),
             CleanerMsg::ScanDone(report) => {
                 self.scanning = false;
                 self.progress_pct = 100;
+                self.drive_spaces = cleaner::query_drive_spaces();
                 for item in report.items {
                     if let Some(slot) = self.report.items.iter_mut().find(|i| i.id == item.id) {
                         *slot = item;
@@ -649,57 +654,7 @@ impl CleanerState {
                         });
                         (None, None)
                     }
-                    Some(ConfirmAction::RecycleSpaceFile { path, bytes, .. }) => {
-                        let entry = self
-                            .space_report
-                            .as_ref()
-                            .and_then(|sr| {
-                                sr.top_files
-                                    .iter()
-                                    .find(|f| f.path == path && f.bytes == bytes && f.can_recycle())
-                            })
-                            .cloned();
-                        let Some(entry) = entry else {
-                            return (
-                                Some("文件受保护或扫描结果已失效，请重新分析。".into()),
-                                None,
-                            );
-                        };
-                        self.busy = true;
-                        self.space_status_text = "正在移入回收站…".into();
-                        let done = ctx.completion();
-                        std::thread::spawn(move || {
-                            let result = cleaner::recycle_analyzed_file(&entry);
-                            let _ = done.complete(MainMsg::Cleaner(CleanerMsg::SpaceFileDone {
-                                path,
-                                result,
-                            }));
-                        });
-                        (None, None)
-                    }
                     None => (None, None),
-                }
-            }
-            CleanerMsg::SpaceFileDone { path, result } => {
-                self.busy = false;
-                match result {
-                    Ok(bytes) => {
-                        if let Some(sr) = self.space_report.as_mut() {
-                            sr.top_files.retain(|f| f.path != path);
-                        }
-                        if let Some(bin) = self.report.items.iter_mut().find(|i| i.id == BIN) {
-                            bin.invalidate("需重扫");
-                        }
-                        self.space_status_text = format!(
-                            "已移入回收站 {}。重新分析可更新磁盘统计。",
-                            format_bytes(bytes)
-                        );
-                        (None, Some(self.space_status_text.clone()))
-                    }
-                    Err(e) => {
-                        self.space_status_text = e.clone();
-                        (Some(e), None)
-                    }
                 }
             }
             CleanerMsg::OpDone(res) => {
@@ -711,6 +666,7 @@ impl CleanerState {
                         self.status_text = result.message.clone();
                         self.report.recycle_bin = result.recycle_bin;
                         self.report.system_drive_free_bytes = result.free_bytes_after;
+                        self.drive_spaces = cleaner::query_drive_spaces();
                         if result.outcomes.is_empty() {
                             // The only non-selection action on this page is RestoreHealth.
                             if let Some(ws) =
@@ -724,8 +680,6 @@ impl CleanerState {
                                 item.invalidate(&status);
                             }
                         }
-                        self.space_report = None;
-                        self.space_status_text = "磁盘内容已变化，请重新分析。".into();
                         (None, None)
                     }
                     Err(e) => {
@@ -734,48 +688,10 @@ impl CleanerState {
                     }
                 }
             }
-            CleanerMsg::SelectSpaceTarget(root) => {
-                if !self.space_scanning {
-                    if self.space_target_root != root {
-                        self.space_report = None;
-                        self.space_progress_pct = 0;
-                        self.space_status_text = "点击“开始分析空间”查看当前目标。".into();
-                        self.space_target_root = root;
-                    }
-                }
-                (None, None)
-            }
-            CleanerMsg::StartSpaceAnalysis => {
-                self.start_space_analysis(ctx);
-                (None, None)
-            }
-            CleanerMsg::SpaceProgress { pct, stage } => {
-                if self.space_scanning {
-                    self.space_progress_pct = pct.min(100);
-                    self.space_status_text = format!("[{}%] {}", self.space_progress_pct, stage);
-                }
-                (None, None)
-            }
-            CleanerMsg::SpaceDone(rep) => {
-                self.space_scanning = false;
-                self.space_progress_pct = 100;
-                self.space_status_text = format!(
-                    "分析完成（{} ms）：共统计 {} 个文件（约 {}）",
-                    rep.scan_ms,
-                    rep.scanned_files,
-                    format_bytes(rep.scanned_bytes)
-                );
-                self.space_report = Some(rep);
-                (None, None)
-            }
             CleanerMsg::RevealSpacePath(path) => match cleaner::reveal_in_explorer(&path) {
                 Ok(()) => (None, None),
                 Err(e) => (Some(e), None),
             },
-            CleanerMsg::RequestRecycleSpaceFile { path, name, bytes } => {
-                self.confirm_action = Some(ConfirmAction::RecycleSpaceFile { path, name, bytes });
-                (None, None)
-            }
         }
     }
 
@@ -845,146 +761,222 @@ impl CleanerState {
                 let text = "Windows 组件存储可能存在异常，将执行：\nDISM /Online /Cleanup-Image /RestoreHealth\n\n• 过程可能需要联网通过 Windows Update 校验恢复缺失清单，耗时约 3–10 分钟。\n• 完成后请重新点击“扫描选中项”检查 WinSxS。";
                 Some(build_confirm_dialog("修复组件存储", "开始修复", text, ctx))
             }
-            ConfirmAction::RecycleSpaceFile { path, name, bytes } => {
-                let text = format!(
-                    "确定将以下大文件移入 Windows 回收站？\n\n文件名：{name}\n占用大小：{}\n完整路径：{path}",
-                    format_bytes(*bytes)
-                );
-                Some(build_confirm_dialog("大文件移入回收站", "移入回收站", &text, ctx))
-            }
         }
     }
 
     pub(super) fn render(&self, ctx: &mut ViewContext<MainWindow>, c: UiColors) -> Vec<View> {
         let mut out = Vec::new();
-        let elev_badge = if win32::is_elevated() {
-            "管理员模式"
-        } else {
-            "标准权限（系统项受限）"
-        };
-
-        let tab_bar = Grid::new()
-            .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
-            .column_spacing(10.0)
-            .children((
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(6.0)
-                    .grid_column(0)
-                    .children((
-                        hand_btn_wide(
-                            "垃圾清理",
-                            self.tab == CleanerTab::Clean,
-                            true,
-                            96.0,
-                            ctx.message(MainMsg::Cleaner(CleanerMsg::SwitchTab(0))),
-                        ),
-                        hand_btn_wide(
-                            "大文件与空间分析",
-                            self.tab == CleanerTab::Space,
-                            true,
-                            132.0,
-                            ctx.message(MainMsg::Cleaner(CleanerMsg::SwitchTab(1))),
-                        ),
-                        hand_btn_wide(
-                            "全面扫描",
-                            false,
-                            self.tab == CleanerTab::Clean
-                                && !self.scanning
-                                && !self.busy
-                                && !self.space_scanning,
-                            86.0,
-                            ctx.message(MainMsg::Cleaner(CleanerMsg::StartScan(true))),
-                        ),
-                        hand_btn_wide(
-                            if self.collapsed_cats.is_empty() {
-                                "全部折叠"
-                            } else {
-                                "全部展开"
-                            },
-                            false,
-                            self.tab == CleanerTab::Clean
-                                && !self.scanning
-                                && !self.busy
-                                && !self.space_scanning,
-                            86.0,
-                            ctx.message(MainMsg::Cleaner(CleanerMsg::SelectPreset("collapse"))),
-                        ),
-                        hand_btn_wide(
-                            if self.results_only {
-                                "显示全部"
-                            } else {
-                                "只看结果"
-                            },
-                            self.results_only,
-                            self.tab == CleanerTab::Clean
-                                && !self.scanning
-                                && !self.busy
-                                && (self.results_only
-                                    || self.report.items.iter().any(|i| i.scanned)),
-                            86.0,
-                            ctx.message(MainMsg::Cleaner(CleanerMsg::ToggleResults)),
-                        ),
-                    )),
-                TextBlock::new()
-                    .text(elev_badge)
-                    .font_size(12.0)
-                    .foreground(if win32::is_elevated() {
-                        c.accent
-                    } else {
-                        c.secondary
-                    })
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .grid_column(2),
-            ));
-        out.push(tab_bar.into());
-
-        match self.tab {
-            CleanerTab::Clean => out.extend(self.render_clean_tab(ctx, c)),
-            CleanerTab::Space => out.extend(self.render_space_tab(ctx, c)),
-        }
-        out
-    }
-
-    fn render_clean_tab(&self, ctx: &mut ViewContext<MainWindow>, c: UiColors) -> Vec<View> {
-        let mut out = Vec::new();
+        let elevated = win32::is_elevated();
         let ready_count = self.ready_items().len();
-        let is_locked = self.scanning || self.busy || self.space_scanning;
+        let ready_bytes = self.selected_reclaimable_bytes();
+        let is_locked = self.scanning || self.busy;
         let unscanned_cnt = self.unscanned_count();
         let can_clean = !is_locked && ready_count > 0 && unscanned_cnt == 0;
         let bin_only = self.checked_ids.contains(BIN);
         let selected = self.checked_ids.len();
-        let total = self.report.items.len();
-        let summary = Grid::new()
-            .columns([
-                GridLength::Star(1.0),
-                GridLength::Star(1.0),
-                GridLength::Star(1.0),
-            ])
-            .column_spacing(10.0)
-            .children((
-                stat_tile("已选项目", &format!("{selected} / {total}"), c, 0),
-                stat_tile(
-                    "可执行项目 · 预估大小",
-                    &format!(
-                        "{ready_count} 项 · {}",
-                        format_bytes(self.selected_reclaimable_bytes())
-                    ),
-                    c,
-                    1,
+        let has_scanned = self.report.items.iter().any(|i| i.scanned);
+
+        if !self.drive_spaces.is_empty() {
+            let compact = self.drive_spaces.len() > 2;
+            let cols = vec![GridLength::Star(1.0); self.drive_spaces.len()];
+            let cards: Vec<View> = self
+                .drive_spaces
+                .iter()
+                .enumerate()
+                .map(|(idx, d)| drive_space_card(d, compact, c, idx as i32))
+                .collect();
+            out.push(
+                Grid::new()
+                    .columns(cols)
+                    .column_spacing(10.0)
+                    .children(cards)
+                    .into(),
+            );
+        }
+
+        let elev_badge = Border::new()
+            .background(Brush::Theme(ThemeBrush::CardBackground))
+            .border_brush(Brush::Theme(ThemeBrush::CardStroke))
+            .border_thickness(Thickness::uniform(1.0))
+            .corner_radius(4.0)
+            .padding(Thickness::xy(8.0, 3.0))
+            .vertical_alignment(VerticalAlignment::Center)
+            .content(
+                TextBlock::new()
+                    .text(if elevated {
+                        "管理员模式"
+                    } else {
+                        "标准权限"
+                    })
+                    .font_size(11.5)
+                    .foreground(if elevated { c.accent } else { c.secondary }),
+            );
+
+        let recycle_opt = hand_wrap(
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(4.0)
+                .vertical_alignment(VerticalAlignment::Center)
+                .children((
+                    CheckBox::new()
+                        .min_width(0.0)
+                        .width(22.0)
+                        .is_enabled(!is_locked && !bin_only)
+                        .is_checked(Some(self.use_recycle_bin && !bin_only))
+                        .on_is_checked_changed(ctx.callback(|val: Option<bool>| {
+                            MainMsg::Cleaner(CleanerMsg::ToggleRecycleBin(val == Some(true)))
+                        })),
+                    TextBlock::new()
+                        .text(if bin_only {
+                            "永久清空"
+                        } else {
+                            "移入回收站"
+                        })
+                        .font_size(12.5)
+                        .foreground(c.secondary)
+                        .vertical_alignment(VerticalAlignment::Center),
+                )),
+        );
+
+        let menu_items = [
+            "推荐选择",
+            "常规全选",
+            "仅选可清理项",
+            "取消全选",
+            "全面扫描全部项",
+            if self.collapsed_cats.is_empty() {
+                "全部折叠"
+            } else {
+                "全部展开"
+            },
+            if self.results_only {
+                "显示全部"
+            } else {
+                "只看结果"
+            },
+            "清空扫描结果",
+        ];
+        let menu_combo = keyed(
+            format!("cleaner-menu-{}", self.menu_seq),
+            ComboBox::new()
+                .width(116.0)
+                .height(32.0)
+                .placeholder_text("更多操作")
+                .is_enabled(!is_locked)
+                .items_source(menu_items)
+                .selected_index(None)
+                .on_selection_changed(
+                    ctx.callback(|idx: Option<usize>| MainMsg::Cleaner(CleanerMsg::MenuAction(idx))),
                 ),
-                stat_tile(
-                    "系统盘可用",
-                    &format_bytes(self.report.system_drive_free_bytes),
-                    c,
-                    2,
-                ),
+        );
+
+        let scan_label = if self.scanning {
+            "扫描中…".to_string()
+        } else if unscanned_cnt > 0 && !self.checked_ids.is_empty() {
+            if unscanned_cnt < selected {
+                format!("补扫新增 ({unscanned_cnt})")
+            } else {
+                "扫描垃圾".to_string()
+            }
+        } else {
+            "重新扫描".to_string()
+        };
+
+        let mut right_actions: Vec<KeyedView> = Vec::new();
+        if self.scanning || self.busy {
+            right_actions.push(keyed_action_btn(
+                "clean-cancel",
+                "取消",
+                false,
+                true,
+                76.0,
+                ctx.message(MainMsg::Cleaner(CleanerMsg::CancelCurrent)),
             ));
-        out.push(summary.into());
+        } else {
+            let scan_accent = !can_clean;
+            right_actions.push(keyed_action_btn(
+                if scan_accent {
+                    "scan-accent"
+                } else {
+                    "scan-default"
+                },
+                &scan_label,
+                scan_accent,
+                !is_locked && !self.checked_ids.is_empty(),
+                104.0,
+                ctx.message(MainMsg::Cleaner(CleanerMsg::StartScan(false))),
+            ));
+        }
+        right_actions.push(keyed_action_btn(
+            if self.busy {
+                "clean-busy"
+            } else if can_clean {
+                "clean-accent"
+            } else {
+                "clean-default"
+            },
+            if self.busy {
+                "清理中…"
+            } else if self.scanning {
+                "立即清理"
+            } else if bin_only {
+                "清空回收站"
+            } else {
+                "立即清理"
+            },
+            can_clean,
+            can_clean,
+            96.0,
+            ctx.message(MainMsg::Cleaner(CleanerMsg::RequestClean)),
+        ));
+
+        let toolbar_card = Border::new()
+            .background(Brush::Theme(ThemeBrush::CardBackground))
+            .border_brush(Brush::Theme(ThemeBrush::CardStroke))
+            .border_thickness(Thickness::uniform(1.0))
+            .corner_radius(8.0)
+            .padding(Thickness::xy(12.0, 10.0))
+            .content(
+                Grid::new()
+                    .columns([GridLength::Star(1.0), GridLength::Auto])
+                    .column_spacing(10.0)
+                    .children((
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(12.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(0)
+                            .keyed_children([
+                                menu_combo,
+                                keyed("cleaner-recycle", recycle_opt),
+                                keyed("cleaner-elev", elev_badge),
+                            ]),
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(8.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(1)
+                            .keyed_children(right_actions),
+                    )),
+            );
+        out.push(toolbar_card.into());
+
+        if let Some((title, msg)) = self.background_banner() {
+            out.push(
+                InfoBar::new()
+                    .is_open(true)
+                    .is_closable(false)
+                    .severity(InfoBarSeverity::Informational)
+                    .title(title)
+                    .message(msg)
+                    .into(),
+            );
+        }
+
         let mut progress: Vec<View> = vec![TextBlock::new()
             .text(&self.status_text)
             .text_wrapping(TextWrapping::Wrap)
-            .font_size(12.5)
+            .font_size(12.0)
             .foreground(c.secondary)
             .into()];
         if self.scanning || self.busy {
@@ -996,10 +988,8 @@ impl CleanerState {
                     .into(),
             );
         }
-        out.push(StackPanel::new().spacing(6.0).children(progress).into());
+        out.push(StackPanel::new().spacing(4.0).children(progress).into());
 
-        let elevated = win32::is_elevated();
-        let toolbar_index = out.len();
         let mut tree_rows: Vec<View> = Vec::new();
         for &cat in CATEGORY_ORDER {
             let mut cat_items: Vec<&CleanItemReport> = self
@@ -1025,13 +1015,7 @@ impl CleanerState {
                 .count();
             let scanned_cnt = cat_items.iter().filter(|i| i.scanned).count();
             let selectable = cat_items.iter().filter(|i| !manual_only(&i.id)).count();
-            let cat_checked = Some(
-                selectable > 0
-                    && cat_items
-                        .iter()
-                        .filter(|i| !manual_only(&i.id))
-                        .all(|i| self.checked_ids.contains(&i.id)),
-            );
+            let cat_checked = category_check_state(&cat_items, &self.checked_ids);
             let cat_bytes = cat_items
                 .iter()
                 .fold(0u64, |sum, i| sum.saturating_add(i.reclaimable_bytes));
@@ -1051,7 +1035,7 @@ impl CleanerState {
             let cat_for_collapse = cat.to_string();
             let cat_for_check = cat.to_string();
             let group_row = Border::new()
-                .padding(Thickness::new(8.0, 7.0, 12.0, 7.0))
+                .padding(Thickness::new(8.0, 6.0, 12.0, 6.0))
                 .content(
                     Grid::new()
                         .columns([
@@ -1097,13 +1081,13 @@ impl CleanerState {
                             .vertical_alignment(VerticalAlignment::Center),
                             TextBlock::new()
                                 .text(format!("{cat}  {checked_cnt}/{}", cat_items.len()))
-                                .font_size(13.5)
+                                .font_size(13.0)
                                 .font_weight(FontWeight::SEMI_BOLD)
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .grid_column(2),
                             TextBlock::new()
                                 .text(cat_status)
-                                .font_size(12.5)
+                                .font_size(12.0)
                                 .foreground(if cat_bytes > 0 { c.accent } else { c.tertiary })
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .grid_column(3),
@@ -1174,7 +1158,7 @@ impl CleanerState {
                                             .horizontal_content_alignment(
                                                 HorizontalAlignment::Stretch,
                                             )
-                                            .padding(Thickness::xy(8.0, 5.0))
+                                            .padding(Thickness::xy(8.0, 4.0))
                                             .on_click(ctx.message(MainMsg::Cleaner(
                                                 CleanerMsg::SelectItem(id_for_select),
                                             )))
@@ -1184,12 +1168,12 @@ impl CleanerState {
                                                         GridLength::Star(1.0),
                                                         GridLength::Auto,
                                                     ])
-                                                    .column_spacing(12.0)
+                                                    .column_spacing(10.0)
                                                     .children((
                                                         TextBlock::new()
                                                             .text(&item.title)
                                                             .text_wrapping(TextWrapping::Wrap)
-                                                            .font_size(13.0)
+                                                            .font_size(12.5)
                                                             .vertical_alignment(
                                                                 VerticalAlignment::Center,
                                                             )
@@ -1234,7 +1218,7 @@ impl CleanerState {
             .border_brush(Brush::Theme(ThemeBrush::CardStroke))
             .border_thickness(Thickness::uniform(1.0))
             .corner_radius(8.0)
-            .max_height(400.0)
+            .max_height(355.0)
             .grid_column(0)
             .content(
                 ScrollViewer::new()
@@ -1247,7 +1231,7 @@ impl CleanerState {
             .border_brush(Brush::Theme(ThemeBrush::CardStroke))
             .border_thickness(Thickness::uniform(1.0))
             .corner_radius(8.0)
-            .max_height(400.0)
+            .max_height(355.0)
             .padding(Thickness::new(16.0, 14.0, 16.0, 14.0))
             .vertical_alignment(VerticalAlignment::Stretch)
             .grid_column(1)
@@ -1259,360 +1243,81 @@ impl CleanerState {
 
         out.push(
             Grid::new()
-                .columns([GridLength::Star(1.65), GridLength::Star(1.0)])
+                .columns([GridLength::Star(1.55), GridLength::Star(1.0)])
                 .column_spacing(12.0)
                 .children((left_pane, right_pane))
                 .into(),
         );
 
-        let recycle_opt = hand_wrap(
-            StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(6.0)
-                .vertical_alignment(VerticalAlignment::Center)
-                .children((
-                    CheckBox::new()
-                        .min_width(0.0)
-                        .width(22.0)
-                        .is_enabled(!is_locked && !bin_only)
-                        .is_checked(Some(self.use_recycle_bin && !bin_only))
-                        .on_is_checked_changed(ctx.callback(|val: Option<bool>| {
-                            MainMsg::Cleaner(CleanerMsg::ToggleRecycleBin(val == Some(true)))
-                        })),
-                    TextBlock::new()
-                        .text(if bin_only {
-                            "永久清空"
-                        } else {
-                            "移入回收站"
-                        })
-                        .font_size(12.5)
-                        .foreground(c.secondary)
-                        .vertical_alignment(VerticalAlignment::Center),
-                )),
-        );
-
-        let scan_label = if self.scanning {
-            "扫描中…".to_string()
-        } else if unscanned_cnt > 0 && !self.checked_ids.is_empty() {
-            if unscanned_cnt < selected {
-                format!("补扫新增 ({unscanned_cnt})")
-            } else {
-                format!("扫描选中项 ({selected})")
-            }
+        let (footer_headline, footer_sub) = if self.scanning {
+            ("正在统计可清理空间…".to_string(), format!("已选 {selected} 项"))
+        } else if self.busy {
+            ("正在执行清理…".to_string(), format!("已选 {selected} 项"))
+        } else if ready_count > 0 {
+            (
+                format!("可清理 {}", format_bytes(ready_bytes)),
+                format!("已选 {selected} 项 · 可执行 {ready_count} 项"),
+            )
+        } else if has_scanned {
+            ("可清理 0 B".to_string(), format!("已选 {selected} 项"))
         } else {
-            "重新扫描".to_string()
+            (
+                "待扫描".to_string(),
+                format!("已选 {selected} 项"),
+            )
         };
-        let has_scanned = self.report.items.iter().any(|i| i.scanned);
+        let footer_note = if bin_only {
+            "清空回收站需单独执行，勾选其他项会自动退出"
+        } else if unscanned_cnt > 0 && !is_locked && has_scanned {
+            "勾选范围已新增，点击“补扫新增”更新结果"
+        } else if !elevated {
+            "标准权限下部分系统项受限 · 普通文件移入回收站"
+        } else {
+            "移入回收站仅适用于普通文件，组件与驱动单独提示"
+        };
 
-        let action_bar = Grid::new()
-            .columns([GridLength::Star(1.0), GridLength::Auto])
-            .children((
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(6.0)
-                    .grid_column(0)
+        let footer_bar = Border::new()
+            .background(Brush::Theme(ThemeBrush::CardBackground))
+            .border_brush(Brush::Theme(ThemeBrush::CardStroke))
+            .border_thickness(Thickness::uniform(1.0))
+            .corner_radius(8.0)
+            .padding(Thickness::xy(14.0, 10.0))
+            .content(
+                Grid::new()
+                    .columns([GridLength::Star(1.0), GridLength::Auto])
+                    .column_spacing(12.0)
                     .children((
-                        hand_btn(
-                            "全不选",
-                            false,
-                            !is_locked,
-                            ctx.message(MainMsg::Cleaner(CleanerMsg::SelectPreset("none"))),
-                        ),
-                        hand_btn(
-                            "推荐",
-                            false,
-                            !is_locked,
-                            ctx.message(MainMsg::Cleaner(CleanerMsg::SelectPreset("default"))),
-                        ),
-                        hand_btn(
-                            "常规全选",
-                            false,
-                            !is_locked,
-                            ctx.message(MainMsg::Cleaner(CleanerMsg::SelectPreset("all"))),
-                        ),
-                        hand_btn(
-                            "选可清",
-                            false,
-                            !is_locked && has_scanned,
-                            ctx.message(MainMsg::Cleaner(CleanerMsg::SelectPreset("found"))),
-                        ),
-                        hand_btn(
-                            "清空结果",
-                            false,
-                            !is_locked,
-                            ctx.message(MainMsg::Cleaner(CleanerMsg::SelectPreset("reset"))),
-                        ),
-                    )),
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(10.0)
-                    .grid_column(1)
-                    .children((
-                        recycle_opt,
-                        if self.scanning || self.busy {
-                            hand_btn_wide(
-                                "取消",
-                                false,
-                                true,
-                                68.0,
-                                ctx.message(MainMsg::Cleaner(CleanerMsg::CancelCurrent)),
-                            )
-                        } else {
-                            hand_btn_wide(
-                                &scan_label,
-                                !can_clean,
-                                !is_locked && !self.checked_ids.is_empty(),
-                                116.0,
-                                ctx.message(MainMsg::Cleaner(CleanerMsg::StartScan(false))),
-                            )
-                        },
-                        hand_btn_wide(
-                            if self.busy {
-                                "清理中…"
-                            } else if bin_only {
-                                "清空回收站"
-                            } else {
-                                "清理选中项"
-                            },
-                            can_clean,
-                            can_clean,
-                            98.0,
-                            ctx.message(MainMsg::Cleaner(CleanerMsg::RequestClean)),
-                        ),
-                    )),
-            ));
-
-        out.insert(toolbar_index, action_bar.into());
-        out.push(
-            TextBlock::new()
-                .text(if bin_only {
-                    "清空回收站需单独执行。勾选其他项目会退出清空模式。".to_owned()
-                } else if unscanned_cnt > 0 && !is_locked {
-                    format!("还有 {unscanned_cnt} 项待扫描。批量选择不包含需单独勾选的项目。")
-                } else {
-                    "移入回收站仅适用于普通文件。组件维护、驱动移除和数据库整理会单独提示。"
-                        .to_owned()
-                })
-                .text_wrapping(TextWrapping::Wrap)
-                .font_size(12.0)
-                .foreground(c.secondary)
-                .into(),
-        );
-        out
-    }
-
-    fn render_space_tab(&self, ctx: &mut ViewContext<MainWindow>, c: UiColors) -> Vec<View> {
-        let mut out = Vec::new();
-        let target_btns: Vec<View> = self
-            .space_targets
-            .iter()
-            .map(|(root, label)| {
-                let selected = root.eq_ignore_ascii_case(&self.space_target_root);
-                hand_btn_wide(
-                    label,
-                    selected,
-                    !self.space_scanning && !self.busy && !self.scanning,
-                    96.0,
-                    ctx.message(MainMsg::Cleaner(CleanerMsg::SelectSpaceTarget(root.clone()))),
-                )
-            })
-            .collect();
-
-        let top_controls = Grid::new()
-            .columns([GridLength::Star(1.0), GridLength::Auto])
-            .column_spacing(10.0)
-            .children((
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(6.0)
-                    .grid_column(0)
-                    .children(target_btns),
-                Border::new()
-                    .grid_column(1)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .content(if self.space_scanning {
-                        hand_btn_wide(
-                            "取消分析",
-                            false,
-                            true,
-                            118.0,
-                            ctx.message(MainMsg::Cleaner(CleanerMsg::CancelCurrent)),
-                        )
-                    } else {
-                        hand_btn_wide(
-                            "开始分析空间",
-                            true,
-                            !self.space_scanning && !self.busy && !self.scanning,
-                            118.0,
-                            ctx.message(MainMsg::Cleaner(CleanerMsg::StartSpaceAnalysis)),
-                        )
-                    }),
-            ));
-
-        let bar = ProgressBar::new()
-            .minimum(0.0)
-            .maximum(100.0)
-            .value(self.space_progress_pct as f64);
-
-        out.push(
-            Border::new()
-                .background(Brush::Theme(ThemeBrush::CardBackground))
-                .border_brush(Brush::Theme(ThemeBrush::CardStroke))
-                .border_thickness(Thickness::uniform(1.0))
-                .corner_radius(8.0)
-                .padding(Thickness::xy(14.0, 10.0))
-                .content(
-                    StackPanel::new()
-                        .spacing(8.0)
-                        .children((
-                            top_controls,
-                            TextBlock::new()
-                                .text(&self.space_status_text)
-                                .font_size(12.5)
-                                .foreground(c.secondary),
-                            bar,
-                        )),
-                )
-                .into(),
-        );
-
-        let Some(ref rep) = self.space_report else {
-            out.push(
-                Border::new()
-                    .background(Brush::Theme(ThemeBrush::CardBackground))
-                    .border_brush(Brush::Theme(ThemeBrush::CardStroke))
-                    .border_thickness(Thickness::uniform(1.0))
-                    .corner_radius(8.0)
-                    .padding(Thickness::xy(18.0, 28.0))
-                    .content(
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(10.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(0)
+                            .children((
+                                TextBlock::new()
+                                    .text(footer_headline)
+                                    .font_size(14.5)
+                                    .font_weight(FontWeight::SEMI_BOLD)
+                                    .foreground(if ready_count > 0 && !is_locked {
+                                        c.accent
+                                    } else {
+                                        c.secondary
+                                    })
+                                    .vertical_alignment(VerticalAlignment::Center),
+                                TextBlock::new()
+                                    .text(footer_sub)
+                                    .font_size(12.0)
+                                    .foreground(c.secondary)
+                                    .vertical_alignment(VerticalAlignment::Center),
+                            )),
                         TextBlock::new()
-                            .text("上方选择需要体检的盘符或用户目录，点击“开始分析空间”即可并发统计 Top 15 大目录、Top 20 大文件，以及休眠文件 / 虚拟内存 / CompactOS / 回收站等系统占用。")
-                            .font_size(13.0)
-                            .foreground(c.secondary)
-                            .text_wrapping(TextWrapping::Wrap),
-                    )
-                    .into(),
+                            .text(footer_note)
+                            .font_size(11.5)
+                            .foreground(c.tertiary)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(1),
+                    )),
             );
-            return out;
-        };
-
-        // System Footprint 4-card overview
-        let fp = &rep.footprint;
-        let used = fp.total_bytes.saturating_sub(fp.free_bytes);
-        let footprint_row = Grid::new()
-            .columns([
-                GridLength::Star(1.0),
-                GridLength::Star(1.0),
-                GridLength::Star(1.0),
-                GridLength::Star(1.0),
-            ])
-            .column_spacing(8.0)
-            .children((
-                stat_tile(
-                    "目标卷可用 / 已用",
-                    &format!("{} / {}", format_bytes(fp.free_bytes), format_bytes(used)),
-                    c,
-                    0,
-                ),
-                stat_tile(
-                    "休眠 / 分页文件",
-                    &format!(
-                        "{} / {}",
-                        format_bytes(fp.hiberfil_bytes),
-                        format_bytes(fp.pagefile_bytes)
-                    ),
-                    c,
-                    1,
-                ),
-                stat_tile(
-                    "CompactOS / 组件状态",
-                    &format!(
-                        "{} · {}",
-                        fp.compact_os_note,
-                        if fp.winsxs_corrupt { "CBS异常" } else { "正常" }
-                    ),
-                    c,
-                    2,
-                ),
-                stat_tile(
-                    "系统回收站占用",
-                    &format_bytes(fp.recycle_bin_bytes),
-                    c,
-                    3,
-                ),
-            ));
-        out.push(footprint_row.into());
-
-        // Top Dirs (left) + Top Files (right)
-        let dir_rows: Vec<View> = rep
-            .top_dirs
-            .iter()
-            .map(|d| render_dir_hog_row(d, ctx, c))
-            .collect();
-        let file_rows: Vec<View> = rep
-            .top_files
-            .iter()
-            .map(|f| {
-                render_file_hog_row(
-                    f,
-                    ctx,
-                    c,
-                    !self.busy && !self.scanning && !self.space_scanning,
-                )
-            })
-            .collect();
-
-        let dir_pane = Border::new()
-            .background(Brush::Theme(ThemeBrush::CardBackground))
-            .border_brush(Brush::Theme(ThemeBrush::CardStroke))
-            .border_thickness(Thickness::uniform(1.0))
-            .corner_radius(8.0)
-            .max_height(330.0)
-            .padding(Thickness::xy(12.0, 10.0))
-            .grid_column(0)
-            .content(
-                StackPanel::new().spacing(8.0).children((
-                    TextBlock::new()
-                        .text("大目录排行 (Top 15)")
-                        .font_size(14.0)
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .foreground(c.accent),
-                    ScrollViewer::new()
-                        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                        .max_height(275.0)
-                        .content(StackPanel::new().spacing(8.0).children(dir_rows)),
-                )),
-            );
-
-        let file_pane = Border::new()
-            .background(Brush::Theme(ThemeBrush::CardBackground))
-            .border_brush(Brush::Theme(ThemeBrush::CardStroke))
-            .border_thickness(Thickness::uniform(1.0))
-            .corner_radius(8.0)
-            .max_height(330.0)
-            .padding(Thickness::xy(12.0, 10.0))
-            .grid_column(1)
-            .content(
-                StackPanel::new().spacing(8.0).children((
-                    TextBlock::new()
-                        .text("大文件排行 (Top 20, >=10 MiB)")
-                        .font_size(14.0)
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .foreground(c.accent),
-                    ScrollViewer::new()
-                        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                        .max_height(275.0)
-                        .content(StackPanel::new().spacing(8.0).children(file_rows)),
-                )),
-            );
-
-        out.push(
-            Grid::new()
-                .columns([GridLength::Star(1.0), GridLength::Star(1.25)])
-                .column_spacing(12.0)
-                .children((dir_pane, file_pane))
-                .into(),
-        );
+        out.push(footer_bar.into());
         out
     }
 
@@ -1678,57 +1383,77 @@ impl CleanerState {
             detail_lines.push(format!("注意事项：{}", item.side_effect_note));
         }
 
-        let mut children: Vec<View> = vec![
-            TextBlock::new()
-                .text(&item.title)
-                .font_size(15.0)
-                .font_weight(FontWeight::SEMI_BOLD)
-                .foreground(c.accent)
-                .into(),
-            TextBlock::new()
-                .text(desc.to_owned())
-                .font_size(13.0)
-                .text_wrapping(TextWrapping::Wrap)
-                .into(),
-            TextBlock::new()
-                .text("处理说明")
-                .font_size(15.0)
-                .font_weight(FontWeight::SEMI_BOLD)
-                .foreground(c.accent)
-                .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
-                .into(),
-            TextBlock::new()
-                .text(detail_lines.join("\n"))
-                .font_size(12.5)
-                .foreground(c.secondary)
-                .text_wrapping(TextWrapping::Wrap)
-                .into(),
+        let mut children: Vec<KeyedView> = vec![
+            keyed(
+                "detail-title",
+                TextBlock::new()
+                    .text(&item.title)
+                    .font_size(15.0)
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .foreground(c.accent)
+                    .text_wrapping(TextWrapping::Wrap),
+            ),
+            keyed(
+                "detail-desc",
+                TextBlock::new()
+                    .text(desc.to_owned())
+                    .font_size(12.5)
+                    .text_wrapping(TextWrapping::Wrap),
+            ),
+            keyed(
+                "detail-divider",
+                Border::new()
+                    .height(1.0)
+                    .background(c.divider)
+                    .margin(Thickness::new(0.0, 2.0, 0.0, 2.0)),
+            ),
+            keyed(
+                "detail-head",
+                TextBlock::new()
+                    .text("处理说明")
+                    .font_size(13.0)
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .foreground(c.accent),
+            ),
+            keyed(
+                "detail-lines",
+                TextBlock::new()
+                    .text(detail_lines.join("\n"))
+                    .font_size(12.5)
+                    .foreground(c.secondary)
+                    .text_wrapping(TextWrapping::Wrap),
+            ),
         ];
 
         if item.id == "win_winsxs" && item.repair_suggested && win32::is_elevated() {
-            children.push(hand_btn_wide(
-                "修复组件存储",
-                true,
-                !self.scanning && !self.busy && !self.space_scanning,
-                168.0,
-                ctx.message(MainMsg::Cleaner(CleanerMsg::RequestRestoreHealth)),
+            children.push(keyed(
+                "detail-repair",
+                compact_btn(
+                    "修复组件存储",
+                    true,
+                    !self.scanning && !self.busy,
+                    ctx.message(MainMsg::Cleaner(CleanerMsg::RequestRestoreHealth)),
+                ),
             ));
         }
 
         if !item.sample_paths.is_empty() {
             if let Some(first_path) = item.sample_paths.iter().find_map(|s| extract_sample_path(s))
             {
-                children.push(hand_btn_wide(
-                    "定位首位样本",
-                    false,
-                    !self.scanning && !self.busy,
-                    120.0,
-                    ctx.message(MainMsg::Cleaner(CleanerMsg::RevealSpacePath(
-                        first_path.to_string(),
-                    ))),
+                children.push(keyed(
+                    "detail-reveal",
+                    compact_btn(
+                        "定位首位样本",
+                        false,
+                        !self.scanning && !self.busy,
+                        ctx.message(MainMsg::Cleaner(CleanerMsg::RevealSpacePath(
+                            first_path.to_string(),
+                        ))),
+                    ),
                 ));
             }
-            children.push(
+            children.push(keyed(
+                "detail-samples",
                 TextBlock::new()
                     .text(format!(
                         "体积前列样本：\n{}",
@@ -1742,152 +1467,81 @@ impl CleanerState {
                     .font_size(11.5)
                     .foreground(c.tertiary)
                     .text_wrapping(TextWrapping::Wrap)
-                    .margin(Thickness::new(0.0, 4.0, 0.0, 0.0))
-                    .into(),
-            );
+                    .margin(Thickness::new(0.0, 2.0, 0.0, 0.0)),
+            ));
         }
 
-        StackPanel::new().spacing(8.0).children(children).into()
+        StackPanel::new().spacing(8.0).keyed_children(children).into()
     }
 }
 
-fn stat_tile(label: &str, value: &str, c: UiColors, col: i32) -> View {
+fn drive_space_card(d: &DriveSpaceInfo, compact: bool, c: UiColors, col: i32) -> View {
+    let used = d.total_bytes.saturating_sub(d.free_bytes);
+    let pct = if d.total_bytes > 0 {
+        (used as f64 / d.total_bytes as f64 * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let label = if d.is_system {
+        format!("系统盘 ({})", d.letter)
+    } else {
+        format!("数据盘 ({})", d.letter)
+    };
+    let detail = if compact {
+        format!(
+            "可用 {} / {}",
+            format_bytes(d.free_bytes),
+            format_bytes(d.total_bytes)
+        )
+    } else {
+        format!(
+            "已用 {} / {} · 可用 {}",
+            format_bytes(used),
+            format_bytes(d.total_bytes),
+            format_bytes(d.free_bytes)
+        )
+    };
     Border::new()
         .background(Brush::Theme(ThemeBrush::CardBackground))
         .border_brush(Brush::Theme(ThemeBrush::CardStroke))
         .border_thickness(Thickness::uniform(1.0))
-        .corner_radius(6.0)
-        .padding(Thickness::xy(10.0, 8.0))
+        .corner_radius(8.0)
+        .padding(Thickness::xy(14.0, 10.0))
         .grid_column(col)
         .content(
-            StackPanel::new().spacing(3.0).children((
+            StackPanel::new().spacing(6.0).children((
+                Grid::new()
+                    .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+                    .column_spacing(8.0)
+                    .children((
+                        FontIcon::new()
+                            .glyph("\u{EDA2}")
+                            .font_size(16.0)
+                            .foreground(if d.is_system { c.accent } else { c.secondary })
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(0),
+                        TextBlock::new()
+                            .text(label)
+                            .font_size(13.0)
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(1),
+                        TextBlock::new()
+                            .text(format!("{pct:.0}%"))
+                            .font_size(12.0)
+                            .foreground(if pct >= 85.0 { c.accent } else { c.secondary })
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(2),
+                    )),
+                ProgressBar::new().minimum(0.0).maximum(100.0).value(pct),
                 TextBlock::new()
-                    .text(label.to_string())
+                    .text(detail)
                     .font_size(11.5)
-                    .foreground(c.secondary),
-                TextBlock::new()
-                    .text(value.to_string())
-                    .font_size(13.0)
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .foreground(c.accent),
+                    .foreground(c.secondary)
+                    .text_wrapping(TextWrapping::Wrap),
             )),
         )
         .into()
-}
-
-fn render_dir_hog_row(d: &SpaceHogEntry, ctx: &mut ViewContext<MainWindow>, c: UiColors) -> View {
-    let header = Grid::new()
-        .columns([GridLength::Star(1.0), GridLength::Auto, GridLength::Auto])
-        .column_spacing(8.0)
-        .children((
-            TextBlock::new()
-                .text(&d.name)
-                .font_size(12.5)
-                .font_weight(FontWeight::SEMI_BOLD)
-                .vertical_alignment(VerticalAlignment::Center)
-                .grid_column(0),
-            TextBlock::new()
-                .text(format!("{} ({:.1}%)", format_bytes(d.bytes), d.share_pct))
-                .font_size(12.0)
-                .foreground(c.accent)
-                .vertical_alignment(VerticalAlignment::Center)
-                .grid_column(1),
-            hand_wrap(
-                Button::new()
-                    .style(ButtonStyle::Subtle)
-                    .padding(Thickness::xy(6.0, 2.0))
-                    .height(24.0)
-                    .content("打开")
-                    .on_click(ctx.message(MainMsg::Cleaner(CleanerMsg::RevealSpacePath(
-                        d.path.clone(),
-                    )))),
-            )
-            .grid_column(2),
-        ));
-    let bar = ProgressBar::new()
-        .minimum(0.0)
-        .maximum(100.0)
-        .value(f64::from(d.share_pct).clamp(0.0, 100.0));
-    StackPanel::new().spacing(3.0).children((header, bar)).into()
-}
-
-fn render_file_hog_row(
-    f: &SpaceHogEntry,
-    ctx: &mut ViewContext<MainWindow>,
-    c: UiColors,
-    enabled: bool,
-) -> View {
-    Grid::new()
-        .columns([
-            GridLength::Star(1.0),
-            GridLength::Auto,
-            GridLength::Auto,
-            GridLength::Auto,
-        ])
-        .column_spacing(6.0)
-        .children((
-            StackPanel::new()
-                .spacing(1.0)
-                .grid_column(0)
-                .children((
-                    TextBlock::new()
-                        .text(&f.name)
-                        .font_size(12.5)
-                        .font_weight(FontWeight::SEMI_BOLD),
-                    TextBlock::new()
-                        .text(truncate_middle(&f.path, 52))
-                        .font_size(11.0)
-                        .foreground(c.tertiary),
-                )),
-            TextBlock::new()
-                .text(format_bytes(f.bytes))
-                .font_size(12.0)
-                .foreground(c.accent)
-                .vertical_alignment(VerticalAlignment::Center)
-                .grid_column(1),
-            hand_wrap(
-                Button::new()
-                    .style(ButtonStyle::Subtle)
-                    .padding(Thickness::xy(6.0, 2.0))
-                    .height(26.0)
-                    .content("定位")
-                    .on_click(ctx.message(MainMsg::Cleaner(CleanerMsg::RevealSpacePath(
-                        f.path.clone(),
-                    )))),
-            )
-            .vertical_alignment(VerticalAlignment::Center)
-            .grid_column(2),
-            hand_wrap(
-                Button::new()
-                    .style(ButtonStyle::Subtle)
-                    .padding(Thickness::xy(6.0, 2.0))
-                    .height(26.0)
-                    .is_enabled(enabled && f.can_recycle())
-                    .content("回收")
-                    .on_click(ctx.message(MainMsg::Cleaner(
-                        CleanerMsg::RequestRecycleSpaceFile {
-                            path: f.path.clone(),
-                            name: f.name.clone(),
-                            bytes: f.bytes,
-                        },
-                    ))),
-            )
-            .vertical_alignment(VerticalAlignment::Center)
-            .grid_column(3),
-        ))
-        .into()
-}
-
-fn truncate_middle(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars || max_chars < 10 {
-        return s.to_string();
-    }
-    let keep_head = max_chars / 3;
-    let keep_tail = max_chars - keep_head - 3;
-    let head: String = chars[..keep_head].iter().collect();
-    let tail: String = chars[chars.len() - keep_tail..].iter().collect();
-    format!("{head}...{tail}")
 }
 
 fn build_confirm_dialog(
@@ -1921,8 +1575,38 @@ pub(super) fn hand_wrap(view: impl Into<View>) -> Border {
         .content(view)
 }
 
-fn hand_btn(label: &str, accent: bool, enabled: bool, on_click: Callback<()>) -> View {
-    hand_btn_wide(label, accent, enabled, 68.0, on_click)
+fn keyed_action_btn(
+    key: &'static str,
+    label: &str,
+    accent: bool,
+    enabled: bool,
+    min_w: f64,
+    on_click: Callback<()>,
+) -> KeyedView {
+    keyed(key, hand_btn_wide(label, accent, enabled, min_w, on_click))
+}
+
+fn compact_btn(label: &str, accent: bool, enabled: bool, on_click: Callback<()>) -> View {
+    hand_wrap(
+        Button::new()
+            .style(if accent {
+                ButtonStyle::Accent
+            } else {
+                ButtonStyle::Default
+            })
+            .min_width(0.0)
+            .height(28.0)
+            .padding(Thickness::xy(9.0, 0.0))
+            .is_enabled(enabled)
+            .content(
+                TextBlock::new()
+                    .text(label.to_string())
+                    .font_size(12.0)
+                    .vertical_alignment(VerticalAlignment::Center),
+            )
+            .on_click(on_click),
+    )
+    .into()
 }
 
 pub(super) fn hand_btn_wide(
@@ -2038,5 +1722,20 @@ mod tests {
         assert!(inc);
         assert_eq!(batch, vec!["dev_cargo".to_string()]);
         assert!(!actionable_found(&st.report.items, true).contains(BIN));
+
+        let maint: Vec<_> = st
+            .report
+            .items
+            .iter()
+            .filter(|i| i.category == "系统维护")
+            .collect();
+        if maint.len() >= 2 {
+            let none = HashSet::new();
+            assert_eq!(category_check_state(&maint, &none), Some(false));
+            let one = HashSet::from([maint[0].id.clone()]);
+            assert_eq!(category_check_state(&maint, &one), None);
+            let all: HashSet<_> = maint.iter().map(|i| i.id.clone()).collect();
+            assert_eq!(category_check_state(&maint, &all), Some(true));
+        }
     }
 }

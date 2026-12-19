@@ -8,7 +8,8 @@
 - 取消常态 60 s 轮询与按需遥测：`TIMER_SCHEDULE` 改为整点边界一次性定时器（关闭即停）；电量提醒改由 `GUID_BATTERY_PERCENTAGE_REMAINING` 通知驱动；托盘菜单增加脏标记，仅在悬停或打开菜单时按需读取传感器并懒启动后台 worker。
 - 内存与 DLL 句柄优化：为 `powrprof.dll`、`iphlpapi.dll`、`mscms.dll`、`wintrust.dll` 与 `nvapi64.dll` 补齐 `LibGuard` 所有权（`NvApiSession` 统一持有模块句柄与函数指针），`nvml.dll` 支持 120 s 空闲卸载；软化闲置修剪阈值（24 MiB，高负载 16 MiB）与 60 s 冷却，内存整理档位移除全局 `cmd=2` 并加 24 MiB 门槛；`sensors::read_all()` 增加短 TTL 缓存。
 - GPU 超频交互修复与优化：每次 `apply_clocks()` 显式写入核心与显存两个域并记录 NVAPI 错误码；主窗口新增「应用超频」按钮与草稿态，调节 `−/+` 仅修改草稿，点击应用才下发并保存，与「回滚到原厂预设」/「重置」分离。
-- 磁盘清理引擎拆分与操作优化：将原单文件 `cleaner.rs` 拆分为 9 个子模块（`mod.rs`、`policy.rs`、`catalog.rs`、`scan.rs`、`winsxs.rs`、`system_ops.rs`、`space.rs`、`execute.rs`、`tests.rs`），保持全部执行前安全复核与对外接口不变；新增智能增量「补扫新增」（保留已扫结果，仅扫新增勾选项）、「选可清」一键勾选可执行且非手动维护项（永不自动勾选回收站）、以及详情面板「定位首位样本」。
+- 磁盘清理引擎拆分与界面重构：将原单文件 `cleaner.rs` 拆分为 9 个子模块（`mod.rs`、`policy.rs`、`catalog.rs`、`scan.rs`、`winsxs.rs`、`system_ops.rs`、`space.rs`、`execute.rs`、`tests.rs`），保持全部执行前安全复核与对外接口不变；清理页聚焦垃圾清理功能，顶部展示各固定盘符空间占用卡片，工具栏整合为「更多操作」下拉菜单、「移入回收站」选项与主操作按钮（支持智能增量「补扫新增」），底部统一汇总可清理总量与已选/可执行项数；修复 `系统维护` 部分勾选半选态与状态切换后按钮圆角丢失，补充前台勿关提示与跨页面后台扫描/清理通知，详情面板支持「定位首位样本」。
+- 侧栏折叠与标题栏布局优化：在标题栏增加侧栏折叠/展开按钮并记忆开关状态（`Ui.NavPaneOpen`），品牌图标与版本徽标移至标题栏左侧，展开宽度收紧为 `228 px` 并适当缩减内容区留白，提升默认窗口（`1040×740`）可用空间。
 
 ## [v0.5.1] - 2026-12-19
 - 安全与稳健性加固：自动更新改为 SHA-256 强制校验（fail-closed）、精确文件名匹配、无整文件副本流式哈希与独立随机暂存目录；`winsqlite3.dll` 改用 `LOAD_LIBRARY_SEARCH_SYSTEM32`、RAII `FreeLibrary` 与 `busy_timeout = 3000`；回收站 `IFileOperation` 检查返回错误与中止状态；磁盘清理与空间分析新增协作式取消按钮，关窗退出前等待在途写入/数据库压缩收尾。

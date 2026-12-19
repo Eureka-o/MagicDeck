@@ -511,6 +511,50 @@ pub(super) fn fixed_drive_roots() -> Vec<PathBuf> {
     roots
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct DriveSpaceInfo {
+    pub letter: String,
+    pub is_system: bool,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
+pub fn query_drive_spaces() -> Vec<DriveSpaceInfo> {
+    let sys_drive = std::env::var("SystemDrive")
+        .unwrap_or_else(|_| "C:".to_string())
+        .trim_end_matches('\\')
+        .to_ascii_uppercase();
+    let mut out = Vec::new();
+    for root in fixed_drive_roots() {
+        let mut avail = 0u64;
+        let mut total = 0u64;
+        let mut free = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide(&root.to_string_lossy()).as_ptr(),
+                &raw mut avail,
+                &raw mut total,
+                &raw mut free,
+            ) != 0
+        };
+        if !ok || total == 0 {
+            continue;
+        }
+        let letter = root
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .to_ascii_uppercase();
+        out.push(DriveSpaceInfo {
+            is_system: letter == sys_drive,
+            letter,
+            total_bytes: total,
+            free_bytes: avail,
+        });
+    }
+    out.sort_by_key(|d| (!d.is_system, d.letter.clone()));
+    out
+}
+
 pub(super) fn drive_free_bytes(root: &Path) -> u64 {
     let mut avail = 0u64;
     let mut total = 0u64;

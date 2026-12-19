@@ -232,6 +232,8 @@ pub enum MainMsg {
     PrivDone(Result<(), String>),
     PrivDoneQuiet(Result<(), String>),
     OpenUninstall,
+    ToggleNavPane,
+    SetNavPaneOpen(bool),
 }
 
 pub struct MainWindow {
@@ -263,6 +265,7 @@ pub struct MainWindow {
     ram_trimming: bool,
     oem_osd_busy: bool,
     cleaner_state: super::cleaner_page::CleanerState,
+    nav_pane_open: bool,
 }
 
 impl Drop for MainWindow {
@@ -319,6 +322,8 @@ impl Component for MainWindow {
         if snapshots.request(false) {
             Self::start_snapshot(ctx, false);
         }
+        let nav_pane_open =
+            registry::read_hkcu_flag(registry::H_SUPER_KEY, "Ui.NavPaneOpen").unwrap_or(true);
         let mut this = Self {
             snap,
             page: initial_page,
@@ -348,6 +353,7 @@ impl Component for MainWindow {
             ram_trimming: false,
             oem_osd_busy: false,
             cleaner_state: Default::default(),
+            nav_pane_open,
         };
         if this.page == "drivers" {
             this.start_drivers(ctx);
@@ -1079,10 +1085,18 @@ impl Component for MainWindow {
                 self.refresh(ctx);
             }
             MainMsg::Cleaner(msg) => {
+                let notify_bg = self.page != "cleaner"
+                    && matches!(
+                        &msg,
+                        super::cleaner_page::CleanerMsg::ScanDone(_)
+                            | super::cleaner_page::CleanerMsg::OpDone(_)
+                    );
                 let (err, info) = self.cleaner_state.update(msg, ctx);
                 if err.is_some() || info.is_some() {
                     self.error = err;
                     self.info = info;
+                } else if notify_bg {
+                    self.info = Some(self.cleaner_state.completion_banner());
                 }
             }
             MainMsg::LoadDrivers => self.start_drivers(ctx),
@@ -1763,6 +1777,24 @@ impl Component for MainWindow {
                 ctx.input().on_refresh.call(());
             }
             MainMsg::OpenUninstall => ctx.input().on_open_uninstall.call(()),
+            MainMsg::ToggleNavPane => {
+                self.nav_pane_open = !self.nav_pane_open;
+                let _ = registry::write_hkcu_flag(
+                    registry::H_SUPER_KEY,
+                    "Ui.NavPaneOpen",
+                    Some(self.nav_pane_open),
+                );
+            }
+            MainMsg::SetNavPaneOpen(open) => {
+                if self.nav_pane_open != open {
+                    self.nav_pane_open = open;
+                    let _ = registry::write_hkcu_flag(
+                        registry::H_SUPER_KEY,
+                        "Ui.NavPaneOpen",
+                        Some(open),
+                    );
+                }
+            }
         }
     }
 
@@ -1908,70 +1940,89 @@ impl Component for MainWindow {
             );
         }
 
+        if self.page != "cleaner" {
+            if let Some((title, msg)) = self.cleaner_state.background_banner() {
+                page_children.push(
+                    InfoBar::new()
+                        .is_open(true)
+                        .is_closable(false)
+                        .severity(InfoBarSeverity::Informational)
+                        .title(title)
+                        .message(msg)
+                        .into(),
+                );
+            }
+        }
+
         page_children.extend(self.render_page(ctx, colors));
 
         let content = ScrollViewer::new().content(
             Border::new()
-                .padding(Thickness::new(34.0, 38.0, 34.0, 32.0))
-                .content(StackPanel::new().spacing(18.0).children(page_children)),
+                .padding(Thickness::new(24.0, 18.0, 24.0, 20.0))
+                .content(StackPanel::new().spacing(14.0).children(page_children)),
         );
 
-        let pane_icon: View = match Image::new().source_file(&input.logo_path) {
+        let title_icon: View = match Image::new().source_file(&input.logo_path) {
             Ok(img) => img
-                .width(24.0)
-                .height(24.0)
+                .width(18.0)
+                .height(18.0)
                 .vertical_alignment(VerticalAlignment::Center)
                 .into(),
             Err(_) => FontIcon::new()
                 .glyph("\u{E7F8}")
-                .font_size(16.0)
+                .font_size(14.0)
                 .vertical_alignment(VerticalAlignment::Center)
                 .into(),
         };
 
-        let pane_header = Border::new()
-            .padding(Thickness::new(16.0, 14.0, 16.0, 10.0))
-            .content(
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(12.0)
-                    .children((
-                        pane_icon,
-                        TextBlock::new()
-                            .text("MagicDeck")
-                            .font_size(13.0)
-                            .font_weight(FontWeight::SEMI_BOLD)
-                            .vertical_alignment(VerticalAlignment::Center),
-                        TextBlock::new()
-                            .text(crate::maintenance::version::tag())
-                            .font_size(11.0)
-                            .foreground(colors.tertiary)
-                            .vertical_alignment(VerticalAlignment::Center),
-                    )),
-            );
+        let title_header = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(8.0)
+            .margin(Thickness::new(4.0, 0.0, 8.0, 0.0))
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((
+                title_icon,
+                TextBlock::new()
+                    .text("MagicDeck")
+                    .font_size(12.5)
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .vertical_alignment(VerticalAlignment::Center),
+                TextBlock::new()
+                    .text(crate::maintenance::version::tag())
+                    .font_size(11.0)
+                    .foreground(colors.tertiary)
+                    .vertical_alignment(VerticalAlignment::Center),
+            ));
 
         let nav = NavigationView::new()
             .pane_display_mode(NavigationViewPaneDisplayMode::Left)
             .is_settings_visible(false)
             .is_back_button_visible(NavigationViewBackButtonVisible::Collapsed)
             .is_pane_toggle_button_visible(false)
-            .open_pane_length(260.0)
-            .pane_header(pane_header)
+            .is_pane_open(self.nav_pane_open)
+            .open_pane_length(228.0)
+            .on_is_pane_open_changed(ctx.callback(|open: bool| MainMsg::SetNavPaneOpen(open)))
             .keyed_menu_items(menu_views)
             .keyed_footer_menu_items(footer_views)
             .on_selected_tag_changed(
                 ctx.callback(|tag: Option<Rc<str>>| MainMsg::Navigate(tag.map(|s| s.to_string()))),
             )
-            .content(content);
+            .content(content)
+            .grid_row(1);
 
         let title_bar = TitleBar::new()
             .preferred_height(WindowTitleBarHeight::Standard)
             .is_back_button_visible(false)
-            .is_pane_toggle_button_visible(false)
+            .is_pane_toggle_button_visible(true)
+            .on_pane_toggle_requested(ctx.message(MainMsg::ToggleNavPane))
+            .left_header(title_header)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .vertical_alignment(VerticalAlignment::Top);
+            .grid_row(0);
 
-        let mut root: View = Grid::new().children((nav, title_bar)).into();
+        let mut root: View = Grid::new()
+            .rows([GridLength::Auto, GridLength::Star(1.0)])
+            .children((title_bar, nav))
+            .into();
         if self.page == "cleaner" {
             if let Some(dialog) = self.cleaner_state.confirm_dialog(ctx) {
                 root = root.content_dialog(dialog);
@@ -5399,7 +5450,7 @@ fn page_description(page: &str) -> Option<String> {
         "cooling" => "传感器监控、双风扇强冷/除尘、自定义温控曲线及散热噪音排查。",
         "battery_display" => "电池养护与自定义充电区间、刷新率色彩、黑屏幕布与防休眠。",
         "input" => "Fn 锁定、F10–F12 自定义按键、键盘背光、触控板与音频控制。",
-        "cleaner" => "按需勾选扫描系统与软件垃圾、WinSxS 诊断修复、冗余驱动清理及大文件空间分析。",
+        "cleaner" => "按需勾选扫描系统与软件垃圾、WinSxS 诊断修复与冗余驱动清理。",
         "drivers" => "BIOS 与官方驱动检测更新及本机驱动一键备份。",
         "system" => "开机自启、电脑管家接管策略、外观主题、托盘定制与诊断。",
         _ => return None,
