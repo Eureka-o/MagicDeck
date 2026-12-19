@@ -7,7 +7,7 @@ ManifestDPIAware true
 
 !define APP_NAME "MagicDeck"
 !define APP_PUBLISHER "MagicDeck"
-!define APP_VERSION "0.5.0"
+!define APP_VERSION "0.5.1"
 !define UNINSTALL_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MagicDeck"
 !ifndef BUNDLE_DIR
 !define BUNDLE_DIR "..\dist\MagicDeck"

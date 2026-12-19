@@ -2,6 +2,11 @@
 
 所有正式版本变更均通过 `Cargo.toml` 单一版本源与编译期 Git 信息关联区分。
 
+## [v0.5.1] - 2026-12-19
+- 安全与稳健性加固：自动更新改为 SHA-256 强制校验（fail-closed）、精确文件名匹配、无整文件副本流式哈希与独立随机暂存目录；`winsqlite3.dll` 改用 `LOAD_LIBRARY_SEARCH_SYSTEM32`、RAII `FreeLibrary` 与 `busy_timeout = 3000`；回收站 `IFileOperation` 检查返回错误与中止状态；磁盘清理与空间分析新增协作式取消按钮，关窗退出前等待在途写入/数据库压缩收尾。
+- 共享原生安全原语与去子进程化：新增 `src/native/fs_safe.rs` 复用重解析点判定与句柄级安全删除；新增 `src/native/pnp.rs`（SetupAPI / CfgMgr32）替换触控板 PowerShell 调用，触控板亮度回退复用 `src/native/wmi.rs`。
+- 后台与 CI 收敛：托盘定时任务与提示刷新合并到单一常驻 worker 线程，退出时注销并释放 `wtsapi32.dll`；`.github/workflows/build.yml` 补充 `pull_request` 触发、tag 版本一致性校验与 `--self-test` 冒烟步骤。
+
 ## [v0.5.0] - 2026-12-17
 - 公开开源版清理：移除与个人本机环境强耦合的电源方案调优校准（自定义 AC 高性能与 DC 极简省电/LPE 绑核列表）及个人内存盘缓存功能，Windows 电源模式与 EXE 安装器选项与上游 H-Super 保持一致，保留狂战 5 档（SPPM）、CPU 睿频、核显电源与通用硬件控制。
 - 磁盘清理现有 52 个项目，新增 26 项，覆盖 Firefox、夸克、Notion、Codex、钉钉、网盘客户端、商店应用 WebView2、开发工具、游戏与创作软件等。全面扫描保留当前勾选，扫描后按类别展示候选文件及预估大小。
