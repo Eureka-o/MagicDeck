@@ -207,31 +207,13 @@ pub fn is_touchpad_enabled() -> bool {
 }
 
 fn set_touchpad_pnp(enabled: bool) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let verb = if enabled {
-        "Enable-PnpDevice"
-    } else {
-        "Disable-PnpDevice"
-    };
-    let ps = format!(
-        "$devs = Get-PnpDevice -Class HIDClass -ErrorAction SilentlyContinue | \
-         Where-Object {{ $_.HardwareID -contains 'HID_DEVICE_UP:000D_U:0005' }}; \
-         if (-not $devs) {{ exit 2 }}; \
-         foreach ($d in $devs) {{ {verb} -InstanceId $d.InstanceId -Confirm:$false -ErrorAction Stop }}"
-    );
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Failed to toggle touchpad device: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            "Touchpad HID device not found.".into()
-        } else {
-            stderr
-        });
+    let matched = crate::native::pnp::set_class_devices_by_hardware_id(
+        &crate::native::pnp::GUID_DEVCLASS_HIDCLASS,
+        "HID_DEVICE_UP:000D_U:0005",
+        enabled,
+    )?;
+    if matched == 0 {
+        return Err("Touchpad HID device not found.".into());
     }
     let _ = registry::write_hkcu_flag(H_SUPER_KEY, "Touchpad.PnpDisabled", Some(!enabled));
     Ok(())

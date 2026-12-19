@@ -6,7 +6,7 @@
 //! - Protected exclusion redlines (Cookies, Login Data, IM DBs, NGX, Package Cache, WinSxS)
 //! - Snapshot-bound file operations and explicit Windows Shell recycling
 use crate::native::{
-    registry,
+    fs_safe, registry,
     sys_util::{wide, Handle},
 };
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ use std::{
     process::{Command, Stdio},
     ptr::{null, null_mut},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Instant, SystemTime},
@@ -31,19 +31,16 @@ use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, CP_OEMCP, MB_ER
 use windows_sys::{
     w,
     Win32::{
-        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        Foundation::{CloseHandle, FreeLibrary, INVALID_HANDLE_VALUE},
         Storage::FileSystem::{
-            CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle,
-            GetLogicalDrives, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+            GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, FILE_ATTRIBUTE_REPARSE_POINT,
         },
         System::{
             Diagnostics::ToolHelp::{
                 CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
                 TH32CS_SNAPPROCESS,
             },
-            LibraryLoader::{GetProcAddress, LoadLibraryW},
+            LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
         },
     },
 };
@@ -51,6 +48,45 @@ use windows_sys::{
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DRIVE_FIXED: u32 = 3;
 const MIN_AGE_SECS: u64 = 600; // 10-minute active-file guard
+
+static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn request_cancel() {
+    CANCEL_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+pub fn clear_cancel() {
+    CANCEL_REQUESTED.store(false, Ordering::SeqCst);
+}
+
+pub fn is_cancel_requested() -> bool {
+    CANCEL_REQUESTED.load(Ordering::Acquire)
+}
+
+pub fn has_active_write() -> bool {
+    ACTIVE_WRITES.load(Ordering::Acquire) > 0
+}
+
+pub fn wait_for_active_writes(timeout: std::time::Duration) {
+    let deadline = Instant::now() + timeout;
+    while has_active_write() && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+struct ActiveWriteGuard;
+impl ActiveWriteGuard {
+    fn enter() -> Self {
+        ACTIVE_WRITES.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for ActiveWriteGuard {
+    fn drop(&mut self) {
+        ACTIVE_WRITES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CleanItemReport {
@@ -523,19 +559,10 @@ fn is_guid_temp_dirname(name: &str) -> bool {
 }
 
 fn is_reparse_point(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
-        .unwrap_or(false)
+    fs_safe::is_reparse_path(path)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct FileStamp {
-    volume: u32,
-    index: u64,
-    size: u64,
-    write_time: u64,
-    created: u64,
-}
+use fs_safe::FileStamp;
 
 #[derive(Debug, Clone)]
 struct ScannedFile {
@@ -549,56 +576,10 @@ fn file_stamp(path: &Path) -> Option<(FileStamp, u32)> {
 }
 
 fn open_scanned_file(path: &Path, deleting: bool) -> Option<(Handle, FileStamp, u32)> {
-    use windows_sys::Win32::Storage::FileSystem::DELETE;
     if !is_local_subpath(path) || is_excluded_path(path) {
         return None;
     }
-    let name = wide(path.to_str()?);
-    unsafe {
-        let h = CreateFileW(
-            name.as_ptr(),
-            if deleting {
-                FILE_READ_ATTRIBUTES | DELETE
-            } else {
-                FILE_READ_ATTRIBUTES
-            },
-            if deleting {
-                0
-            } else {
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-            },
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT,
-            null_mut(),
-        );
-        if h.is_null() || h == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let mut info = std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>();
-        let handle = Handle(h);
-        let ok = GetFileInformationByHandle(handle.0, &raw mut info);
-        if ok == 0
-            || info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)
-                != 0
-        {
-            return None;
-        }
-        let combine = |hi: u32, lo: u32| (u64::from(hi) << 32) | u64::from(lo);
-        let write = info.ftLastWriteTime;
-        let created = info.ftCreationTime;
-        Some((
-            handle,
-            FileStamp {
-                volume: info.dwVolumeSerialNumber,
-                index: combine(info.nFileIndexHigh, info.nFileIndexLow),
-                size: combine(info.nFileSizeHigh, info.nFileSizeLow),
-                write_time: combine(write.dwHighDateTime, write.dwLowDateTime),
-                created: combine(created.dwHighDateTime, created.dwLowDateTime),
-            },
-            info.nNumberOfLinks,
-        ))
-    }
+    fs_safe::open_regular_file(path, deleting)
 }
 
 impl ScannedFile {
@@ -607,26 +588,10 @@ impl ScannedFile {
     }
 
     fn delete_if_unchanged(&self) -> bool {
-        use windows_sys::Win32::Storage::FileSystem::{
-            FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
-        };
-        // Keep the same exclusive handle from validation through deletion. A replaced
-        // path must never redirect permanent deletion to a newly created file.
-        let Some((handle, stamp, 1)) = open_scanned_file(&self.path, true) else {
-            return false;
-        };
-        if stamp != self.stamp {
+        if !is_local_subpath(&self.path) || is_excluded_path(&self.path) {
             return false;
         }
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-        unsafe {
-            SetFileInformationByHandle(
-                handle.0,
-                FileDispositionInfo,
-                (&raw const disposition).cast(),
-                size_of::<FILE_DISPOSITION_INFO>() as u32,
-            ) != 0
-        }
+        fs_safe::delete_file_verified(&self.path, Some(self.stamp))
     }
 }
 
@@ -1404,7 +1369,8 @@ pub fn scan_selected_disk_cleanup_with_progress(
     mut on_rule_done: impl FnMut(&CleanItemReport),
 ) -> DiskCleanScanReport {
     let selected_set: HashSet<&str> = selected_ids.iter().map(String::as_str).collect();
-    let want = |id: &str| selected_set.contains(id);
+    clear_cancel();
+    let want = |id: &str| !is_cancel_requested() && selected_set.contains(id);
     let total_steps = selected_set.len().max(1);
     on_progress(2, "正在准备按选中项扫描...");
     let mut step: usize = 0;
@@ -2989,9 +2955,13 @@ fn recycle_files_batch(
             unsafe { CoUninitialize() }
         }
     }
+    let _write_guard = ActiveWriteGuard::enter();
     let _apartment = Apartment;
     let (mut bytes, mut done, mut processed) = (0u64, 0u64, 0u64);
     for chunk in files.chunks(80) {
+        if is_cancel_requested() {
+            break;
+        }
         let queue = || -> windows::core::Result<Vec<&ScannedFile>> {
             let operation: IFileOperation =
                 unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)? };
@@ -3015,7 +2985,17 @@ fn recycle_files_batch(
             }
             if !queued.is_empty() {
                 // A batch can succeed partially. Never retry a path that might have been replaced.
-                let _ = unsafe { operation.PerformOperations() };
+                if let Err(err) = unsafe { operation.PerformOperations() } {
+                    crate::maintenance::logger::warn(&format!(
+                        "IFileOperation::PerformOperations returned error: {err}"
+                    ));
+                } else if unsafe { operation.GetAnyOperationsAborted() }
+                    .is_ok_and(|aborted| aborted.as_bool())
+                {
+                    crate::maintenance::logger::warn(
+                        "IFileOperation reported aborted recycle operations (locked, oversized, or cross-volume)",
+                    );
+                }
             }
             Ok(queued)
         };
@@ -3030,16 +3010,23 @@ fn recycle_files_batch(
         processed += chunk.len() as u64;
         on_chunk(processed, done, bytes);
     }
-    (bytes, done, processed - done)
+    (bytes, done, files.len() as u64 - done)
 }
 
 fn delete_files_direct_batch(
     files: &[ScannedFile],
     mut on_chunk: impl FnMut(u64, u64, u64),
 ) -> (u64, u64, u64) {
+    let _write_guard = ActiveWriteGuard::enter();
     let (mut bytes, mut done, mut processed) = (0u64, 0u64, 0u64);
     for chunk in files.chunks(80) {
+        if is_cancel_requested() {
+            break;
+        }
         for file in chunk {
+            if is_cancel_requested() {
+                break;
+            }
             if file.delete_if_unchanged() {
                 bytes = bytes.saturating_add(file.stamp.size);
                 done += 1;
@@ -3644,10 +3631,23 @@ fn run_sqlite_vacuum_batch(
     type SqliteClose = unsafe extern "C" fn(*mut c_void) -> c_int;
     type SqliteFree = unsafe extern "C" fn(*mut c_void);
 
-    let hmod = unsafe { LoadLibraryW(w!("winsqlite3.dll")) };
+    let _write_guard = ActiveWriteGuard::enter();
+    struct LibGuard(*mut c_void);
+    impl Drop for LibGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+            }
+        }
+    }
+
+    let hmod = unsafe { LoadLibraryExW(w!("winsqlite3.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
     if hmod.is_null() {
         return (0, 0, files.len() as u64);
     }
+    let _lib_guard = LibGuard(hmod);
     let (open_v2, exec_fn, close_fn, free_fn): (
         SqliteOpenV2,
         SqliteExec,
@@ -3673,7 +3673,7 @@ fn run_sqlite_vacuum_batch(
     };
 
     const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
-    let sql = c"PRAGMA wal_checkpoint(TRUNCATE); VACUUM;";
+    let sql = c"PRAGMA busy_timeout = 3000; PRAGMA wal_checkpoint(TRUNCATE); VACUUM;";
     let db_total_bytes = |p: &Path| -> u64 {
         let base = fs::symlink_metadata(p).map(|m| m.file_size()).unwrap_or(0);
         let wal = fs::symlink_metadata(PathBuf::from(format!("{}-wal", p.display())))
@@ -3686,6 +3686,10 @@ fn run_sqlite_vacuum_batch(
     let mut compacted = 0u64;
     let mut skipped = 0u64;
     for (idx, file) in files.iter().enumerate() {
+        if is_cancel_requested() {
+            skipped += (files.len() - idx) as u64;
+            break;
+        }
         let p = &file.path;
         if !file.unchanged() || estimate_sqlite_waste_bytes(p).is_none() {
             skipped += 1;
@@ -3850,6 +3854,7 @@ pub fn analyze_disk_space_with_progress(
     target_root: &Path,
     mut on_progress: impl FnMut(u8, &str),
 ) -> DiskSpaceAnalysisReport {
+    clear_cancel();
     let start = Instant::now();
     on_progress(5, &format!("正在准备分析 {} ...", target_root.display()));
     let footprint = query_system_footprint(target_root);
@@ -3912,6 +3917,9 @@ pub fn analyze_disk_space_with_progress(
         for _ in 0..workers {
             scope.spawn(move || {
                 loop {
+                    if is_cancel_requested() {
+                        break;
+                    }
                     let i = next_ref.fetch_add(1, Ordering::Relaxed) as usize;
                     if i >= buckets_ref.len() {
                         break;
@@ -3925,7 +3933,7 @@ pub fn analyze_disk_space_with_progress(
                 }
             });
         }
-        while (done_cnt.load(Ordering::Relaxed) as usize) < top_buckets.len() {
+        while !is_cancel_requested() && (done_cnt.load(Ordering::Relaxed) as usize) < top_buckets.len() {
             let cur = done_cnt.load(Ordering::Relaxed) as usize;
             let pct = (10 + (cur * 82) / total_buckets).clamp(10, 92) as u8;
             on_progress(pct, &format!("正在并发统计大目录与文件 ({cur}/{total_buckets})..."));
@@ -4286,6 +4294,8 @@ pub fn execute_disk_cleanup_with_progress(
     is_elevated: bool,
     mut on_progress: impl FnMut(u8, &str),
 ) -> Result<DiskCleanExecuteResult, String> {
+    clear_cancel();
+    let _write_guard = ActiveWriteGuard::enter();
     let sys_drive = std::env::var_os("SystemDrive")
         .map(|s| PathBuf::from(format!("{}\\", s.to_string_lossy().trim_end_matches('\\'))))
         .unwrap_or_else(|| PathBuf::from(r"C:\"));
@@ -4320,6 +4330,10 @@ pub fn execute_disk_cleanup_with_progress(
             let mut acc_weight = 0u64;
 
             for (idx, target) in selected.iter().enumerate() {
+                if is_cancel_requested() {
+                    warnings.push("已取消剩余清理项".into());
+                    break;
+                }
                 let w = rule_weights[idx];
                 let slice_start = 5u64 + (acc_weight * 90) / weight_sum;
                 let slice_end = 5u64 + ((acc_weight + w) * 90) / weight_sum;

@@ -192,15 +192,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     ];
 
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.chunks_exact(64) {
+    let compress = |h: &mut [u32; 8], chunk: &[u8]| {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -219,7 +211,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
                 .wrapping_add(s1);
         }
 
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -250,6 +242,20 @@ pub fn sha256_hex(data: &[u8]) -> String {
         h[5] = h[5].wrapping_add(f);
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
+    };
+
+    let mut chunks = data.chunks_exact(64);
+    for chunk in &mut chunks {
+        compress(&mut h, chunk);
+    }
+    let rem = chunks.remainder();
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let tail_len = if rem.len() < 56 { 64 } else { 128 };
+    tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_be_bytes());
+    for block in tail[..tail_len].chunks_exact(64) {
+        compress(&mut h, block);
     }
 
     let mut out = String::with_capacity(64);
@@ -271,9 +277,10 @@ pub fn parse_sha256sums_for(text: &str, target_filename: &str) -> Option<String>
         let mut parts = trimmed.split_whitespace();
         let hash = parts.next()?;
         let name = parts.next()?.trim_start_matches('*');
+        let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
         if hash.len() == 64
             && hash.chars().all(|c| c.is_ascii_hexdigit())
-            && name.to_ascii_lowercase().ends_with(&target_lower)
+            && base.eq_ignore_ascii_case(&target_lower)
         {
             return Some(hash.to_ascii_lowercase());
         }
@@ -281,8 +288,28 @@ pub fn parse_sha256sums_for(text: &str, target_filename: &str) -> Option<String>
     None
 }
 
-/// Downloads the latest `MagicDeck.exe` from GitHub Releases, verifies it against `SHA256SUMS.txt`
-/// (when published), and launches an in-place update.
+fn verify_release_sha256(
+    exe_bytes: &[u8],
+    sums_text: Option<&str>,
+    target_filename: &str,
+) -> Result<String, String> {
+    let sums = sums_text.ok_or_else(|| {
+        "Release is missing SHA256SUMS.txt; refusing to run unverified update".to_string()
+    })?;
+    let expected = parse_sha256sums_for(sums, target_filename).ok_or_else(|| {
+        format!("SHA256SUMS.txt does not contain a valid digest for {target_filename}")
+    })?;
+    let actual = sha256_hex(exe_bytes);
+    if actual != expected {
+        return Err(format!(
+            "SHA-256 verification failed (expected {expected}, got {actual})"
+        ));
+    }
+    Ok(actual)
+}
+
+/// Downloads the latest `MagicDeck.exe` from GitHub Releases, strictly verifies it against
+/// `SHA256SUMS.txt` (fail-closed), stages it in a fresh private directory, and launches update.
 pub fn download_and_apply_update() -> Result<String, String> {
     let (latest_tag, _, exe_url, sums_url) = fetch_latest_release_info()?;
 
@@ -291,31 +318,51 @@ pub fn download_and_apply_update() -> Result<String, String> {
     }
 
     let exe_url = exe_url.ok_or_else(|| "MagicDeck.exe asset not found in release".to_string())?;
+    let s_url = sums_url
+        .ok_or_else(|| "SHA256SUMS.txt asset not found in release; update aborted".to_string())?;
     logger::info(&format!("Downloading update {latest_tag} from {exe_url}"));
     let exe_bytes = drivers::winhttp_get_bytes_public(&exe_url)?;
     if exe_bytes.len() < 1024 || &exe_bytes[..2] != b"MZ" {
         return Err("Downloaded file is not a valid Windows executable".into());
     }
 
-    if let Some(s_url) = sums_url {
-        let sums_text = drivers::winhttp_get_text_public(&s_url)?;
-        if let Some(expected) = parse_sha256sums_for(&sums_text, "MagicDeck.exe") {
-            let actual = sha256_hex(&exe_bytes);
-            if actual != expected {
-                return Err(format!(
-                    "SHA-256 verification failed (expected {expected}, got {actual})"
-                ));
-            }
-            logger::info(&format!("Update SHA-256 verified: {actual}"));
-        }
-    }
+    let sums_text = drivers::winhttp_get_text_public(&s_url)?;
+    let actual = verify_release_sha256(&exe_bytes, Some(&sums_text), "MagicDeck.exe")?;
+    logger::info(&format!("Update SHA-256 verified: {actual}"));
 
-    let tmp_exe = std::env::temp_dir().join(format!(
-        "MagicDeck-update-{}.exe",
-        latest_tag.replace('/', "_")
+    let safe_tag: String = latest_tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stage_dir = std::env::temp_dir().join(format!(
+        "MagicDeck-update-{}-{nonce}",
+        std::process::id()
     ));
-    std::fs::write(&tmp_exe, &exe_bytes)
-        .map_err(|e| format!("Failed to write update file: {e}"))?;
+    std::fs::create_dir(&stage_dir)
+        .map_err(|e| format!("Failed to create staging directory: {e}"))?;
+    let tmp_exe = stage_dir.join(format!("MagicDeck-update-{safe_tag}.exe"));
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_exe)
+            .map_err(|e| format!("Failed to create update file: {e}"))?;
+        f.write_all(&exe_bytes)
+            .map_err(|e| format!("Failed to write update file: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed to flush update file: {e}"))?;
+    }
 
     let autostart_flag = if crate::maintenance::autostart::is_enabled() {
         "1"
@@ -402,12 +449,29 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        // 56-byte boundary triggers the two-block padding path in streaming SHA-256.
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // Exact 64-byte block boundary.
+        let b64 = [b'a'; 64];
+        assert_eq!(
+            sha256_hex(&b64),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        );
         let sums = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  *MagicDeck.exe\n";
         assert_eq!(
             parse_sha256sums_for(sums, "MagicDeck.exe").as_deref(),
             Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
         );
+        let prefixed = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  evil-MagicDeck.exe\n";
+        assert_eq!(parse_sha256sums_for(prefixed, "MagicDeck.exe"), None);
         assert_eq!(parse_sha256sums_for(sums, "other.exe"), None);
+        assert!(verify_release_sha256(b"abc", None, "MagicDeck.exe").is_err());
+        assert!(verify_release_sha256(b"abc", Some(sums), "MagicDeck.exe").is_err());
+        let good = format!("{}  dist/MagicDeck.exe\n", sha256_hex(b"abc"));
+        assert!(verify_release_sha256(b"abc", Some(&good), "MagicDeck.exe").is_ok());
     }
 
     #[test]

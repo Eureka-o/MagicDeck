@@ -269,6 +269,8 @@ impl Drop for MainWindow {
         MAIN_HWND.store(0, Ordering::SeqCst);
         MAIN_SENDER.with(|s| *s.borrow_mut() = None);
         if crate::reactor::is_window_only_mode() {
+            crate::features::cleaner::request_cancel();
+            crate::features::cleaner::wait_for_active_writes(std::time::Duration::from_secs(8));
             win32::signal_show_event("Local\\MagicDeckRefresh");
             if !super::setup_window::is_open() {
                 unsafe {

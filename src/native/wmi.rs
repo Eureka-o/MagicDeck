@@ -618,3 +618,12 @@ pub fn set_display_brightness(percent: u8) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Adjusts the built-in display brightness by `delta` (clamped to `0..=100`) via native WMI COM.
+pub fn step_display_brightness(delta: i32) -> Result<u8, String> {
+    let cur = read_display_brightness()
+        .ok_or_else(|| "No WmiMonitorBrightness instance found".to_string())?;
+    let next = (cur as i32 + delta).clamp(0, 100) as u8;
+    set_display_brightness(next)?;
+    Ok(next)
+}

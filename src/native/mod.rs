@@ -1,5 +1,7 @@
 pub mod battery;
+pub mod fs_safe;
 pub mod hardening;
+pub mod pnp;
 pub mod privileges;
 pub mod registry;
 pub mod sys_util;

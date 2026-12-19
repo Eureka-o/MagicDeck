@@ -136,6 +136,7 @@ pub enum CleanerMsg {
         path: String,
         result: Result<u64, String>,
     },
+    CancelCurrent,
     SelectSpaceTarget(String),
     StartSpaceAnalysis,
     SpaceProgress { pct: u8, stage: String },
@@ -348,6 +349,19 @@ impl CleanerState {
                 (None, None)
             }
             CleanerMsg::StartScan(all) => (self.start_scan(ctx, all), None),
+            CleanerMsg::CancelCurrent => {
+                if self.scanning || self.busy || self.space_scanning {
+                    cleaner::request_cancel();
+                    if self.scanning {
+                        self.status_text = "正在取消扫描…".into();
+                    } else if self.busy {
+                        self.status_text = "正在取消后续清理（等待当前文件/数据库收尾）…".into();
+                    } else if self.space_scanning {
+                        self.space_status_text = "正在取消空间分析…".into();
+                    }
+                }
+                (None, None)
+            }
             CleanerMsg::ScanProgress { pct, stage } => {
                 if self.scanning {
                     self.progress_pct = pct.min(100);
@@ -1265,13 +1279,23 @@ impl CleanerState {
                     .grid_column(1)
                     .children((
                         recycle_opt,
-                        hand_btn_wide(
-                            &scan_label,
-                            !can_clean,
-                            !is_locked && !self.checked_ids.is_empty(),
-                            116.0,
-                            ctx.message(MainMsg::Cleaner(CleanerMsg::StartScan(false))),
-                        ),
+                        if self.scanning || self.busy {
+                            hand_btn_wide(
+                                "取消",
+                                false,
+                                true,
+                                68.0,
+                                ctx.message(MainMsg::Cleaner(CleanerMsg::CancelCurrent)),
+                            )
+                        } else {
+                            hand_btn_wide(
+                                &scan_label,
+                                !can_clean,
+                                !is_locked && !self.checked_ids.is_empty(),
+                                116.0,
+                                ctx.message(MainMsg::Cleaner(CleanerMsg::StartScan(false))),
+                            )
+                        },
                         hand_btn_wide(
                             if self.busy {
                                 "清理中…"
@@ -1336,17 +1360,23 @@ impl CleanerState {
                 Border::new()
                     .grid_column(1)
                     .vertical_alignment(VerticalAlignment::Center)
-                    .content(hand_btn_wide(
-                        if self.space_scanning {
-                            "分析中…"
-                        } else {
-                            "开始分析空间"
-                        },
-                        true,
-                        !self.space_scanning && !self.busy && !self.scanning,
-                        118.0,
-                        ctx.message(MainMsg::Cleaner(CleanerMsg::StartSpaceAnalysis)),
-                    )),
+                    .content(if self.space_scanning {
+                        hand_btn_wide(
+                            "取消分析",
+                            false,
+                            true,
+                            118.0,
+                            ctx.message(MainMsg::Cleaner(CleanerMsg::CancelCurrent)),
+                        )
+                    } else {
+                        hand_btn_wide(
+                            "开始分析空间",
+                            true,
+                            !self.space_scanning && !self.busy && !self.scanning,
+                            118.0,
+                            ctx.message(MainMsg::Cleaner(CleanerMsg::StartSpaceAnalysis)),
+                        )
+                    }),
             ));
 
         let bar = ProgressBar::new()

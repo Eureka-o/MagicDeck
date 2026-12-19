@@ -115,22 +115,13 @@ pub fn reapply() {
 /// Tries HONOR ACPI-WMI `06 35 <0|1>` first (native firmware step + Windows OSD),
 /// and falls back to `WmiMonitorBrightnessMethods.WmiSetBrightness` (±3%) if unavailable.
 fn step_brightness(up: bool) {
-    use std::os::windows::process::CommandExt;
     let dir = if up { 0u8 } else { 1u8 };
     if crate::hardware::bios::try_run(crate::hardware::bios::command(0x06, 0x35, &[dir])).is_some()
     {
         return;
     }
     let delta: i32 = if up { 3 } else { -3 };
-    let script = format!(
-        "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1; \
-         $w = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue | Select-Object -First 1; \
-         if ($m -and $w) {{ $next = [Math]::Clamp([int]$m.CurrentBrightness + ({delta}), 0, 100); $w | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{ Timeout = 0; Brightness = [byte]$next }} | Out-Null }}"
-    );
-    let _ = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
-        .creation_flags(0x0800_0000)
-        .status();
+    let _ = crate::native::wmi::step_display_brightness(delta);
 }
 
 /// Starts background HID event readers for left-edge brightness swipe (`0x03`),

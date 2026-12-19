@@ -13,7 +13,7 @@ use crate::ui::tray_menu;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -60,6 +60,7 @@ static MSG_HWND: AtomicIsize = AtomicIsize::new(0);
 static UI_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TRAY_ICON_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static WTS_MODULE_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static TRAY_TRIM_BUSY: AtomicBool = AtomicBool::new(false);
 const TRAY_MIDDLE_TRIM_KEY: &str = "App.TrayMiddleClickTrim";
@@ -1024,6 +1025,82 @@ impl RefreshQueue {
     }
 }
 
+#[derive(Default)]
+struct BgWork {
+    schedule_due: bool,
+    tooltip_queue: RefreshQueue,
+}
+
+fn bg_worker() -> &'static Arc<(Mutex<BgWork>, Condvar)> {
+    static BG: OnceLock<Arc<(Mutex<BgWork>, Condvar)>> = OnceLock::new();
+    BG.get_or_init(|| {
+        let pair = Arc::new((Mutex::new(BgWork::default()), Condvar::new()));
+        let worker_pair = Arc::clone(&pair);
+        let _ = std::thread::Builder::new()
+            .name("md-bg-worker".into())
+            .spawn(move || loop {
+                let (run_tooltip, run_schedule) = {
+                    let (lock, cv) = &*worker_pair;
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    while !guard.tooltip_queue.running && !guard.schedule_due {
+                        guard = match cv.wait(guard) {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                    }
+                    let rt = guard.tooltip_queue.running;
+                    let rs = std::mem::take(&mut guard.schedule_due);
+                    (rt, rs)
+                };
+
+                if run_tooltip {
+                    loop {
+                        let sample = crate::hardware::sensors::read_all();
+                        let tip = crate::ui::tray_tooltip::Rows::format_native_tooltip(&sample);
+                        let h = MSG_HWND.load(Ordering::SeqCst);
+                        if h != 0 {
+                            if let Ok(mut slot) = PENDING_TOOLTIP.lock() {
+                                *slot = Some(tip);
+                            }
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(h as *mut _),
+                                    WM_APP_TOOLTIP,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                        tray_menu::refresh_entries(&sample);
+                        let again = match worker_pair.0.lock() {
+                            Ok(mut g) => g.tooltip_queue.finish(),
+                            Err(poisoned) => poisoned.into_inner().tooltip_queue.finish(),
+                        };
+                        if !again {
+                            break;
+                        }
+                    }
+                }
+
+                if run_schedule {
+                    if win32::is_active_console_session() {
+                        let changed = schedule::tick()
+                            || crate::features::keyboard_light::reconcile_theme(false);
+                        if changed {
+                            notify_refresh();
+                        }
+                        check_battery_alerts();
+                    }
+                    win32::trim_idle_memory();
+                }
+            });
+        pair
+    })
+}
+
 fn spawn_tooltip_refresh_throttled(force: bool) {
     if !force {
         let Ok(mut last) = LAST_TIP_POLL.lock() else {
@@ -1034,27 +1111,14 @@ fn spawn_tooltip_refresh_throttled(force: bool) {
         }
         *last = Some(std::time::Instant::now());
     }
-    static QUEUE: Mutex<RefreshQueue> = Mutex::new(RefreshQueue { running: false, pending: false });
-    if !QUEUE.lock().unwrap().request(force) {
-        return;
+    let pair = bg_worker();
+    let should_notify = match pair.0.lock() {
+        Ok(mut g) => g.tooltip_queue.request(force),
+        Err(poisoned) => poisoned.into_inner().tooltip_queue.request(force),
+    };
+    if should_notify {
+        pair.1.notify_one();
     }
-    std::thread::spawn(|| loop {
-        let sample = crate::hardware::sensors::read_all();
-        let tip = crate::ui::tray_tooltip::Rows::format_native_tooltip(&sample);
-        let h = MSG_HWND.load(Ordering::SeqCst);
-        if h != 0 {
-            if let Ok(mut slot) = PENDING_TOOLTIP.lock() {
-                *slot = Some(tip);
-            }
-            unsafe {
-                let _ = PostMessageW(HWND(h as *mut _), WM_APP_TOOLTIP, WPARAM(0), LPARAM(0));
-            }
-        }
-        tray_menu::refresh_entries(&sample);
-        if !QUEUE.lock().unwrap().finish() {
-            break;
-        }
-    });
 }
 
 fn restart_elevated_tray(hwnd: HWND) {
@@ -1226,6 +1290,7 @@ fn init_tray_window(icon_path: &Path) {
             }
         }
         if let Ok(wts) = windows::Win32::System::LibraryLoader::LoadLibraryW(w!("wtsapi32.dll")) {
+            WTS_MODULE_HANDLE.store(wts.0 as isize, Ordering::SeqCst);
             if let Some(p) = windows::Win32::System::LibraryLoader::GetProcAddress(
                 wts,
                 windows::core::s!("WTSRegisterSessionNotification"),
@@ -1695,27 +1760,35 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_SCHEDULE => {
-            static RUNNING: AtomicBool = AtomicBool::new(false);
-            if !RUNNING.swap(true, Ordering::AcqRel) {
-                std::thread::spawn(|| {
-                    if win32::is_active_console_session() {
-                        let changed = schedule::tick()
-                            || crate::features::keyboard_light::reconcile_theme(false);
-                        if changed {
-                            notify_refresh();
-                        }
-                        check_battery_alerts();
-                    }
-                    win32::trim_idle_memory();
-                    RUNNING.store(false, Ordering::Release);
-                });
+            let pair = bg_worker();
+            match pair.0.lock() {
+                Ok(mut g) => g.schedule_due = true,
+                Err(poisoned) => poisoned.into_inner().schedule_due = true,
             }
+            pair.1.notify_one();
             LRESULT(0)
         }
         WM_DESTROY => {
             remove_tray_icon(hwnd);
             for pn in POWER_NOTIFIES.lock().unwrap().drain(..) {
                 let _ = UnregisterPowerSettingNotification(HPOWERNOTIFY(pn));
+            }
+            let wts_raw = WTS_MODULE_HANDLE.swap(0, Ordering::SeqCst);
+            if wts_raw != 0 {
+                let hmod = windows::Win32::Foundation::HMODULE(wts_raw as *mut _);
+                if let Some(p) = unsafe {
+                    windows::Win32::System::LibraryLoader::GetProcAddress(
+                        hmod,
+                        windows::core::s!("WTSUnRegisterSessionNotification"),
+                    )
+                } {
+                    type WtsUnregFn = unsafe extern "system" fn(HWND) -> i32;
+                    let unreg: WtsUnregFn = unsafe { std::mem::transmute(p) };
+                    unsafe {
+                        let _ = unreg(hwnd);
+                    }
+                }
+                let _ = unsafe { windows::Win32::Foundation::FreeLibrary(hmod) };
             }
             LRESULT(0)
         }
