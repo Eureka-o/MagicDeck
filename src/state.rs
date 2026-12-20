@@ -230,6 +230,7 @@ fn sensors_for(include_sensors: bool) -> sensors::SensorSnapshot {
             dgpu_state,
             win32::DgpuPowerState::Sleeping | win32::DgpuPowerState::NotPresent
         ) {
+            crate::hardware::gpu_load::release_gpu_pdh();
             cached.gpu_temp_c = None;
             cached.gpu_load_pct = None;
             cached.gpu_power_w = None;
@@ -239,7 +240,11 @@ fn sensors_for(include_sensors: bool) -> sensors::SensorSnapshot {
             if nvml_tel.temp_c.is_none() {
                 nvml_tel.temp_c = specs::read_gpu_temp();
             }
-            let pdh_dgpu = crate::hardware::gpu_load::sample_gpu_load_pct();
+            let pdh_dgpu = if nvml_tel.util_pct.is_none() {
+                crate::hardware::gpu_load::sample_gpu_load_pct()
+            } else {
+                None
+            };
             let (load, temp, pwr, clk) =
                 sensors::resolve_dgpu_telemetry(dgpu_state, pdh_dgpu, &nvml_tel);
             cached.gpu_load_pct = load;
@@ -260,13 +265,18 @@ fn sensors_for(include_sensors: bool) -> sensors::SensorSnapshot {
             dgpu_state,
             win32::DgpuPowerState::Sleeping | win32::DgpuPowerState::NotPresent
         ) {
+            crate::hardware::gpu_load::release_gpu_pdh();
             (None, None, None, None)
         } else {
             let mut nvml_tel = win32::read_nvidia_gpu_telemetry();
             if nvml_tel.temp_c.is_none() {
                 nvml_tel.temp_c = specs::read_gpu_temp();
             }
-            let pdh_dgpu = crate::hardware::gpu_load::sample_gpu_load_pct();
+            let pdh_dgpu = if nvml_tel.util_pct.is_none() {
+                crate::hardware::gpu_load::sample_gpu_load_pct()
+            } else {
+                None
+            };
             sensors::resolve_dgpu_telemetry(dgpu_state, pdh_dgpu, &nvml_tel)
         };
         let (mem_load_pct, mem_used_gb, mem_total_gb) = match win32::read_ram_stats() {

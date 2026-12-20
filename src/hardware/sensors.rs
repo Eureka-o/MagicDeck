@@ -124,6 +124,7 @@ pub fn read_all() -> SensorSnapshot {
         gpu_tel.temp_c = specs::read_gpu_temp();
     }
     let pdh_dgpu_load = if dgpu_inactive {
+        crate::hardware::gpu_load::release_gpu_pdh();
         None
     } else {
         crate::hardware::gpu_load::sample_gpu_load_pct()

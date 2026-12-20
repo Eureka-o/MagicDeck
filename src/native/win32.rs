@@ -1819,6 +1819,7 @@ pub fn trim_working_set() {
 /// above threshold and past cooldown (decoupled from EcoQoS mode changes).
 pub fn trim_idle_memory() {
     shutdown_nvml_idle();
+    crate::hardware::gpu_load::release_gpu_pdh();
     let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
     let prev = LAST_IDLE_TRIM_TICK_MS.load(std::sync::atomic::Ordering::Relaxed);
     let elapsed = (prev != 0).then(|| now.saturating_sub(prev));

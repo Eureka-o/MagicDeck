@@ -370,6 +370,9 @@ impl Component for MainWindow {
                     self.page = norm;
                     self.error = None;
                     self.info = None;
+                    if !is_sensor_page(&self.page) {
+                        crate::hardware::gpu_load::release_gpu_pdh();
+                    }
                     if self.page == "drivers"
                         && self.driver_catalog.is_none()
                         && !self.drivers_loading
@@ -402,6 +405,9 @@ impl Component for MainWindow {
                 self.page = normalize_page(&tag);
                 self.error = None;
                 self.info = None;
+                if !is_sensor_page(&self.page) {
+                    crate::hardware::gpu_load::release_gpu_pdh();
+                }
                 if self.page == "drivers" && self.driver_catalog.is_none() && !self.drivers_loading
                 {
                     self.start_drivers(ctx);
@@ -411,13 +417,12 @@ impl Component for MainWindow {
             MainMsg::TickSensors => {
                 let is_fg = win32::is_app_foreground();
                 win32::set_efficiency_mode(!is_fg);
-                let active_sensor_view =
-                    matches!(self.page.as_str(), "home" | "performance" | "gpu" | "cooling")
-                        && is_fg;
+                let active_sensor_view = is_sensor_page(&self.page) && is_fg;
                 let next_delay = if active_sensor_view {
                     self.request_snapshot(ctx, true);
                     Duration::from_secs(3)
                 } else {
+                    crate::hardware::gpu_load::release_gpu_pdh();
                     if !is_fg {
                         win32::trim_idle_memory();
                     }
@@ -5405,6 +5410,10 @@ impl UiColors {
             }
         }
     }
+}
+
+fn is_sensor_page(page: &str) -> bool {
+    matches!(page, "home" | "performance" | "gpu" | "cooling")
 }
 
 fn normalize_page(page: &str) -> String {

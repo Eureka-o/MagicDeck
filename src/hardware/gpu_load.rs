@@ -455,6 +455,13 @@ pub(crate) fn dgpu_only_load_pct(s: &GpuActivitySample) -> Option<f32> {
     s.dgpu_load_pct
 }
 
+/// Releases the cached wildcard PDH query so idle or non-GPU pages do not retain it.
+pub fn release_gpu_pdh() {
+    if let Ok(mut guard) = GPU_PDH.lock() {
+        *guard = None;
+    }
+}
+
 /// Samples discrete GPU engine utilization using passive DXGI + Windows PDH counters.
 /// Never queries iGPU utilization or NVML so an idle discrete GPU stays in D3cold.
 pub fn sample_gpu_load_pct() -> Option<f32> {
