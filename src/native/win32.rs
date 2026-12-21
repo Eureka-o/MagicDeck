@@ -700,6 +700,28 @@ type NvmlGetTemp = unsafe extern "C" fn(*mut std::ffi::c_void, u32, *mut u32) ->
 type NvmlGetPower = unsafe extern "C" fn(*mut std::ffi::c_void, *mut u32) -> i32;
 type NvmlGetClock = unsafe extern "C" fn(*mut std::ffi::c_void, u32, *mut u32) -> i32;
 type NvmlGetUtil = unsafe extern "C" fn(*mut std::ffi::c_void, *mut NvmlUtilization) -> i32;
+type NvmlGetMemoryInfo = unsafe extern "C" fn(*mut std::ffi::c_void, *mut NvmlMemory) -> i32;
+type NvmlGetFieldValues = unsafe extern "C" fn(*mut std::ffi::c_void, i32, *mut NvmlFieldValue) -> i32;
+
+const NVML_FI_DEV_MEMORY_TEMP: u32 = 82;
+const NVML_VALUE_TYPE_UNSIGNED_INT: u32 = 1;
+const NVML_VALUE_TYPE_UNSIGNED_LONG: u32 = 2;
+const NVML_VALUE_TYPE_UNSIGNED_LONG_LONG: u32 = 3;
+const NVML_VALUE_TYPE_SIGNED_LONG_LONG: u32 = 4;
+const NVML_VALUE_TYPE_SIGNED_INT: u32 = 5;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+#[allow(dead_code)]
+struct NvmlFieldValue {
+    field_id: u32,
+    scope_id: u32,
+    timestamp: i64,
+    latency_usec: i64,
+    value_type: u32,
+    nvml_return: u32,
+    value: [u8; 8],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -708,12 +730,24 @@ struct NvmlUtilization {
     memory: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NvmlMemory {
+    total: u64,
+    free: u64,
+    used: u64,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NvidiaGpuTelemetry {
     pub temp_c: Option<u32>,
+    pub mem_temp_c: Option<u32>,
     pub util_pct: Option<u8>,
     pub power_w: Option<f32>,
     pub clock_mhz: Option<u32>,
+    pub mem_clock_mhz: Option<u32>,
+    pub mem_used_mb: Option<u32>,
+    pub mem_total_mb: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -725,6 +759,8 @@ struct NvmlFns {
     get_power: Option<NvmlGetPower>,
     get_clock: Option<NvmlGetClock>,
     get_util: Option<NvmlGetUtil>,
+    get_mem: Option<NvmlGetMemoryInfo>,
+    get_field_values: Option<NvmlGetFieldValues>,
 }
 
 struct NvmlSession {
@@ -1000,6 +1036,14 @@ pub fn read_nvidia_gpu_temp() -> Option<i32> {
                         guard.as_raw(),
                         windows::core::s!("nvmlDeviceGetUtilizationRates"),
                     );
+                    let get_mem_ptr = GetProcAddress(
+                        guard.as_raw(),
+                        windows::core::s!("nvmlDeviceGetMemoryInfo"),
+                    );
+                    let get_fields_ptr = GetProcAddress(
+                        guard.as_raw(),
+                        windows::core::s!("nvmlDeviceGetFieldValues"),
+                    );
                     let shutdown_ptr =
                         GetProcAddress(guard.as_raw(), windows::core::s!("nvmlShutdown"));
                     let fns = NvmlFns {
@@ -1010,6 +1054,8 @@ pub fn read_nvidia_gpu_temp() -> Option<i32> {
                         get_power: get_power_ptr.map(|p| std::mem::transmute(p)),
                         get_clock: get_clock_ptr.map(|p| std::mem::transmute(p)),
                         get_util: get_util_ptr.map(|p| std::mem::transmute(p)),
+                        get_mem: get_mem_ptr.map(|p| std::mem::transmute(p)),
+                        get_field_values: get_fields_ptr.map(|p| std::mem::transmute(p)),
                     };
                     let raw_hmod = guard.0.0 as usize;
                     std::mem::forget(guard); // Owned by NvmlSession; freed inside shutdown_nvml_locked(_, true).
@@ -1097,6 +1143,50 @@ pub fn read_nvidia_gpu_telemetry() -> NvidiaGpuTelemetry {
             None
         }
     });
+    let mem_clock_mhz = fns.get_clock.and_then(|f| {
+        let mut mhz = 0u32;
+        // 2 = NVML_CLOCK_MEM; GDDR7 mobile clocks exceed 10,000 MHz (e.g., 11,401 MHz on RTX 5060).
+        let rc = unsafe { f(dev, 2, &mut mhz) };
+        if rc == 0 && mhz > 0 && mhz < 30000 {
+            Some(mhz)
+        } else {
+            None
+        }
+    });
+    let mem_temp_c = fns.get_field_values.and_then(|f| {
+        let mut fv = NvmlFieldValue {
+            field_id: NVML_FI_DEV_MEMORY_TEMP,
+            ..Default::default()
+        };
+        let rc = unsafe { f(dev, 1, &mut fv) };
+        if rc != 0 || fv.nvml_return != 0 {
+            return None;
+        }
+        let val = match fv.value_type {
+            NVML_VALUE_TYPE_UNSIGNED_INT | NVML_VALUE_TYPE_UNSIGNED_LONG => {
+                u32::from_le_bytes([fv.value[0], fv.value[1], fv.value[2], fv.value[3]])
+            }
+            NVML_VALUE_TYPE_UNSIGNED_LONG_LONG => {
+                u64::from_le_bytes(fv.value).min(u32::MAX as u64) as u32
+            }
+            NVML_VALUE_TYPE_SIGNED_INT => {
+                let s = i32::from_le_bytes([fv.value[0], fv.value[1], fv.value[2], fv.value[3]]);
+                if s <= 0 {
+                    return None;
+                }
+                s as u32
+            }
+            NVML_VALUE_TYPE_SIGNED_LONG_LONG => {
+                let s = i64::from_le_bytes(fv.value);
+                if s <= 0 {
+                    return None;
+                }
+                s.min(u32::MAX as i64) as u32
+            }
+            _ => return None,
+        };
+        (val > 0 && val < 150).then_some(val)
+    });
     let util_pct = fns.get_util.and_then(|f| {
         let mut util = NvmlUtilization::default();
         let rc = unsafe { f(dev, &mut util) };
@@ -1106,11 +1196,29 @@ pub fn read_nvidia_gpu_telemetry() -> NvidiaGpuTelemetry {
             None
         }
     });
+    let (mem_used_mb, mem_total_mb) = fns
+        .get_mem
+        .and_then(|f| {
+            let mut mem = NvmlMemory::default();
+            let rc = unsafe { f(dev, &mut mem) };
+            if rc == 0 && mem.total > 0 {
+                let used = (mem.used / (1024 * 1024)) as u32;
+                let total = (mem.total / (1024 * 1024)) as u32;
+                Some((Some(used), Some(total)))
+            } else {
+                None
+            }
+        })
+        .unwrap_or((None, None));
     NvidiaGpuTelemetry {
         temp_c,
+        mem_temp_c,
         util_pct,
         power_w,
         clock_mhz,
+        mem_clock_mhz,
+        mem_used_mb,
+        mem_total_mb,
     }
 }
 

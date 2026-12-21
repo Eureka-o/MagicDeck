@@ -178,8 +178,9 @@ pub enum MainMsg {
     SetRamTrimTier(u8),
     RunRamTrim(u8),
     RamTrimDone(Result<crate::features::memory_trim::MemoryTrimReport, String>),
-    // Cleaner page
+    // Cleaner & GameMode pages
     Cleaner(super::cleaner_page::CleanerMsg),
+    GameMode(super::game_mode_page::GameModeMsg),
     // Drivers
     LoadDrivers,
     DriversDone(Result<drivers::DriverCatalogResult, String>),
@@ -234,6 +235,9 @@ pub enum MainMsg {
     OpenUninstall,
     ToggleNavPane,
     SetNavPaneOpen(bool),
+    DismissError,
+    DismissInfo,
+    AutoDismissInfo(u64),
 }
 
 pub struct MainWindow {
@@ -248,6 +252,8 @@ pub struct MainWindow {
     gpu_oc_draft: Option<(i32, i32)>,
     error: Option<String>,
     info: Option<String>,
+    toast_seq: u64,
+    toast_timer: Option<ComponentTimer>,
     driver_profile: drivers::DriverProfile,
     driver_catalog: Option<drivers::DriverCatalogResult>,
     drivers_loading: bool,
@@ -265,6 +271,7 @@ pub struct MainWindow {
     ram_trimming: bool,
     oem_osd_busy: bool,
     cleaner_state: super::cleaner_page::CleanerState,
+    game_mode_state: super::game_mode_page::GameModeState,
     nav_pane_open: bool,
 }
 
@@ -336,6 +343,8 @@ impl Component for MainWindow {
             gpu_oc_draft: None,
             error: None,
             info: None,
+            toast_seq: 0,
+            toast_timer: None,
             driver_profile: drivers::read_profile(),
             driver_catalog: None,
             drivers_loading: false,
@@ -353,15 +362,19 @@ impl Component for MainWindow {
             ram_trimming: false,
             oem_osd_busy: false,
             cleaner_state: Default::default(),
+            game_mode_state: Default::default(),
             nav_pane_open,
         };
         if this.page == "drivers" {
             this.start_drivers(ctx);
+        } else if this.page == "game_mode" {
+            this.game_mode_state.ensure_loaded(ctx);
         }
         this
     }
 
     fn update(&mut self, msg: MainMsg, ctx: &ComponentContext<Self>) {
+        let prev_info = self.info.clone();
         if ctx.input().nav_seq != self.last_nav_seq {
             self.last_nav_seq = ctx.input().nav_seq;
             if let Some(p) = &ctx.input().start_page {
@@ -378,6 +391,8 @@ impl Component for MainWindow {
                         && !self.drivers_loading
                     {
                         self.start_drivers(ctx);
+                    } else if self.page == "game_mode" {
+                        self.game_mode_state.ensure_loaded(ctx);
                     }
                 }
             }
@@ -388,7 +403,12 @@ impl Component for MainWindow {
         }
 
         match msg {
-            MainMsg::ExternalRefresh => self.request_snapshot(ctx, false),
+            MainMsg::ExternalRefresh => {
+                self.request_snapshot(ctx, false);
+                if self.page == "game_mode" {
+                    self.game_mode_state.start_refresh(ctx);
+                }
+            }
             MainMsg::SnapshotReady(mut s) => {
                 if self.snapshots.finish() {
                     // A change arrived during the read. Don't revert the user's selection.
@@ -411,6 +431,8 @@ impl Component for MainWindow {
                 if self.page == "drivers" && self.driver_catalog.is_none() && !self.drivers_loading
                 {
                     self.start_drivers(ctx);
+                } else if self.page == "game_mode" {
+                    self.game_mode_state.ensure_loaded(ctx);
                 }
             }
             MainMsg::Navigate(None) => {}
@@ -1104,6 +1126,15 @@ impl Component for MainWindow {
                     self.info = Some(self.cleaner_state.completion_banner());
                 }
             }
+            MainMsg::GameMode(msg) => {
+                let (err, info) = self.game_mode_state.update(msg, &mut self.snap, ctx);
+                if err.is_some() {
+                    self.error = err;
+                }
+                if info.is_some() {
+                    self.info = info;
+                }
+            }
             MainMsg::LoadDrivers => self.start_drivers(ctx),
             MainMsg::DriversDone(res) => {
                 self.drivers_loading = false;
@@ -1635,20 +1666,12 @@ impl Component for MainWindow {
             MainMsg::AppProfilePicked(path) => {
                 if let Some(p) = path {
                     let highest_hz = self.snap.display.info.as_ref().map(|i| i.highest_hz);
-                    let perf = if self.snap.performance.hunter_supported {
-                        Some("Hunter".to_string())
-                    } else if self.snap.performance.honor_supported {
-                        Some("Performance".to_string())
-                    } else {
-                        None
-                    };
-                    let rule = crate::features::app_profiles::AppProfileRule {
-                        exe_name: p,
-                        performance_mode: perf,
-                        turbo_mode: Some("gaming".into()),
-                        refresh_hz: highest_hz,
-                        color_mode: None,
-                    };
+                    let rule = crate::features::app_profiles::make_default_rule(
+                        p,
+                        crate::features::app_profiles::ProcessPolicy::Game,
+                        None,
+                        highest_hz,
+                    );
                     if let Err(e) = crate::features::app_profiles::upsert_rule(rule) {
                         self.error = Some(e);
                     } else {
@@ -1800,6 +1823,31 @@ impl Component for MainWindow {
                     );
                 }
             }
+            MainMsg::DismissError => {
+                self.error = None;
+            }
+            MainMsg::DismissInfo => {
+                self.info = None;
+                self.toast_timer = None;
+            }
+            MainMsg::AutoDismissInfo(seq) => {
+                if seq == self.toast_seq {
+                    self.info = None;
+                    self.toast_timer = None;
+                }
+            }
+        }
+        if self.info != prev_info {
+            if self.info.is_some() {
+                self.toast_seq = self.toast_seq.wrapping_add(1);
+                let seq = self.toast_seq;
+                self.toast_timer = Some(ctx.set_timeout(
+                    Duration::from_millis(3500),
+                    MainMsg::AutoDismissInfo(seq),
+                ));
+            } else {
+                self.toast_timer = None;
+            }
         }
     }
 
@@ -1924,48 +1972,71 @@ impl Component for MainWindow {
                 );
             }
         }
+        page_children.extend(self.render_page(ctx, colors));
+
+        let scroll = ScrollViewer::new().content(
+            Border::new()
+                .padding(Thickness::new(24.0, 18.0, 24.0, 24.0))
+                .content(StackPanel::new().spacing(14.0).children(page_children)),
+        );
+
+        let toast_card = |bar: InfoBar| -> View {
+            Border::new()
+                .background(Brush::Theme(ThemeBrush::SolidBackground))
+                .border_brush(Brush::Theme(ThemeBrush::CardStroke))
+                .border_thickness(Thickness::uniform(1.0))
+                .corner_radius(8.0)
+                .max_width(440.0)
+                .content(bar)
+                .into()
+        };
+
+        // Floating bottom-right toast overlay: never shifts or jumps page layout.
+        let mut toast_items: Vec<View> = Vec::new();
         if let Some(err) = &self.error {
-            page_children.push(
+            toast_items.push(toast_card(
                 InfoBar::new()
                     .is_open(true)
-                    .is_closable(false)
+                    .is_closable(true)
                     .severity(InfoBarSeverity::Error)
                     .message(err.clone())
-                    .into(),
-            );
+                    .on_closed(ctx.message(MainMsg::DismissError)),
+            ));
         }
         if let Some(info) = &self.info {
-            page_children.push(
+            toast_items.push(toast_card(
+                InfoBar::new()
+                    .is_open(true)
+                    .is_closable(true)
+                    .severity(InfoBarSeverity::Informational)
+                    .message(info.clone())
+                    .on_closed(ctx.message(MainMsg::DismissInfo)),
+            ));
+        }
+        if let Some((title, msg)) = self.cleaner_state.background_banner() {
+            toast_items.push(toast_card(
                 InfoBar::new()
                     .is_open(true)
                     .is_closable(false)
                     .severity(InfoBarSeverity::Informational)
-                    .message(info.clone())
-                    .into(),
-            );
+                    .title(title)
+                    .message(msg),
+            ));
         }
 
-        if self.page != "cleaner" {
-            if let Some((title, msg)) = self.cleaner_state.background_banner() {
-                page_children.push(
-                    InfoBar::new()
-                        .is_open(true)
-                        .is_closable(false)
-                        .severity(InfoBarSeverity::Informational)
-                        .title(title)
-                        .message(msg)
-                        .into(),
-                );
-            }
+        let mut host_children: Vec<KeyedView> = vec![keyed("page-scroll", scroll)];
+        if !toast_items.is_empty() {
+            host_children.push(keyed(
+                "page-toasts",
+                StackPanel::new()
+                    .spacing(8.0)
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .vertical_alignment(VerticalAlignment::Bottom)
+                    .margin(Thickness::new(20.0, 0.0, 24.0, 20.0))
+                    .children(toast_items),
+            ));
         }
-
-        page_children.extend(self.render_page(ctx, colors));
-
-        let content = ScrollViewer::new().content(
-            Border::new()
-                .padding(Thickness::new(24.0, 18.0, 24.0, 20.0))
-                .content(StackPanel::new().spacing(14.0).children(page_children)),
-        );
+        let content: View = Grid::new().keyed_children(host_children).into();
 
         let title_icon: View = match Image::new().source_file(&input.logo_path) {
             Ok(img) => img
@@ -2138,6 +2209,7 @@ impl MainWindow {
                 self.render_input_merged(ctx, c)
             }
             "cleaner" | "cleanup" => self.cleaner_state.render(ctx, c),
+            "game_mode" | "gamemode" => self.game_mode_state.render(&self.snap, ctx, c),
             "drivers" => self.render_drivers(ctx, c),
             "system" => self.render_system(ctx, c),
             _ => self.render_home(ctx, c),
@@ -3913,57 +3985,24 @@ impl MainWindow {
             )]));
         }
 
-        // App Auto-Profiles (.exe)
+        // Game Mode shortcut card (full page lives under left sidebar "游戏模式")
         let ap = &self.snap.app_profiles;
-        let mut ap_rows = vec![toggle_row(
+        let ap_status = if !ap.enabled {
+            "未开启".to_string()
+        } else if let Some(ref active) = ap.active_exe {
+            format!("已激活：{active}")
+        } else {
+            format!("{} 条白名单", ap.rules.len())
+        };
+        out.push(section_title("游戏模式与顶部监控"));
+        out.push(grouped_card(vec![action_row(
             Some("\u{E7FC}"),
-            &t("App auto-profiles (.exe)"),
-            Some(&t("Automatically switches power mode, Turbo Boost and refresh rate when a chosen game or app is focused.")),
-            ap.enabled,
-            true,
+            "游戏模式与顶部状态吸附",
+            Some("默认切狂战模式（可选跟随默认或自选 1–5 档）、白名单与 ETW 挂载管理、进入进程历史记录。"),
+            Some(&ap_status),
             c,
-            ctx.callback(MainMsg::ToggleAppProfiles),
-        )];
-        if let Some(ref active) = ap.active_exe {
-            ap_rows.push(info_row(
-                Some("\u{E768}"),
-                &t("Active profile"),
-                None,
-                Some(active),
-                c,
-            ));
-        }
-        for rule in &ap.rules {
-            let mut desc_parts = Vec::new();
-            if let Some(ref pm) = rule.performance_mode {
-                desc_parts.push(pm.clone());
-            }
-            if let Some(ref tb) = rule.turbo_mode {
-                desc_parts.push(format!("Turbo: {tb}"));
-            }
-            if let Some(hz) = rule.refresh_hz {
-                desc_parts.push(format!("{hz} Hz"));
-            }
-            let desc = desc_parts.join(" · ");
-            ap_rows.push(action_row(
-                Some("\u{E74D}"),
-                &rule.exe_name,
-                if desc.is_empty() { None } else { Some(desc.as_str()) },
-                Some(&t("Remove")),
-                c,
-                ctx.message(MainMsg::RemoveAppProfile(rule.exe_name.clone())),
-            ));
-        }
-        ap_rows.push(action_row(
-            Some("\u{E710}"),
-            &t("Add game or app (.exe)"),
-            Some(&t("Applies Gaming Turbo, high performance and max refresh rate while the app is active.")),
-            None,
-            c,
-            ctx.message(MainMsg::AddAppProfile),
-        ));
-        out.push(section_title(&t("App auto-profiles")));
-        out.push(grouped_card_with_dividers(ap_rows, c));
+            ctx.message(MainMsg::Navigate(Some("game_mode".into()))),
+        )]));
 
         out
     }
@@ -5425,6 +5464,7 @@ fn normalize_page(page: &str) -> String {
         "battery_display" | "charge" | "display" | "awake" | "keep_awake" => "battery_display",
         "input" | "keyboard" | "fn" | "hotkeys" | "touchpad" | "audio" | "sound" => "input",
         "cleaner" | "cleanup" => "cleaner",
+        "game_mode" | "gamemode" => "game_mode",
         "drivers" => "drivers",
         "system" => "system",
         _ => "home",
@@ -5443,6 +5483,7 @@ fn build_nav_items(snap: &AppSnapshot) -> Vec<(&'static str, String, &'static st
     if snap.cooling.supported || snap.cooling.fan_clean_supported {
         items.push(("cooling", "散热与风扇".into(), "\u{E945}"));
     }
+    items.push(("game_mode", "游戏模式".into(), "\u{E7FC}"));
     items.extend([
         ("battery_display", "电池与显示".into(), "\u{E83F}"),
         ("input", "输入与外设".into(), "\u{E765}"),
@@ -5457,6 +5498,7 @@ fn page_description(page: &str) -> Option<String> {
         "performance" => "硬件性能模式 (Fn+P)、狂战 5 档、Windows 电源策略、CPU 睿频与功耗解锁。",
         "gpu" => "显卡工作模式切换、NVIDIA 核心/显存超频、功耗温度上限与驱动帧率限制。",
         "cooling" => "传感器监控、双风扇强冷/除尘、自定义温控曲线及散热噪音排查。",
+        "game_mode" => "白名单与无边框/全屏自动识别，提供狂战模式切换、无注入 ETW 帧率与顶部状态条、黑白名单管理。",
         "battery_display" => "电池养护与自定义充电区间、刷新率色彩、黑屏幕布与防休眠。",
         "input" => "Fn 锁定、F10–F12 自定义按键、键盘背光、触控板与音频控制。",
         "cleaner" => "按需勾选扫描系统与软件垃圾、WinSxS 诊断修复与冗余驱动清理。",
@@ -5861,7 +5903,7 @@ fn combo_row(
     combo_row_width(title, items, selected, 140.0, on_changed)
 }
 
-fn combo_row_width(
+pub(super) fn combo_row_width(
     title: &str,
     items: Vec<String>,
     selected: Option<usize>,

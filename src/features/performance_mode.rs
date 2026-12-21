@@ -135,6 +135,11 @@ pub fn set_hunter_gear(gear_1_to_5: u8) -> Result<u8, String> {
     set_hunter_gear_inner(gear_1_to_5, true)
 }
 
+/// Sets Hunter mode gear temporarily without altering saved AC preference or user default gear.
+pub fn set_hunter_gear_ephemeral(gear_1_to_5: u8) -> Result<u8, String> {
+    set_hunter_gear_inner(gear_1_to_5, false)
+}
+
 fn set_hunter_gear_inner(gear_1_to_5: u8, update_ac_pref: bool) -> Result<u8, String> {
     if !(1..=5).contains(&gear_1_to_5) {
         return Err(format!("无效的狂战档位: {gear_1_to_5}（需 1..=5）"));
@@ -148,16 +153,18 @@ fn set_hunter_gear_inner(gear_1_to_5: u8, update_ac_pref: bool) -> Result<u8, St
     let sppm_index = gear_1_to_5 - 1;
     bios::run(bios::command(SPPM_GROUP, SPPM_GEAR_CMD, &[sppm_index]))
         .map_err(|e| e.to_string())?;
-    let _ = registry::write_hkcu_dword(
-        H_SUPER_KEY,
-        "Performance.HunterGear",
-        Some(u32::from(gear_1_to_5)),
-    );
-    let _ = registry::write_hkcu_dword(
-        HONOR_PERF_KEY,
-        "UserFanIndex",
-        Some(u32::from(sppm_index)),
-    );
+    if update_ac_pref {
+        let _ = registry::write_hkcu_dword(
+            H_SUPER_KEY,
+            "Performance.HunterGear",
+            Some(u32::from(gear_1_to_5)),
+        );
+        let _ = registry::write_hkcu_dword(
+            HONOR_PERF_KEY,
+            "UserFanIndex",
+            Some(u32::from(sppm_index)),
+        );
+    }
     Ok(gear_1_to_5)
 }
 

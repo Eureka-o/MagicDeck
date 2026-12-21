@@ -930,65 +930,130 @@ impl CleanerState {
             ctx.message(MainMsg::Cleaner(CleanerMsg::RequestClean)),
         ));
 
-        let toolbar_card = Border::new()
+        let (summary_headline, summary_sub) = if self.scanning {
+            ("正在统计可清理空间…".to_string(), format!("已选 {selected} 项"))
+        } else if self.busy {
+            ("正在执行清理…".to_string(), format!("已选 {selected} 项"))
+        } else if ready_count > 0 {
+            (
+                format!("可清理 {}", format_bytes(ready_bytes)),
+                format!("已选 {selected} 项 · 可执行 {ready_count} 项"),
+            )
+        } else if has_scanned {
+            ("可清理 0 B".to_string(), format!("已选 {selected} 项"))
+        } else {
+            ("待扫描".to_string(), format!("已选 {selected} 项"))
+        };
+        let summary_note = if bin_only {
+            "清空回收站需单独执行，勾选其他项会自动退出"
+        } else if unscanned_cnt > 0 && !is_locked && has_scanned {
+            "勾选范围已新增，点击“补扫新增”更新结果"
+        } else if !elevated {
+            "标准权限下部分系统项受限 · 普通文件移入回收站"
+        } else {
+            "移入回收站仅适用于普通文件，组件与驱动单独提示"
+        };
+
+        let mut top_card_rows: Vec<View> = vec![
+            Border::new()
+                .padding(Thickness::new(16.0, 12.0, 16.0, 12.0))
+                .content(
+                    Grid::new()
+                        .columns([GridLength::Star(1.0), GridLength::Auto])
+                        .column_spacing(14.0)
+                        .children((
+                            StackPanel::new()
+                                .spacing(3.0)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .grid_column(0)
+                                .children((
+                                    StackPanel::new()
+                                        .orientation(Orientation::Horizontal)
+                                        .spacing(10.0)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .children((
+                                            TextBlock::new()
+                                                .text(summary_headline)
+                                                .font_size(18.0)
+                                                .font_weight(FontWeight::SEMI_BOLD)
+                                                .foreground(if ready_count > 0 && !is_locked {
+                                                    c.accent
+                                                } else {
+                                                    c.secondary
+                                                })
+                                                .vertical_alignment(VerticalAlignment::Center),
+                                            TextBlock::new()
+                                                .text(summary_sub)
+                                                .font_size(12.5)
+                                                .foreground(c.secondary)
+                                                .vertical_alignment(VerticalAlignment::Center),
+                                        )),
+                                    TextBlock::new()
+                                        .text(&self.status_text)
+                                        .text_wrapping(TextWrapping::Wrap)
+                                        .font_size(12.0)
+                                        .foreground(c.tertiary),
+                                )),
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(8.0)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .grid_column(1)
+                                .keyed_children(right_actions),
+                        )),
+                )
+                .into(),
+        ];
+        if self.scanning || self.busy {
+            top_card_rows.push(
+                Border::new()
+                    .padding(Thickness::new(16.0, 0.0, 16.0, 10.0))
+                    .content(
+                        ProgressBar::new()
+                            .minimum(0.0)
+                            .maximum(100.0)
+                            .value(self.progress_pct as f64),
+                    )
+                    .into(),
+            );
+        }
+        top_card_rows.push(Border::new().height(1.0).background(c.divider).into());
+        top_card_rows.push(
+            Border::new()
+                .padding(Thickness::new(16.0, 9.0, 16.0, 9.0))
+                .content(
+                    Grid::new()
+                        .columns([GridLength::Star(1.0), GridLength::Auto])
+                        .column_spacing(12.0)
+                        .children((
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(12.0)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .grid_column(0)
+                                .keyed_children([
+                                    menu_combo,
+                                    keyed("cleaner-recycle", recycle_opt),
+                                    keyed("cleaner-elev", elev_badge),
+                                ]),
+                            TextBlock::new()
+                                .text(summary_note)
+                                .font_size(11.5)
+                                .foreground(c.tertiary)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .grid_column(1),
+                        )),
+                )
+                .into(),
+        );
+
+        let top_summary_card = Border::new()
             .background(Brush::Theme(ThemeBrush::CardBackground))
             .border_brush(Brush::Theme(ThemeBrush::CardStroke))
             .border_thickness(Thickness::uniform(1.0))
             .corner_radius(8.0)
-            .padding(Thickness::xy(12.0, 10.0))
-            .content(
-                Grid::new()
-                    .columns([GridLength::Star(1.0), GridLength::Auto])
-                    .column_spacing(10.0)
-                    .children((
-                        StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .spacing(12.0)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(0)
-                            .keyed_children([
-                                menu_combo,
-                                keyed("cleaner-recycle", recycle_opt),
-                                keyed("cleaner-elev", elev_badge),
-                            ]),
-                        StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .spacing(8.0)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(1)
-                            .keyed_children(right_actions),
-                    )),
-            );
-        out.push(toolbar_card.into());
-
-        if let Some((title, msg)) = self.background_banner() {
-            out.push(
-                InfoBar::new()
-                    .is_open(true)
-                    .is_closable(false)
-                    .severity(InfoBarSeverity::Informational)
-                    .title(title)
-                    .message(msg)
-                    .into(),
-            );
-        }
-
-        let mut progress: Vec<View> = vec![TextBlock::new()
-            .text(&self.status_text)
-            .text_wrapping(TextWrapping::Wrap)
-            .font_size(12.0)
-            .foreground(c.secondary)
-            .into()];
-        if self.scanning || self.busy {
-            progress.push(
-                ProgressBar::new()
-                    .minimum(0.0)
-                    .maximum(100.0)
-                    .value(self.progress_pct as f64)
-                    .into(),
-            );
-        }
-        out.push(StackPanel::new().spacing(4.0).children(progress).into());
+            .content(StackPanel::new().children(top_card_rows));
+        out.push(top_summary_card.into());
 
         let mut tree_rows: Vec<View> = Vec::new();
         for &cat in CATEGORY_ORDER {
@@ -1218,7 +1283,7 @@ impl CleanerState {
             .border_brush(Brush::Theme(ThemeBrush::CardStroke))
             .border_thickness(Thickness::uniform(1.0))
             .corner_radius(8.0)
-            .max_height(355.0)
+            .max_height(420.0)
             .grid_column(0)
             .content(
                 ScrollViewer::new()
@@ -1231,7 +1296,7 @@ impl CleanerState {
             .border_brush(Brush::Theme(ThemeBrush::CardStroke))
             .border_thickness(Thickness::uniform(1.0))
             .corner_radius(8.0)
-            .max_height(355.0)
+            .max_height(420.0)
             .padding(Thickness::new(16.0, 14.0, 16.0, 14.0))
             .vertical_alignment(VerticalAlignment::Stretch)
             .grid_column(1)
@@ -1248,76 +1313,6 @@ impl CleanerState {
                 .children((left_pane, right_pane))
                 .into(),
         );
-
-        let (footer_headline, footer_sub) = if self.scanning {
-            ("正在统计可清理空间…".to_string(), format!("已选 {selected} 项"))
-        } else if self.busy {
-            ("正在执行清理…".to_string(), format!("已选 {selected} 项"))
-        } else if ready_count > 0 {
-            (
-                format!("可清理 {}", format_bytes(ready_bytes)),
-                format!("已选 {selected} 项 · 可执行 {ready_count} 项"),
-            )
-        } else if has_scanned {
-            ("可清理 0 B".to_string(), format!("已选 {selected} 项"))
-        } else {
-            (
-                "待扫描".to_string(),
-                format!("已选 {selected} 项"),
-            )
-        };
-        let footer_note = if bin_only {
-            "清空回收站需单独执行，勾选其他项会自动退出"
-        } else if unscanned_cnt > 0 && !is_locked && has_scanned {
-            "勾选范围已新增，点击“补扫新增”更新结果"
-        } else if !elevated {
-            "标准权限下部分系统项受限 · 普通文件移入回收站"
-        } else {
-            "移入回收站仅适用于普通文件，组件与驱动单独提示"
-        };
-
-        let footer_bar = Border::new()
-            .background(Brush::Theme(ThemeBrush::CardBackground))
-            .border_brush(Brush::Theme(ThemeBrush::CardStroke))
-            .border_thickness(Thickness::uniform(1.0))
-            .corner_radius(8.0)
-            .padding(Thickness::xy(14.0, 10.0))
-            .content(
-                Grid::new()
-                    .columns([GridLength::Star(1.0), GridLength::Auto])
-                    .column_spacing(12.0)
-                    .children((
-                        StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .spacing(10.0)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(0)
-                            .children((
-                                TextBlock::new()
-                                    .text(footer_headline)
-                                    .font_size(14.5)
-                                    .font_weight(FontWeight::SEMI_BOLD)
-                                    .foreground(if ready_count > 0 && !is_locked {
-                                        c.accent
-                                    } else {
-                                        c.secondary
-                                    })
-                                    .vertical_alignment(VerticalAlignment::Center),
-                                TextBlock::new()
-                                    .text(footer_sub)
-                                    .font_size(12.0)
-                                    .foreground(c.secondary)
-                                    .vertical_alignment(VerticalAlignment::Center),
-                            )),
-                        TextBlock::new()
-                            .text(footer_note)
-                            .font_size(11.5)
-                            .foreground(c.tertiary)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(1),
-                    )),
-            );
-        out.push(footer_bar.into());
         out
     }
 
@@ -1616,18 +1611,24 @@ pub(super) fn hand_btn_wide(
     min_w: f64,
     on_click: Callback<()>,
 ) -> View {
+    // Key by style so Accent -> Default never hits windows-reactor's `SetStyle(None)` which drops
+    // WinUI 3's implicit rounded DefaultButtonStyle corners.
+    let style_key = if accent { "b-acc" } else { "b-def" };
     hand_wrap(
-        Button::new()
-            .style(if accent {
-                ButtonStyle::Accent
-            } else {
-                ButtonStyle::Default
-            })
-            .min_width(min_w)
-            .height(32.0)
-            .is_enabled(enabled)
-            .content(label.to_string())
-            .on_click(on_click),
+        Grid::new().keyed_children([keyed(
+            style_key,
+            Button::new()
+                .style(if accent {
+                    ButtonStyle::Accent
+                } else {
+                    ButtonStyle::Default
+                })
+                .min_width(min_w)
+                .height(32.0)
+                .is_enabled(enabled)
+                .content(label.to_string())
+                .on_click(on_click),
+        )]),
     )
     .into()
 }

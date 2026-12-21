@@ -394,6 +394,14 @@ pub fn notify_refresh() {
     }
 }
 
+pub fn notify_hud_sync() {
+    if TRAY_MODE.load(Ordering::Relaxed) {
+        crate::ui::game_hud::notify_sync();
+    } else if WINDOW_ONLY_MODE.load(Ordering::Relaxed) {
+        win32::signal_show_event("Local\\MagicDeckHudSync");
+    }
+}
+
 pub fn notify_osd() {
     let h = MSG_HWND.load(Ordering::SeqCst);
     if h != 0 {
@@ -534,6 +542,9 @@ fn stop_watchers() {
     }
     touchpad::stop_event_listeners();
     crate::features::app_profiles::stop_watcher();
+    crate::features::app_profiles::restore_baseline_if_active();
+    crate::features::game_tuning::cleanup_all();
+    crate::ui::game_hud::shutdown();
     hotkeys::stop_bios_key_listener(Some(std::time::Duration::from_millis(250)));
     crate::features::gpu_oc::unload_nvapi();
 }
@@ -1424,6 +1435,8 @@ fn init_tray_window(icon_path: &Path) {
     sync_timers(hwnd);
 
     let hwnd_raw = hwnd.0 as isize;
+    crate::ui::game_hud::register_host_hwnd(hwnd_raw);
+    crate::ui::game_hud::sync_hotkey(hwnd);
     let group = win32::wait_for_named_events(vec![
         (
             "Local\\MagicDeckShow",
@@ -1449,6 +1462,39 @@ fn init_tray_window(icon_path: &Path) {
                 let _ = PostMessageW(
                     HWND(hwnd_raw as *mut _),
                     WM_APP_BLACK_CURTAIN,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }),
+        ),
+        (
+            "Local\\MagicDeckHudSync",
+            Box::new(move || unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    crate::ui::game_hud::WM_APP_GAME_HUD_SYNC,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }),
+        ),
+        (
+            "Local\\MagicDeckHudPreviewOn",
+            Box::new(move || unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    crate::ui::game_hud::WM_APP_GAME_HUD_PREVIEW,
+                    WPARAM(1),
+                    LPARAM(0),
+                );
+            }),
+        ),
+        (
+            "Local\\MagicDeckHudPreviewOff",
+            Box::new(move || unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    crate::ui::game_hud::WM_APP_GAME_HUD_PREVIEW,
                     WPARAM(0),
                     LPARAM(0),
                 );
@@ -1503,6 +1549,7 @@ fn fast_exit_tray(hwnd: HWND) {
         HWND(h as *mut _)
     };
     if !target.0.is_null() {
+        crate::ui::game_hud::unregister_hotkey(target);
         remove_tray_icon(target);
         unsafe {
             let _ = KillTimer(target, TIMER_SCHEDULE);
@@ -1658,6 +1705,7 @@ fn on_power_change() {
         crate::features::power_tuning::handle_power_source_change(target_plugged);
         let restored_perf =
             crate::features::performance_mode::handle_power_source_change(target_plugged);
+        crate::features::app_profiles::on_power_source_change();
 
         if registry::read_hkcu_flag(registry::H_SUPER_KEY, "Charge.Once").unwrap_or(false) {
             if target_plugged {
@@ -1824,10 +1872,24 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_APP_REFRESH => {
             sync_watchers();
             sync_timers(hwnd);
+            crate::ui::game_hud::sync_hotkey(hwnd);
+            crate::ui::game_hud::sync_now();
             tray_menu::mark_dirty();
             if wparam.0 == 0 {
                 win32::signal_show_event("Local\\MagicDeckUiRefresh");
             }
+            LRESULT(0)
+        }
+        crate::ui::game_hud::WM_APP_GAME_HUD_SYNC => {
+            crate::ui::game_hud::sync_now();
+            LRESULT(0)
+        }
+        crate::ui::game_hud::WM_APP_GAME_HUD_PREVIEW => {
+            crate::ui::game_hud::set_preview(wparam.0 != 0);
+            LRESULT(0)
+        }
+        0x0312 /* WM_HOTKEY */ if wparam.0 == crate::ui::game_hud::HOTKEY_ID_HUD_TOGGLE as usize => {
+            crate::ui::game_hud::toggle_manual_hide();
             LRESULT(0)
         }
         WM_APP_SHOW_OSD => {
@@ -1902,6 +1964,7 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         0x007E /* WM_DISPLAYCHANGE */ | 0x02E0 /* WM_DPICHANGED */ => {
             osd_window::invalidate_display_cache();
+            crate::ui::game_hud::invalidate_display_cache();
             tray_menu::mark_dirty();
             win32::signal_show_event("Local\\MagicDeckUiRefresh");
             LRESULT(0)

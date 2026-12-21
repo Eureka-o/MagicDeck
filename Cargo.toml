@@ -1,6 +1,6 @@
 [package]
 name = "magicdeck"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 license = "GPL-3.0-only"
 repository = "https://github.com/Eureka-o/MagicDeck"
@@ -37,6 +37,9 @@ windows = { version = "0.58", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Performance",
+    "Win32_System_Time",
     "Win32_System_Kernel",
     "Win32_System_Memory",
     "Win32_System_TaskScheduler",

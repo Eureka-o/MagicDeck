@@ -204,6 +204,15 @@ pub fn set_nv_power_mode(mode: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Applies NVIDIA Power Management Mode temporarily without overwriting `GpuOc.NvPowerMode`.
+pub fn set_nv_power_mode_ephemeral(mode: &str) -> Result<(), String> {
+    if !crate::features::gpu_mux::read_status().is_dgpu_active() {
+        return Err("Discrete NVIDIA GPU is currently turned off.".into());
+    }
+    let (_, drs_val) = canonical_nv_power_mode(mode);
+    nvapi_drs_set_u32(DRS_PREFERRED_PSTATE_ID, drs_val)
+}
+
 /// Sets a DWORD setting on the NVIDIA DRS Base Profile via `nvapi64.dll`.
 fn nvapi_drs_set_u32(setting_id: u32, value: u32) -> Result<(), String> {
     type DrsCreateSessionFn = unsafe extern "C" fn(*mut *mut core::ffi::c_void) -> i32;

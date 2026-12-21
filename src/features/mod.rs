@@ -7,6 +7,8 @@ pub mod display;
 pub mod drivers;
 pub mod fan_diagnostics;
 pub mod fn_lock;
+pub mod game_fps_etw;
+pub mod game_tuning;
 pub mod gpu_mux;
 pub mod gpu_oc;
 pub mod hotkeys;

@@ -462,6 +462,512 @@ pub fn release_gpu_pdh() {
     }
 }
 
+struct CpuFreqPdh {
+    query: isize,
+    perf_counter: isize,
+    freq_counter: isize,
+}
+
+impl Drop for CpuFreqPdh {
+    fn drop(&mut self) {
+        if self.query != 0 {
+            unsafe {
+                PdhCloseQuery(self.query);
+            }
+        }
+    }
+}
+
+static CPU_FREQ_PDH: Mutex<Option<CpuFreqPdh>> = Mutex::new(None);
+
+fn compute_cpu_freq_mhz(base_mhz: f64, perf_pct: f64) -> Option<u32> {
+    if !base_mhz.is_finite() || !(200.0..=6000.0).contains(&base_mhz) {
+        return None;
+    }
+    if !perf_pct.is_finite() || perf_pct <= 5.0 || perf_pct > 450.0 {
+        return None;
+    }
+    let mhz = (base_mhz * perf_pct / 100.0).round();
+    if (200.0..=7000.0).contains(&mhz) {
+        Some(mhz as u32)
+    } else {
+        None
+    }
+}
+
+/// Samples effective CPU frequency (MHz) via PDH `% Processor Performance` ×
+/// `\Processor Information(_Total)\Processor Frequency` (handles hybrid Intel P/E/LPE CPUs).
+/// No kernel driver required. Released via [`release_cpu_freq_pdh`] when the Game HUD hides.
+pub fn sample_cpu_freq_mhz() -> Option<u32> {
+    use windows_sys::Win32::System::Performance::{PdhGetFormattedCounterValue, PDH_FMT_COUNTERVALUE};
+    let Ok(mut guard) = CPU_FREQ_PDH.lock() else {
+        return None;
+    };
+    unsafe {
+        if guard.is_none() {
+            let mut query = 0isize;
+            if PdhOpenQueryW(null(), 0, &mut query) != ERROR_SUCCESS || query == 0 {
+                return None;
+            }
+            let perf_path = crate::native::sys_util::wide(
+                r"\Processor Information(_Total)\% Processor Performance",
+            );
+            let mut perf_counter = 0isize;
+            if PdhAddEnglishCounterW(query, perf_path.as_ptr(), 0, &mut perf_counter) != ERROR_SUCCESS
+                || perf_counter == 0
+            {
+                PdhCloseQuery(query);
+                return None;
+            }
+            let freq_path = crate::native::sys_util::wide(
+                r"\Processor Information(_Total)\Processor Frequency",
+            );
+            let mut freq_counter = 0isize;
+            if PdhAddEnglishCounterW(query, freq_path.as_ptr(), 0, &mut freq_counter) != ERROR_SUCCESS
+                || freq_counter == 0
+            {
+                PdhCloseQuery(query);
+                return None;
+            }
+            let handle = CpuFreqPdh {
+                query,
+                perf_counter,
+                freq_counter,
+            };
+            if PdhCollectQueryData(handle.query) != ERROR_SUCCESS {
+                return None;
+            }
+            *guard = Some(handle);
+            return None;
+        }
+        let pdh = guard.as_ref()?;
+        if PdhCollectQueryData(pdh.query) != ERROR_SUCCESS {
+            *guard = None;
+            return None;
+        }
+        let mut perf_val: PDH_FMT_COUNTERVALUE = zeroed();
+        if PdhGetFormattedCounterValue(pdh.perf_counter, PDH_FMT_DOUBLE, null_mut(), &mut perf_val)
+            != ERROR_SUCCESS
+            || !matches!(perf_val.CStatus, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA)
+        {
+            return None;
+        }
+        let mut freq_val: PDH_FMT_COUNTERVALUE = zeroed();
+        if PdhGetFormattedCounterValue(pdh.freq_counter, PDH_FMT_DOUBLE, null_mut(), &mut freq_val)
+            != ERROR_SUCCESS
+            || !matches!(freq_val.CStatus, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA)
+        {
+            return None;
+        }
+        compute_cpu_freq_mhz(freq_val.Anonymous.doubleValue, perf_val.Anonymous.doubleValue)
+    }
+}
+
+pub fn release_cpu_freq_pdh() {
+    if let Ok(mut guard) = CPU_FREQ_PDH.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = CPU_POWER_PDH.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = ACPI_TEMP_PDH.lock() {
+        *guard = None;
+    }
+    release_cpu_voltage();
+}
+
+/// Embedded official LGPL-2.1 signed PawnIO IntelMSR module (`namazso/PawnIO.Modules` v0.2.12).
+/// Loaded only when PawnIO is installed on the host and MagicDeck runs elevated.
+const PAWNIO_INTEL_MSR_BLOB: &[u8] = include_bytes!("assets/IntelMSR.bin");
+const MSR_IA32_PERF_STATUS: u64 = 0x0198;
+
+type PawnIoOpenFn = unsafe extern "system" fn(*mut *mut std::ffi::c_void) -> i32;
+type PawnIoLoadFn = unsafe extern "system" fn(*mut std::ffi::c_void, *const u8, usize) -> i32;
+type PawnIoExecuteFn = unsafe extern "system" fn(
+    *mut std::ffi::c_void,
+    *const i8,
+    *const u64,
+    usize,
+    *mut u64,
+    usize,
+    *mut usize,
+) -> i32;
+type PawnIoCloseFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+
+struct PawnIoMsr {
+    dll: *mut std::ffi::c_void,
+    handle: *mut std::ffi::c_void,
+    exec_fn: PawnIoExecuteFn,
+    close_fn: PawnIoCloseFn,
+}
+
+unsafe impl Send for PawnIoMsr {}
+
+impl Drop for PawnIoMsr {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.handle.is_null() {
+                let _ = (self.close_fn)(self.handle);
+                self.handle = null_mut();
+            }
+            if !self.dll.is_null() {
+                windows_sys::Win32::Foundation::FreeLibrary(self.dll);
+                self.dll = null_mut();
+            }
+        }
+    }
+}
+
+static CPU_VOLT_PIO: Mutex<Option<PawnIoMsr>> = Mutex::new(None);
+static CPU_VOLT_RETRY_AFTER: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn pawnio_dll_candidates() -> Vec<String> {
+    let mut paths = Vec::with_capacity(3);
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        paths.push(format!(r"{pf}\PawnIO\PawnIOLib.dll"));
+    }
+    paths.push(r"C:\Program Files\PawnIO\PawnIOLib.dll".to_string());
+    paths.push("PawnIOLib.dll".to_string());
+    paths
+}
+
+pub fn is_pawnio_installed() -> bool {
+    pawnio_dll_candidates()
+        .iter()
+        .take(2)
+        .any(|p| std::path::Path::new(p).is_file())
+}
+
+pub fn decode_intel_perf_status_voltage(msr_raw: u64) -> Option<f32> {
+    let vid = ((msr_raw >> 32) & 0xFFFF) as u32;
+    if vid == 0 {
+        return None;
+    }
+    let volts = vid as f32 / 8192.0;
+    if (0.20..=1.85).contains(&volts) {
+        Some(volts)
+    } else {
+        None
+    }
+}
+
+fn open_pawnio_intel_msr() -> Option<PawnIoMsr> {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    unsafe {
+        let mut dll: *mut std::ffi::c_void = null_mut();
+        for cand in pawnio_dll_candidates() {
+            let w = crate::native::sys_util::wide(&cand);
+            let h = LoadLibraryW(w.as_ptr());
+            if !h.is_null() {
+                dll = h;
+                break;
+            }
+        }
+        if dll.is_null() {
+            return None;
+        }
+        let open_p = GetProcAddress(dll, c"pawnio_open".as_ptr() as *const u8);
+        let load_p = GetProcAddress(dll, c"pawnio_load".as_ptr() as *const u8);
+        let exec_p = GetProcAddress(dll, c"pawnio_execute".as_ptr() as *const u8);
+        let close_p = GetProcAddress(dll, c"pawnio_close".as_ptr() as *const u8);
+        let (Some(open_p), Some(load_p), Some(exec_p), Some(close_p)) =
+            (open_p, load_p, exec_p, close_p)
+        else {
+            FreeLibrary(dll);
+            return None;
+        };
+        let open_fn: PawnIoOpenFn = std::mem::transmute(open_p);
+        let load_fn: PawnIoLoadFn = std::mem::transmute(load_p);
+        let exec_fn: PawnIoExecuteFn = std::mem::transmute(exec_p);
+        let close_fn: PawnIoCloseFn = std::mem::transmute(close_p);
+
+        let mut handle: *mut std::ffi::c_void = null_mut();
+        if open_fn(&mut handle) < 0 || handle.is_null() {
+            FreeLibrary(dll);
+            return None;
+        }
+        if load_fn(handle, PAWNIO_INTEL_MSR_BLOB.as_ptr(), PAWNIO_INTEL_MSR_BLOB.len()) < 0 {
+            let _ = close_fn(handle);
+            FreeLibrary(dll);
+            return None;
+        }
+        Some(PawnIoMsr {
+            dll,
+            handle,
+            exec_fn,
+            close_fn,
+        })
+    }
+}
+
+/// Samples live Intel CPU core VID voltage (V) from `MSR_IA32_PERF_STATUS` (`0x198`) via PawnIO.
+/// Returns `None` without fabricating data if PawnIO is absent, unprivileged, or non-Intel.
+pub fn sample_cpu_voltage_v() -> Option<f32> {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+    if let Ok(r) = CPU_VOLT_RETRY_AFTER.lock() {
+        if r.is_some_and(|at| std::time::Instant::now() < at) {
+            return None;
+        }
+    }
+    let Ok(mut guard) = CPU_VOLT_PIO.lock() else {
+        return None;
+    };
+    if guard.is_none() {
+        match open_pawnio_intel_msr() {
+            Some(pio) => *guard = Some(pio),
+            None => {
+                if let Ok(mut r) = CPU_VOLT_RETRY_AFTER.lock() {
+                    *r = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+                }
+                return None;
+            }
+        }
+    }
+    let pio = guard.as_ref()?;
+    let inp = [MSR_IA32_PERF_STATUS];
+    let mut out = [0u64; 1];
+    let mut ret_sz = 0usize;
+    let hr = unsafe {
+        let cur = GetCurrentThread();
+        let prev_mask = SetThreadAffinityMask(cur, 1);
+        let hr = (pio.exec_fn)(
+            pio.handle,
+            c"ioctl_read_msr".as_ptr(),
+            inp.as_ptr(),
+            inp.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut ret_sz,
+        );
+        if prev_mask != 0 {
+            SetThreadAffinityMask(cur, prev_mask);
+        }
+        hr
+    };
+    if hr < 0 || ret_sz == 0 {
+        *guard = None;
+        if let Ok(mut r) = CPU_VOLT_RETRY_AFTER.lock() {
+            *r = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        }
+        return None;
+    }
+    decode_intel_perf_status_voltage(out[0])
+}
+
+pub fn release_cpu_voltage() {
+    if let Ok(mut guard) = CPU_VOLT_PIO.lock() {
+        *guard = None;
+    }
+}
+
+struct CpuPowerPdh {
+    query: isize,
+    pkg_counter: isize,
+    pp0_counter: isize,
+}
+
+impl Drop for CpuPowerPdh {
+    fn drop(&mut self) {
+        if self.query != 0 {
+            unsafe {
+                PdhCloseQuery(self.query);
+            }
+        }
+    }
+}
+
+static CPU_POWER_PDH: Mutex<Option<CpuPowerPdh>> = Mutex::new(None);
+static CPU_POWER_RETRY_AFTER: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn convert_mw_to_watts(mw: f64) -> Option<f32> {
+    if !mw.is_finite() || mw <= 0.0 || mw > 500_000.0 {
+        return None;
+    }
+    Some((mw / 1000.0) as f32)
+}
+
+/// Samples CPU package (`use_pp0 = false`, `RAPL_Package0_PKG`) or core (`use_pp0 = true`,
+/// `RAPL_Package0_PP0`) power in watts via Windows built-in Energy Meter PDH counters.
+pub fn sample_cpu_power_w(use_pp0: bool) -> Option<f32> {
+    use windows_sys::Win32::System::Performance::{PdhGetFormattedCounterValue, PDH_FMT_COUNTERVALUE};
+    if let Ok(r) = CPU_POWER_RETRY_AFTER.lock() {
+        if r.is_some_and(|at| std::time::Instant::now() < at) {
+            return None;
+        }
+    }
+    let Ok(mut guard) = CPU_POWER_PDH.lock() else {
+        return None;
+    };
+    unsafe {
+        if guard.is_none() {
+            let mut query = 0isize;
+            if PdhOpenQueryW(null(), 0, &mut query) != ERROR_SUCCESS || query == 0 {
+                return None;
+            }
+            let pkg_path = crate::native::sys_util::wide(
+                r"\Energy Meter(RAPL_Package0_PKG)\Power",
+            );
+            let mut pkg_counter = 0isize;
+            if PdhAddEnglishCounterW(query, pkg_path.as_ptr(), 0, &mut pkg_counter) != ERROR_SUCCESS
+            {
+                pkg_counter = 0;
+            }
+
+            let pp0_path = crate::native::sys_util::wide(
+                r"\Energy Meter(RAPL_Package0_PP0)\Power",
+            );
+            let mut pp0_counter = 0isize;
+            if PdhAddEnglishCounterW(query, pp0_path.as_ptr(), 0, &mut pp0_counter) != ERROR_SUCCESS
+            {
+                pp0_counter = 0;
+            }
+
+            if pkg_counter == 0 && pp0_counter == 0 {
+                PdhCloseQuery(query);
+                if let Ok(mut r) = CPU_POWER_RETRY_AFTER.lock() {
+                    *r = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+                }
+                return None;
+            }
+            let handle = CpuPowerPdh {
+                query,
+                pkg_counter,
+                pp0_counter,
+            };
+            if PdhCollectQueryData(handle.query) != ERROR_SUCCESS {
+                return None;
+            }
+            *guard = Some(handle);
+            return None;
+        }
+        let pdh = guard.as_ref()?;
+        let counter = if use_pp0 {
+            pdh.pp0_counter
+        } else {
+            pdh.pkg_counter
+        };
+        if counter == 0 {
+            return None;
+        }
+        if PdhCollectQueryData(pdh.query) != ERROR_SUCCESS {
+            *guard = None;
+            return None;
+        }
+        let mut val: PDH_FMT_COUNTERVALUE = zeroed();
+        if PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, null_mut(), &mut val)
+            != ERROR_SUCCESS
+            || !matches!(val.CStatus, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA)
+        {
+            return None;
+        }
+        convert_mw_to_watts(val.Anonymous.doubleValue)
+    }
+}
+
+struct AcpiTempPdh {
+    query: isize,
+    hp_counter: isize,
+    std_counter: isize,
+}
+
+impl Drop for AcpiTempPdh {
+    fn drop(&mut self) {
+        if self.query != 0 {
+            unsafe {
+                PdhCloseQuery(self.query);
+            }
+        }
+    }
+}
+
+static ACPI_TEMP_PDH: Mutex<Option<AcpiTempPdh>> = Mutex::new(None);
+
+fn kelvin_to_celsius(raw: f64, high_precision: bool) -> Option<u8> {
+    if !raw.is_finite() {
+        return None;
+    }
+    let c = if high_precision {
+        raw / 10.0 - 273.15
+    } else {
+        raw - 273.15
+    };
+    if (1.0..=120.0).contains(&c) {
+        Some(c.round() as u8)
+    } else {
+        None
+    }
+}
+
+/// Samples the highest valid ACPI thermal zone temperature (°C) via Windows PDH.
+/// Note: some laptops report a static or ambient value on `\_TZ.TZ00`.
+pub fn sample_acpi_temp_c() -> Option<u8> {
+    let Ok(mut guard) = ACPI_TEMP_PDH.lock() else {
+        return None;
+    };
+    unsafe {
+        if guard.is_none() {
+            let mut query = 0isize;
+            if PdhOpenQueryW(null(), 0, &mut query) != ERROR_SUCCESS || query == 0 {
+                return None;
+            }
+            let hp_path = crate::native::sys_util::wide(
+                r"\Thermal Zone Information(*)\High Precision Temperature",
+            );
+            let mut hp_counter = 0isize;
+            if PdhAddEnglishCounterW(query, hp_path.as_ptr(), 0, &mut hp_counter) != ERROR_SUCCESS {
+                hp_counter = 0;
+            }
+
+            let std_path =
+                crate::native::sys_util::wide(r"\Thermal Zone Information(*)\Temperature");
+            let mut std_counter = 0isize;
+            if PdhAddEnglishCounterW(query, std_path.as_ptr(), 0, &mut std_counter) != ERROR_SUCCESS
+            {
+                std_counter = 0;
+            }
+
+            if hp_counter == 0 && std_counter == 0 {
+                PdhCloseQuery(query);
+                return None;
+            }
+            let handle = AcpiTempPdh {
+                query,
+                hp_counter,
+                std_counter,
+            };
+            *guard = Some(handle);
+        }
+        let pdh = guard.as_ref()?;
+        if PdhCollectQueryData(pdh.query) != ERROR_SUCCESS {
+            *guard = None;
+            return None;
+        }
+        let mut best: Option<u8> = None;
+        if let Some(items) = read_pdh_double_items(pdh.hp_counter) {
+            for (_, status, val) in items {
+                if matches!(status, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA) {
+                    if let Some(c) = kelvin_to_celsius(val, true) {
+                        best = Some(best.map_or(c, |p| p.max(c)));
+                    }
+                }
+            }
+        }
+        if best.is_none() {
+            if let Some(items) = read_pdh_double_items(pdh.std_counter) {
+                for (_, status, val) in items {
+                    if matches!(status, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA) {
+                        if let Some(c) = kelvin_to_celsius(val, false) {
+                            best = Some(best.map_or(c, |p| p.max(c)));
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
 /// Samples discrete GPU engine utilization using passive DXGI + Windows PDH counters.
 /// Never queries iGPU utilization or NVML so an idle discrete GPU stays in D3cold.
 pub fn sample_gpu_load_pct() -> Option<f32> {
@@ -521,6 +1027,33 @@ pub fn sample_ssd_status() -> Option<(f64, f64, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn converts_rapl_mw_and_acpi_kelvin() {
+        assert_eq!(convert_mw_to_watts(36_837.66).map(|w| w.round() as u32), Some(37));
+        assert_eq!(convert_mw_to_watts(0.0), None);
+        assert_eq!(convert_mw_to_watts(-50.0), None);
+        assert_eq!(kelvin_to_celsius(3382.0, true), Some(65));
+        assert_eq!(kelvin_to_celsius(283.0, false), Some(10));
+        assert_eq!(kelvin_to_celsius(0.0, false), None);
+
+        // IA32_PERF_STATUS (0x198): bits 47:32 = VID * 8192 -> 7946 / 8192 = 0.96997V
+        let raw_097v = (7946u64 << 32) | 0x0000_2600;
+        let v = decode_intel_perf_status_voltage(raw_097v).unwrap();
+        assert!((v - 0.97).abs() < 0.005);
+        assert_eq!(decode_intel_perf_status_voltage(0), None);
+        assert_eq!(decode_intel_perf_status_voltage(0xFFFFu64 << 32), None);
+    }
+
+    #[test]
+    fn computes_hybrid_cpu_freq_and_rejects_absurd_values() {
+        // Intel Core Ultra 5 225H live probe: 1328 MHz weighted nominal * 293.086% = 3892 MHz
+        assert_eq!(compute_cpu_freq_mhz(1328.0, 293.086), Some(3892));
+        // Wrong ~MHz base (3686) * 293% = 10803 MHz must be rejected
+        assert_eq!(compute_cpu_freq_mhz(3686.0, 293.086), None);
+        assert_eq!(compute_cpu_freq_mhz(f64::NAN, 100.0), None);
+        assert_eq!(compute_cpu_freq_mhz(1328.0, 0.0), None);
+    }
+
     #[test]
     fn gpu_pdh_sum_clamps_and_filters_invalid() {
         assert_eq!(sum_gpu_utilization(&[]), None);

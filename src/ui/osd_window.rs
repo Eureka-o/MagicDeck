@@ -31,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const PILL_HEIGHT_DIP: f32 = 48.0;
+const STACKED_PILL_HEIGHT_DIP: f32 = 58.0;
 const SHADOW_PAD_DIP: f32 = 1.0;
 const TIMER_HIDE: usize = 1;
 const TIMER_LIVE_BLUR: usize = 2;
@@ -64,6 +65,7 @@ pub enum PopupIcon {
     AwakeEnded,
     RefreshRate,
     MemoryTrim,
+    GameMode,
     PowerBalanced,
     PowerPerformance,
     PowerHunter,
@@ -88,6 +90,7 @@ impl PopupIcon {
             Self::AwakeEnded => "\u{E708}",
             Self::RefreshRate => "\u{E7F4}",
             Self::MemoryTrim => "\u{E950}",
+            Self::GameMode => "\u{E7FC}",
             Self::PowerBalanced
             | Self::PowerPerformance
             | Self::PowerHunter
@@ -315,6 +318,11 @@ pub fn show_popup_on_ui_with_dots(
         .map(|(_, tot)| (tot.saturating_sub(1) as f32) * 12.5 + 8.0)
         .unwrap_or(0.0);
 
+    let stacked = icon == PopupIcon::GameMode
+        && dots_width == 0.0
+        && level.is_none()
+        && subtitle.is_some_and(|s| !s.is_empty());
+
     // Layout: Pad=18, IconBox=20, Gap=12, Between=28, BarWidth=96, Min=220, Max=560
     let (title_w, right_w) = if let Some(ctx) = &d2d {
         let tw = ctx.measure_width(title, 14.0, true);
@@ -324,7 +332,7 @@ pub fn show_popup_on_ui_with_dots(
             96.0
         } else if let Some(sub) = subtitle {
             if !sub.is_empty() {
-                ctx.measure_width(sub, 12.0, false)
+                ctx.measure_width(sub, if stacked { 11.5 } else { 12.0 }, false)
             } else {
                 0.0
             }
@@ -344,14 +352,23 @@ pub fn show_popup_on_ui_with_dots(
     };
 
     let floor = min_width.unwrap_or(220.0);
-    let pill_w_dip = (18.0 + 20.0 + 12.0 + title_w + if right_w > 0.0 { 28.0 + right_w } else { 0.0 } + 18.0)
-        .clamp(floor, 560.0);
+    let pill_w_dip = if stacked {
+        (18.0 + 20.0 + 14.0 + title_w.max(right_w) + 22.0).clamp(floor, 480.0)
+    } else {
+        (18.0 + 20.0 + 12.0 + title_w + if right_w > 0.0 { 28.0 + right_w } else { 0.0 } + 18.0)
+            .clamp(floor, 560.0)
+    };
+    let pill_h_dip = if stacked {
+        STACKED_PILL_HEIGHT_DIP
+    } else {
+        PILL_HEIGHT_DIP
+    };
 
     let (sx, sy, sw, sh) = work_area_rect();
     let scale = monitor_dpi_scale(sx + sw / 2, sy + sh / 2);
     let pad_px = (SHADOW_PAD_DIP * scale).round() as i32;
     let pill_w_px = (pill_w_dip * scale).round() as i32;
-    let pill_h_px = (PILL_HEIGHT_DIP * scale).round() as i32;
+    let pill_h_px = (pill_h_dip * scale).round() as i32;
     let win_w_px = pill_w_px + pad_px * 2;
     let win_h_px = pill_h_px + pad_px * 2;
 
@@ -663,7 +680,15 @@ fn render_layered(
             let pal = palette(dark, backdrop);
             let pad = SHADOW_PAD_DIP;
             let w = st.width_dip;
-            let h = PILL_HEIGHT_DIP;
+            let stacked_game_osd = st.icon == PopupIcon::GameMode
+                && st.dots.is_none()
+                && st.level.is_none()
+                && st.subtitle.as_deref().is_some_and(|s| !s.is_empty());
+            let h = if stacked_game_osd {
+                STACKED_PILL_HEIGHT_DIP
+            } else {
+                PILL_HEIGHT_DIP
+            };
             let r = h / 2.0;
 
             let solid_bg = if dark {
@@ -714,6 +739,11 @@ fn render_layered(
                     Rgba::new(0x38, 0xBD, 0xF8, 1.0)
                 } else {
                     Rgba::new(0x02, 0x84, 0xC7, 1.0)
+                }),
+                PopupIcon::GameMode => Some(if dark {
+                    Rgba::new(0x60, 0xA5, 0xFA, 1.0)
+                } else {
+                    Rgba::new(0x25, 0x63, 0xEB, 1.0)
                 }),
                 _ => None,
             };
@@ -823,6 +853,7 @@ fn render_layered(
                         | PopupIcon::PowerHunter
                         | PopupIcon::PowerFail
                         | PopupIcon::MemoryTrim
+                        | PopupIcon::GameMode
                 ) {
                     let glow = Rgba::new(
                         (accent.r * 255.0) as u8,
@@ -947,26 +978,54 @@ fn render_layered(
                         c.fill_round_rect(bx, by, filled.max(bar_h), bar_h, 2.0, accent);
                     }
                 } else if let Some(sub) = &st.subtitle {
-                    let title_w_meas = d2d.measure_width(&st.title, 14.0, true);
-                    let sub_w_meas = d2d.measure_width(sub, 12.0, false);
-                    let avail = (end - text_left - 28.0).max(60.0);
-                    let right_w = sub_w_meas.min((avail - title_w_meas).max(avail * 0.42));
-                    let title_w = (avail - right_w).max(40.0);
-                    c.draw_text_ellipsis(
-                        &st.title, text_left, pad, title_w, h, 14.0, true, primary, false, true,
-                    );
-                    c.draw_text_ellipsis(
-                        sub,
-                        end - right_w,
-                        pad,
-                        right_w,
-                        h,
-                        12.0,
-                        false,
-                        secondary,
-                        true,
-                        true,
-                    );
+                    if stacked_game_osd {
+                        let text_w = (end - text_left).max(60.0);
+                        c.draw_text_ellipsis(
+                            &st.title,
+                            text_left,
+                            pad + 8.0,
+                            text_w,
+                            22.0,
+                            14.0,
+                            true,
+                            primary,
+                            false,
+                            true,
+                        );
+                        c.draw_text_ellipsis(
+                            sub,
+                            text_left,
+                            pad + 30.0,
+                            text_w,
+                            18.0,
+                            11.5,
+                            false,
+                            secondary,
+                            false,
+                            true,
+                        );
+                    } else {
+                        let title_w_meas = d2d.measure_width(&st.title, 14.0, true);
+                        let sub_w_meas = d2d.measure_width(sub, 12.0, false);
+                        let avail = (end - text_left - 28.0).max(60.0);
+                        let right_w = sub_w_meas.min((avail - title_w_meas).max(avail * 0.42));
+                        let title_w = (avail - right_w).max(40.0);
+                        c.draw_text_ellipsis(
+                            &st.title, text_left, pad, title_w, h, 14.0, true, primary, false, true,
+                        );
+                        c.draw_text_ellipsis(
+                            sub,
+                            end - right_w,
+                            pad,
+                            right_w,
+                            h,
+                            12.0,
+                            false,
+                            secondary,
+                            true,
+                            true,
+                        );
+                    }
                 } else {
                     c.draw_text_ellipsis(
                         &st.title,

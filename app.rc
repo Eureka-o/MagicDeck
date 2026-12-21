@@ -2,8 +2,8 @@
 1 ICON "assets/icon.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,6,0,0
-PRODUCTVERSION 0,6,0,0
+FILEVERSION 0,7,0,0
+PRODUCTVERSION 0,7,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -16,12 +16,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "MagicDeck Contributors\0"
             VALUE "FileDescription", "MagicDeck\0"
-            VALUE "FileVersion", "0.6.0.0\0"
+            VALUE "FileVersion", "0.7.0.0\0"
             VALUE "InternalName", "MagicDeck\0"
             VALUE "LegalCopyright", "GPL-3.0 License\0"
             VALUE "OriginalFilename", "MagicDeck.exe\0"
             VALUE "ProductName", "MagicDeck\0"
-            VALUE "ProductVersion", "0.6.0\0"
+            VALUE "ProductVersion", "0.7.0\0"
         END
     END
     BLOCK "VarFileInfo"

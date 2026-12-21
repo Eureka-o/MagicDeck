@@ -217,6 +217,10 @@ pub fn run_local(name: &str, value: &str) -> Result<(), String> {
             let gear: u8 = value.trim().parse().map_err(|_| format!("Invalid Hunter gear: {value}"))?;
             performance_mode::set_hunter_gear(gear).map(|_| ())
         }
+        "hunter-gear-ephemeral" => {
+            let gear: u8 = value.trim().parse().map_err(|_| format!("Invalid Hunter gear: {value}"))?;
+            performance_mode::set_hunter_gear_ephemeral(gear).map(|_| ())
+        }
         "camera-off" => devices::set_camera_off(parse_bool(value)?),
         "spatial-audio" => devices::set_spatial_audio(parse_bool(value)?),
         "touchscreen-off" => devices::set_touchscreen_disabled(parse_bool(value)?),
