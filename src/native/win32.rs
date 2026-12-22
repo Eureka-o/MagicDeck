@@ -2286,6 +2286,102 @@ pub fn pick_open_settings_file(title: &str) -> Option<String> {
     result
 }
 
+/// Opens a native Windows Save dialog for exporting JSON rule files.
+pub fn pick_save_json_file(title: &str, default_name: &str) -> Option<String> {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH};
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let should_uninit = hr.is_ok();
+    let result = (|| -> Option<String> {
+        let dialog: IFileSaveDialog =
+            unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()? };
+        let title_w = to_wide(title);
+        let def_w = to_wide(default_name);
+        let ext_w = to_wide("json");
+        let name1 = to_wide("JSON 规则文件 (*.json)");
+        let spec1 = to_wide("*.json");
+        let name2 = to_wide("All files (*.*)");
+        let spec2 = to_wide("*.*");
+        let filters = [
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(name1.as_ptr()),
+                pszSpec: PCWSTR(spec1.as_ptr()),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(name2.as_ptr()),
+                pszSpec: PCWSTR(spec2.as_ptr()),
+            },
+        ];
+        unsafe {
+            let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+            let _ = dialog.SetFileName(PCWSTR(def_w.as_ptr()));
+            let _ = dialog.SetDefaultExtension(PCWSTR(ext_w.as_ptr()));
+            let _ = dialog.SetFileTypes(&filters);
+            dialog.Show(None).ok()?;
+            let item = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            path
+        }
+    })();
+    if should_uninit {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+/// Opens a native Windows Open dialog for importing JSON rule files.
+pub fn pick_open_json_file(title: &str) -> Option<String> {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let should_uninit = hr.is_ok();
+    let result = (|| -> Option<String> {
+        let dialog: IFileOpenDialog =
+            unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()? };
+        let title_w = to_wide(title);
+        let name1 = to_wide("JSON 规则文件 (*.json)");
+        let spec1 = to_wide("*.json");
+        let name2 = to_wide("All files (*.*)");
+        let spec2 = to_wide("*.*");
+        let filters = [
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(name1.as_ptr()),
+                pszSpec: PCWSTR(spec1.as_ptr()),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(name2.as_ptr()),
+                pszSpec: PCWSTR(spec2.as_ptr()),
+            },
+        ];
+        unsafe {
+            let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+            let _ = dialog.SetFileTypes(&filters);
+            dialog.Show(None).ok()?;
+            let item = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            path
+        }
+    })();
+    if should_uninit {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
 /// Opens a file dialog to choose an `.icc` or `.icm` display color profile.
 pub fn pick_icc_file(title: &str) -> Option<String> {
     use windows::Win32::System::Com::{

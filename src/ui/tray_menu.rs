@@ -364,6 +364,27 @@ fn collect_entries(sens: &sensors::SensorSnapshot) -> Vec<TrayEntry> {
         });
     }
 
+    let pb = crate::features::popup_blocker::status_snapshot();
+    if is_item_visible("popup_blocker") && (pb.enabled || pb.total_rule_count > 0 || pb.record_enabled) {
+        let pb_tag = if pb.paused {
+            "已暂停"
+        } else if pb.enabled {
+            "运行中"
+        } else {
+            "已关闭"
+        };
+        entries.push(TrayEntry::Submenu {
+            key: "sub_popup",
+            label: format!("弹窗拦截 · {pb_tag}"),
+            items: vec![
+                item("popup_toggle", "启用弹窗拦截".into(), pb.enabled),
+                item("popup_pause", "暂停 1 小时".into(), pb.paused),
+                TrayEntry::Separator("sep_popup"),
+                item("popup_open", "管理规则与记录".into(), false),
+            ],
+        });
+    }
+
     entries.push(TrayEntry::Separator("sep_bot"));
     if is_item_visible("startup") {
         entries.push(item(
@@ -528,7 +549,7 @@ mod tests {
         let entries = collect_entries(&sensors::SensorSnapshot::default());
         let mut keys = HashSet::new();
         collect_keys(&entries, &mut keys);
-        assert!(entries.len() <= 18, "tray menu should stay concise: {}", entries.len());
+        assert!(entries.len() <= 20, "tray menu should stay concise: {}", entries.len());
         assert!(keys.contains("settings"));
         assert!(keys.contains("ram_trim"));
         assert!(keys.contains("disp_curtain"));

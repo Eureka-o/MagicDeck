@@ -533,6 +533,7 @@ fn open_or_focus_main_window(page: Option<&str>) {
 fn sync_watchers() {
     touchpad::sync_event_listeners();
     crate::features::app_profiles::sync_watcher();
+    crate::features::popup_blocker::sync_watcher();
     hotkeys::sync_bios_key_listener();
 }
 
@@ -542,6 +543,7 @@ fn stop_watchers() {
     }
     touchpad::stop_event_listeners();
     crate::features::app_profiles::stop_watcher();
+    crate::features::popup_blocker::stop_watcher();
     crate::features::app_profiles::restore_baseline_if_active();
     crate::features::game_tuning::cleanup_all();
     crate::ui::game_hud::shutdown();
@@ -740,6 +742,18 @@ fn handle_tray_cmd(cmd: &str, hwnd: HWND) {
         open_or_focus_main_window(None);
     } else if eq("cleaner") {
         open_or_focus_main_window(Some("cleaner"));
+    } else if eq("popup_open") {
+        open_or_focus_main_window(Some("popup_blocker"));
+    } else if eq("popup_toggle") {
+        if crate::features::popup_blocker::toggle_master_enabled().is_ok() {
+            crate::features::popup_blocker::sync_watcher();
+            tray_menu::mark_dirty();
+        }
+    } else if eq("popup_pause") {
+        if crate::features::popup_blocker::toggle_pause_one_hour().is_ok() {
+            crate::features::popup_blocker::sync_watcher();
+            tray_menu::mark_dirty();
+        }
     } else if eq("hotkeys_page") {
         open_or_focus_main_window(Some("input"));
     } else if eq("drivers") {
@@ -1519,6 +1533,9 @@ fn init_tray_window(icon_path: &Path) {
     });
     if crate::features::app_profiles::is_enabled() {
         crate::features::app_profiles::start_watcher();
+    }
+    if crate::features::popup_blocker::should_run_watcher() {
+        crate::features::popup_blocker::start_watcher();
     }
 }
 

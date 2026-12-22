@@ -17,6 +17,7 @@ pub mod keyboard_light;
 pub mod memory_trim;
 pub mod pc_manager_compat;
 pub mod performance_mode;
+pub mod popup_blocker;
 pub mod power_tuning;
 pub mod schedule;
 pub mod touchpad;

@@ -2,7 +2,10 @@ use std::collections::HashSet;
 
 use windows_reactor::*;
 
-use super::main_window::{MainMsg, MainWindow, UiColors};
+use super::components::{
+    compact_btn, format_bytes, hand_wrap, keyed_action_btn, UiColors,
+};
+use super::main_window::{MainMsg, MainWindow};
 use crate::features::cleaner::{
     self, CleanItemReport, DiskCleanExecuteCmd, DiskCleanExecuteResult, DiskCleanScanReport,
     DriveSpaceInfo,
@@ -194,6 +197,7 @@ pub struct CleanerState {
     confirm_action: Option<ConfirmAction>,
     progress_pct: u8,
     status_text: String,
+    last_error: bool,
     menu_seq: u64,
 }
 
@@ -224,6 +228,7 @@ impl Default for CleanerState {
             confirm_action: None,
             progress_pct: 0,
             status_text: "点击“扫描垃圾”检测可释放空间，勾选与删除方式自动保存。".into(),
+            last_error: false,
             menu_seq: 0,
         }
     }
@@ -248,6 +253,25 @@ impl CleanerState {
 
     pub fn completion_banner(&self) -> String {
         self.status_text.clone()
+    }
+
+    pub(super) fn home_summary(&self) -> String {
+        if self.scanning {
+            format!("扫描中 {}%", self.progress_pct)
+        } else if self.busy {
+            format!("清理中 {}%", self.progress_pct)
+        } else {
+            let ready_count = self.ready_items().len();
+            if ready_count > 0 {
+                format!(
+                    "可清理 {} · {} 项",
+                    format_bytes(self.selected_reclaimable_bytes()),
+                    ready_count
+                )
+            } else {
+                "系统与缓存空间回收".into()
+            }
+        }
     }
 
     fn save_choices(&self) -> (Option<String>, Option<String>) {
@@ -316,8 +340,11 @@ impl CleanerState {
             return None;
         }
         if !all && self.checked_ids.is_empty() {
-            return Some("请先勾选至少一个需要扫描的清理项".into());
+            self.last_error = true;
+            self.status_text = "请先勾选至少一个需要扫描的清理项。".into();
+            return None;
         }
+        self.last_error = false;
         let (selected, incremental) = self.scan_batch(all);
         let selected_set: HashSet<&str> = selected.iter().map(String::as_str).collect();
         self.results_only = false;
@@ -428,7 +455,9 @@ impl CleanerState {
                         if self.report.items.iter().any(|i| i.scanned) {
                             self.update(CleanerMsg::SelectPreset("found"), ctx)
                         } else {
-                            (None, Some("请先点击“扫描垃圾”完成扫描。".into()))
+                            self.last_error = false;
+                            self.status_text = "请先点击“扫描垃圾”完成扫描。".into();
+                            (None, None)
                         }
                     }
                     3 => self.update(CleanerMsg::SelectPreset("none"), ctx),
@@ -442,6 +471,7 @@ impl CleanerState {
             CleanerMsg::MenuAction(None) => (None, None),
             CleanerMsg::ScanDone(report) => {
                 self.scanning = false;
+                self.last_error = false;
                 self.progress_pct = 100;
                 self.drive_spaces = cleaner::query_drive_spaces();
                 for item in report.items {
@@ -563,6 +593,7 @@ impl CleanerState {
                         self.results_only = false;
                         self.last_scanned_batch.clear();
                         self.progress_pct = 0;
+                        self.last_error = false;
                         self.status_text = "已清空扫描结果，保留当前勾选。".into();
                         return (None, None);
                     }
@@ -572,14 +603,16 @@ impl CleanerState {
             }
             CleanerMsg::RequestClean => {
                 if self.unscanned_count() > 0 {
-                    return (Some("勾选范围已变化，请扫描后再清理。".into()), None);
+                    self.last_error = true;
+                    self.status_text = "勾选范围已变化，请扫描后再清理。".into();
+                    return (None, None);
                 }
                 if self.ready_items().is_empty() {
-                    return (
-                        Some("没有可执行的项目，请检查扫描结果或权限。".into()),
-                        None,
-                    );
+                    self.last_error = true;
+                    self.status_text = "没有可执行的项目，请检查扫描结果或权限。".into();
+                    return (None, None);
                 }
+                self.last_error = false;
                 self.confirm_action = Some(ConfirmAction::CleanSelected);
                 (None, None)
             }
@@ -602,10 +635,13 @@ impl CleanerState {
                         }
                         let items = self.ready_items();
                         if items.is_empty() || self.unscanned_count() > 0 {
-                            return (Some("清理范围已变化，请重新扫描。".into()), None);
+                            self.last_error = true;
+                            self.status_text = "清理范围已变化，请重新扫描。".into();
+                            return (None, None);
                         }
                         let cmd = DiskCleanExecuteCmd::selected(&items, self.use_recycle_bin);
                         self.busy = true;
+                        self.last_error = false;
                         self.progress_pct = 2;
                         self.status_text = "[2%] 正在核对文件状态，请勿关闭窗口…".into();
                         let elev = win32::is_elevated();
@@ -632,6 +668,7 @@ impl CleanerState {
                             return (None, None);
                         }
                         self.busy = true;
+                        self.last_error = false;
                         self.progress_pct = 4;
                         self.status_text = "[4%] 正在调用 DISM /RestoreHealth 修复组件存储…".into();
                         let cmd = DiskCleanExecuteCmd::restore_health();
@@ -662,6 +699,7 @@ impl CleanerState {
                 match res {
                     Ok(result) => {
                         self.results_only = false;
+                        self.last_error = false;
                         self.progress_pct = 100;
                         self.status_text = result.message.clone();
                         self.report.recycle_bin = result.recycle_bin;
@@ -683,6 +721,7 @@ impl CleanerState {
                         (None, None)
                     }
                     Err(e) => {
+                        self.last_error = true;
                         self.status_text = e.clone();
                         (Some(e), None)
                     }
@@ -992,7 +1031,11 @@ impl CleanerState {
                                         .text(&self.status_text)
                                         .text_wrapping(TextWrapping::Wrap)
                                         .font_size(12.0)
-                                        .foreground(c.tertiary),
+                                        .foreground(if self.last_error {
+                                            c.danger
+                                        } else {
+                                            c.tertiary
+                                        }),
                                 )),
                             StackPanel::new()
                                 .orientation(Orientation::Horizontal)
@@ -1562,91 +1605,6 @@ fn build_confirm_dialog(
                 MainMsg::Cleaner(CleanerMsg::ConfirmDialogClosed(res))
             }),
         )
-}
-
-pub(super) fn hand_wrap(view: impl Into<View>) -> Border {
-    Border::new()
-        .pointer_cursor(InputSystemCursorShape::Hand)
-        .content(view)
-}
-
-fn keyed_action_btn(
-    key: &'static str,
-    label: &str,
-    accent: bool,
-    enabled: bool,
-    min_w: f64,
-    on_click: Callback<()>,
-) -> KeyedView {
-    keyed(key, hand_btn_wide(label, accent, enabled, min_w, on_click))
-}
-
-fn compact_btn(label: &str, accent: bool, enabled: bool, on_click: Callback<()>) -> View {
-    hand_wrap(
-        Button::new()
-            .style(if accent {
-                ButtonStyle::Accent
-            } else {
-                ButtonStyle::Default
-            })
-            .min_width(0.0)
-            .height(28.0)
-            .padding(Thickness::xy(9.0, 0.0))
-            .is_enabled(enabled)
-            .content(
-                TextBlock::new()
-                    .text(label.to_string())
-                    .font_size(12.0)
-                    .vertical_alignment(VerticalAlignment::Center),
-            )
-            .on_click(on_click),
-    )
-    .into()
-}
-
-pub(super) fn hand_btn_wide(
-    label: &str,
-    accent: bool,
-    enabled: bool,
-    min_w: f64,
-    on_click: Callback<()>,
-) -> View {
-    // Key by style so Accent -> Default never hits windows-reactor's `SetStyle(None)` which drops
-    // WinUI 3's implicit rounded DefaultButtonStyle corners.
-    let style_key = if accent { "b-acc" } else { "b-def" };
-    hand_wrap(
-        Grid::new().keyed_children([keyed(
-            style_key,
-            Button::new()
-                .style(if accent {
-                    ButtonStyle::Accent
-                } else {
-                    ButtonStyle::Default
-                })
-                .min_width(min_w)
-                .height(32.0)
-                .is_enabled(enabled)
-                .content(label.to_string())
-                .on_click(on_click),
-        )]),
-    )
-    .into()
-}
-
-pub fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.2} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.1} MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1} KiB", b / KIB)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 #[cfg(test)]

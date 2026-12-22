@@ -1,3 +1,8 @@
+use super::components::{
+    action_row, button_row, choice_row, combo_row, dimmed_card, grouped_card,
+    grouped_card_with_dividers, info_row, section_title, stepper_row, toggle_row, UiColors,
+};
+use super::home_page::HomeContext;
 use crate::features::{
     charge_limit, devices, display, drivers, hotkeys, keep_awake, schedule, touchpad,
 };
@@ -8,7 +13,6 @@ use crate::native::{registry, win32};
 use crate::reactor::{build_diagnostics, RefreshQueue};
 use crate::state::{collect_snapshot, read_appearance, AppSnapshot};
 use crate::ui::osd_window;
-use chrono::Datelike;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -57,6 +61,14 @@ const HOTKEY_IDS: &[(&str, &str)] = &[
     ("Settings", "Windows Settings"),
     ("Explorer", "File Explorer"),
 ];
+
+pub(super) fn hotkey_label(id: &str) -> String {
+    HOTKEY_IDS
+        .iter()
+        .find(|(k, _)| *k == id)
+        .map(|(_, l)| t(l))
+        .unwrap_or_else(|| t("Nothing"))
+}
 
 #[derive(Clone, PartialEq)]
 pub struct MainInput {
@@ -178,8 +190,9 @@ pub enum MainMsg {
     SetRamTrimTier(u8),
     RunRamTrim(u8),
     RamTrimDone(Result<crate::features::memory_trim::MemoryTrimReport, String>),
-    // Cleaner & GameMode pages
+    // Cleaner, PopupBlocker & GameMode pages
     Cleaner(super::cleaner_page::CleanerMsg),
+    PopupBlocker(super::popup_blocker_page::PopupBlockerMsg),
     GameMode(super::game_mode_page::GameModeMsg),
     // Drivers
     LoadDrivers,
@@ -271,6 +284,7 @@ pub struct MainWindow {
     ram_trimming: bool,
     oem_osd_busy: bool,
     cleaner_state: super::cleaner_page::CleanerState,
+    popup_blocker_state: super::popup_blocker_page::PopupBlockerState,
     game_mode_state: super::game_mode_page::GameModeState,
     nav_pane_open: bool,
 }
@@ -362,14 +376,11 @@ impl Component for MainWindow {
             ram_trimming: false,
             oem_osd_busy: false,
             cleaner_state: Default::default(),
+            popup_blocker_state: Default::default(),
             game_mode_state: Default::default(),
             nav_pane_open,
         };
-        if this.page == "drivers" {
-            this.start_drivers(ctx);
-        } else if this.page == "game_mode" {
-            this.game_mode_state.ensure_loaded(ctx);
-        }
+        this.on_enter_page(ctx);
         this
     }
 
@@ -383,17 +394,7 @@ impl Component for MainWindow {
                     self.page = norm;
                     self.error = None;
                     self.info = None;
-                    if !is_sensor_page(&self.page) {
-                        crate::hardware::gpu_load::release_gpu_pdh();
-                    }
-                    if self.page == "drivers"
-                        && self.driver_catalog.is_none()
-                        && !self.drivers_loading
-                    {
-                        self.start_drivers(ctx);
-                    } else if self.page == "game_mode" {
-                        self.game_mode_state.ensure_loaded(ctx);
-                    }
+                    self.on_enter_page(ctx);
                 }
             }
         }
@@ -407,6 +408,8 @@ impl Component for MainWindow {
                 self.request_snapshot(ctx, false);
                 if self.page == "game_mode" {
                     self.game_mode_state.start_refresh(ctx);
+                } else if matches!(self.page.as_str(), "popup_blocker" | "home") {
+                    self.popup_blocker_state.reload_from_disk();
                 }
             }
             MainMsg::SnapshotReady(mut s) => {
@@ -425,15 +428,7 @@ impl Component for MainWindow {
                 self.page = normalize_page(&tag);
                 self.error = None;
                 self.info = None;
-                if !is_sensor_page(&self.page) {
-                    crate::hardware::gpu_load::release_gpu_pdh();
-                }
-                if self.page == "drivers" && self.driver_catalog.is_none() && !self.drivers_loading
-                {
-                    self.start_drivers(ctx);
-                } else if self.page == "game_mode" {
-                    self.game_mode_state.ensure_loaded(ctx);
-                }
+                self.on_enter_page(ctx);
             }
             MainMsg::Navigate(None) => {}
             MainMsg::TickSensors => {
@@ -1091,27 +1086,33 @@ impl Component for MainWindow {
                     Ok(rep) => {
                         self.error = None;
                         use crate::features::memory_trim;
-                        self.info = Some(format!(
-                            "{} · {}",
-                            memory_trim::trim_result_title(&rep),
-                            memory_trim::format_trim_osd_subtitle(&rep),
-                        ));
-                        memory_trim::post_trim_osd(&rep);
+                        if self.snap.osd_enabled {
+                            memory_trim::post_trim_osd(&rep);
+                        } else {
+                            self.info = Some(format!(
+                                "{} · {}",
+                                memory_trim::trim_result_title(&rep),
+                                memory_trim::format_trim_osd_subtitle(&rep),
+                            ));
+                        }
                     }
                     Err(e) => {
-                        osd_window::post_popup_sized(
-                            osd_window::PopupIcon::Warning,
-                            "内存清理失败",
-                            Some(e.clone()),
-                            None,
-                            Some(300.0),
-                        );
+                        if self.snap.osd_enabled && !win32::is_app_foreground() {
+                            osd_window::post_popup_sized(
+                                osd_window::PopupIcon::Warning,
+                                "内存清理失败",
+                                Some(e.clone()),
+                                None,
+                                Some(300.0),
+                            );
+                        }
                         self.error = Some(e);
                     }
                 }
                 self.refresh(ctx);
             }
             MainMsg::Cleaner(msg) => {
+                let is_op_done = matches!(&msg, super::cleaner_page::CleanerMsg::OpDone(_));
                 let notify_bg = self.page != "cleaner"
                     && matches!(
                         &msg,
@@ -1119,11 +1120,26 @@ impl Component for MainWindow {
                             | super::cleaner_page::CleanerMsg::OpDone(_)
                     );
                 let (err, info) = self.cleaner_state.update(msg, ctx);
-                if err.is_some() || info.is_some() {
-                    self.error = err;
-                    self.info = info;
+                if let Some(e) = err {
+                    // On the cleaner page, OpDone errors already show inline in red inside the summary card.
+                    if self.page != "cleaner" || !is_op_done {
+                        self.error = Some(e);
+                    }
+                }
+                if let Some(i) = info {
+                    self.info = Some(i);
                 } else if notify_bg {
                     self.info = Some(self.cleaner_state.completion_banner());
+                }
+            }
+            MainMsg::PopupBlocker(msg) => {
+                let main_hwnd = MAIN_HWND.load(Ordering::SeqCst);
+                let (err, info) = self.popup_blocker_state.update(msg, main_hwnd, ctx);
+                if err.is_some() {
+                    self.error = err;
+                }
+                if info.is_some() {
+                    self.info = info;
                 }
             }
             MainMsg::GameMode(msg) => {
@@ -2013,15 +2029,17 @@ impl Component for MainWindow {
                     .on_closed(ctx.message(MainMsg::DismissInfo)),
             ));
         }
-        if let Some((title, msg)) = self.cleaner_state.background_banner() {
-            toast_items.push(toast_card(
-                InfoBar::new()
-                    .is_open(true)
-                    .is_closable(false)
-                    .severity(InfoBarSeverity::Informational)
-                    .title(title)
-                    .message(msg),
-            ));
+        if self.page != "cleaner" {
+            if let Some((title, msg)) = self.cleaner_state.background_banner() {
+                toast_items.push(toast_card(
+                    InfoBar::new()
+                        .is_open(true)
+                        .is_closable(false)
+                        .severity(InfoBarSeverity::Informational)
+                        .title(title)
+                        .message(msg),
+                ));
+            }
         }
 
         let mut host_children: Vec<KeyedView> = vec![keyed("page-scroll", scroll)];
@@ -2109,6 +2127,21 @@ impl Component for MainWindow {
 }
 
 impl MainWindow {
+    fn on_enter_page(&mut self, ctx: &ComponentContext<Self>) {
+        if !is_sensor_page(&self.page) {
+            crate::hardware::gpu_load::release_gpu_pdh();
+        }
+        match self.page.as_str() {
+            "home" => self.popup_blocker_state.ensure_loaded(),
+            "drivers" if self.driver_catalog.is_none() && !self.drivers_loading => {
+                self.start_drivers(ctx);
+            }
+            "popup_blocker" => self.popup_blocker_state.ensure_loaded(),
+            "game_mode" => self.game_mode_state.ensure_loaded(ctx),
+            _ => {}
+        }
+    }
+
     fn run_priv(&mut self, action: &'static str, arg: &str, ctx: &ComponentContext<Self>) -> bool {
         match privileged::run_action(action, arg, true) {
             Ok(()) => {
@@ -2209,6 +2242,7 @@ impl MainWindow {
                 self.render_input_merged(ctx, c)
             }
             "cleaner" | "cleanup" => self.cleaner_state.render(ctx, c),
+            "popup_blocker" | "popup" => self.popup_blocker_state.render(ctx, c),
             "game_mode" | "gamemode" => self.game_mode_state.render(&self.snap, ctx, c),
             "drivers" => self.render_drivers(ctx, c),
             "system" => self.render_system(ctx, c),
@@ -2217,572 +2251,22 @@ impl MainWindow {
     }
 
     fn render_home(&self, ctx: &mut ViewContext<Self>, c: UiColors) -> Vec<View> {
-        let s = &self.snap;
-        let pct = s.power.percent.unwrap_or(0);
-        let pct_txt = s
-            .power
-            .percent
-            .map(|v| format!("{v}%"))
-            .unwrap_or_else(|| "—".into());
-
-        // Compact battery line: status + live watts / charger watts (wear goes on limit_line)
-        let mut battery_line = if s.power.charging {
-            t("Charging")
-        } else if s.power.plugged_in {
-            t("Plugged in")
-        } else if let Some(secs) = s.power.seconds_left {
-            let total_mins = secs / 60;
-            let hrs = total_mins / 60;
-            let mins = total_mins % 60;
-            if hrs >= 1 {
-                let hs = hrs.to_string();
-                let ms = mins.to_string();
-                tf("On battery · {0} h {1} min left", &[&hs, &ms])
-            } else {
-                let ms = mins.to_string();
-                tf("On battery · {0} min left", &[&ms])
-            }
+        let drivers_summary = if !self.driver_profile.bios_version.trim().is_empty() {
+            format!("BIOS {} · 驱动与备份", self.driver_profile.bios_version.trim())
         } else {
-            t("On battery")
+            "官方驱动检测与本机备份".into()
         };
-        if let Some(w) = s.battery_watts {
-            if w.abs() >= 0.05 {
-                let ws = format!("{:.1}", w.abs());
-                battery_line.push_str(" · ");
-                battery_line.push_str(&tf("{0:0.0} W", &[&ws]));
-            }
-        }
-        if s.power.plugged_in {
-            if s.power.charging {
-                if let (Some(cur_pct), Some(bh), Some(w)) = (
-                    s.power.percent,
-                    &s.battery_health,
-                    s.battery_watts,
-                ) {
-                    let target_pct = crate::features::charge_limit::effective_target_percent(
-                        s.charge.once,
-                        s.charge.current.as_deref().or(s.charge.chosen.as_deref()),
-                        Some(s.charge.custom_end),
-                        s.sensors.charge_end,
-                    );
-                    if let Some(total_mins) =
-                        crate::features::charge_limit::estimate_charge_minutes(
-                            cur_pct,
-                            target_pct,
-                            bh.full_mwh,
-                            w,
-                        )
-                    {
-                        let target_s = target_pct.to_string();
-                        if total_mins >= 60 {
-                            let hs = (total_mins / 60).to_string();
-                            let ms = (total_mins % 60).to_string();
-                            battery_line.push_str(" · ");
-                            battery_line.push_str(&tf("{0} h {1} min to {2}%", &[&hs, &ms, &target_s]));
-                        } else if total_mins > 0 {
-                            let ms = total_mins.to_string();
-                            battery_line.push_str(" · ");
-                            battery_line.push_str(&tf("{0} min to {1}%", &[&ms, &target_s]));
-                        }
-                    }
-                }
-            }
-            if let Some(cw) = s.sensors.charger_watts {
-                let cws = cw.to_string();
-                battery_line.push_str(" · ");
-                battery_line.push_str(&tf("Charger {0} W", &[&cws]));
-            }
-        } else if s.power.seconds_left.is_none() {
-            if let (Some(cur_pct), Some(bh), Some(w)) = (
-                s.power.percent.map(|v| v as f64),
-                &s.battery_health,
-                s.battery_watts,
-            ) {
-                let rate_mw = w.abs() * 1000.0;
-                if rate_mw >= 1500.0 && bh.full_mwh > 0 {
-                    let rem_mwh = (bh.full_mwh as f64) * (cur_pct / 100.0);
-                    let mins = ((rem_mwh / rate_mw) * 60.0).round() as u32;
-                    if mins >= 60 {
-                        let hs = (mins / 60).to_string();
-                        let ms = (mins % 60).to_string();
-                        battery_line.push_str(" · ");
-                        battery_line.push_str(&tf("~{0} h {1} min", &[&hs, &ms]));
-                    } else if mins > 0 {
-                        let ms = mins.to_string();
-                        battery_line.push_str(" · ");
-                        battery_line.push_str(&tf("~{0} min", &[&ms]));
-                    }
-                }
-            }
-        }
-
-        let mut limit_line = if s.charge.once {
-            t("Charging to 100% once, then the limit")
-        } else {
-            match s.charge.current.as_deref().or(s.charge.chosen.as_deref()) {
-                Some("Off") => t("No charge limit"),
-                Some("Home") => tf("Charge limit {0}", &["40–70%"]),
-                Some("Office") => tf("Charge limit {0}", &["70–90%"]),
-                Some("Travel") => tf("Charge limit {0}", &["95–100%"]),
-                Some(raw) => {
-                    if let Some((cs, ce)) = crate::features::charge_limit::parse_custom_preset(raw) {
-                        tf("Charge limit {0}", &[&format!("{cs}–{ce}%")])
-                    } else {
-                        t("Charge limit not read yet")
-                    }
-                }
-                _ => t("Charge limit not read yet"),
-            }
-        };
-        if let Some(bh) = &s.battery_health {
-            let wear = 100u32.saturating_sub(bh.health_percent);
-            let ws = wear.to_string();
-            limit_line.push_str(" · ");
-            limit_line.push_str(&tf("wear {0}%", &[&ws]));
-        }
-
-        let battery_ring = Grid::new().width(76.0).height(76.0).children((
-            ProgressRing::new()
-                .is_indeterminate(false)
-                .minimum(0.0)
-                .maximum(100.0)
-                .value(pct as f64)
-                .width(76.0)
-                .height(76.0),
-            TextBlock::new()
-                .text(pct_txt)
-                .font_size(17.0)
-                .font_weight(FontWeight::SEMI_BOLD)
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .vertical_alignment(VerticalAlignment::Center),
-        ));
-
-        let device_card = Border::new()
-            .background(Brush::Theme(ThemeBrush::CardBackground))
-            .border_brush(Brush::Theme(ThemeBrush::CardStroke))
-            .border_thickness(Thickness::uniform(1.0))
-            .corner_radius(8.0)
-            .padding(Thickness::new(24.0, 22.0, 24.0, 22.0))
-            .content(
-                Grid::new()
-                    .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
-                    .column_spacing(20.0)
-                    .children((
-                        FontIcon::new()
-                            .glyph("\u{E7F8}")
-                            .font_size(44.0)
-                            .foreground(c.accent)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(0),
-                        StackPanel::new()
-                            .spacing(4.0)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(1)
-                            .children((
-                                TextBlock::new()
-                                    .text(s.specs.laptop_name.clone())
-                                    .font_size(20.0)
-                                    .font_weight(FontWeight::SEMI_BOLD),
-                                TextBlock::new()
-                                    .text(s.specs.laptop_details.clone())
-                                    .font_size(13.0)
-                                    .foreground(c.tertiary),
-                            )),
-                        StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .spacing(22.0)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(2)
-                            .children((
-                                StackPanel::new()
-                                    .spacing(4.0)
-                                    .vertical_alignment(VerticalAlignment::Center)
-                                    .children((
-                                        TextBlock::new()
-                                            .text(battery_line)
-                                            .font_size(14.0)
-                                            .horizontal_alignment(HorizontalAlignment::Right),
-                                        TextBlock::new()
-                                            .text(limit_line)
-                                            .font_size(13.0)
-                                            .foreground(c.tertiary)
-                                            .horizontal_alignment(HorizontalAlignment::Right),
-                                    )),
-                                battery_ring,
-                            )),
-                    )),
-            )
-            .into();
-
-        // Quick settings tiles
-        let awake_val = if s.keep_awake.remote_mode {
-            t("Remote mode")
-        } else if !s.keep_awake.active {
-            t("Off")
-        } else if let Some(iso) = &s.keep_awake.until_iso {
-            if iso == "until turned off" {
-                t("On")
-            } else if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso) {
-                let local = dt.with_timezone(&chrono::Local).format("%H:%M").to_string();
-                tf("Until {0:t}", &[&local])
-            } else {
-                t("On")
-            }
-        } else {
-            t("On")
-        };
-        let kb_val = t(s.keyboard.current.as_deref().unwrap_or("Off"));
-        let rate_val = if s.display.auto_rate {
-            t("Auto")
-        } else if let Some(hz) = s.display.info.as_ref().and_then(|i| i.current_hz) {
-            let hzs = hz.to_string();
-            tf("{0} Hz", &[&hzs])
-        } else {
-            "—".to_string()
-        };
-        let color_val = match s.display.color_mode.as_str() {
-            "sRGB" => "sRGB".to_string(),
-            "DisplayP3" => "P3".to_string(),
-            "AdobeRGB" => "Adobe RGB".to_string(),
-            _ => t("Native"),
-        };
-        let perf_val = match s.performance.honor_mode.as_str() {
-            "Performance" => "高能模式".to_string(),
-            "Hunter" => {
-                if s.performance.hunter_supported {
-                    format!("狂战 {} 档", s.performance.hunter_gear.clamp(1, 5))
-                } else {
-                    "狂战模式".to_string()
-                }
-            }
-            _ => "智能模式".to_string(),
-        };
-        let fn_is_media = s.hotkeys.fn_mode.as_deref() == Some("Media");
-        let fn_val = if fn_is_media {
-            t("Media keys")
-        } else {
-            short_name(&t("Standard F-keys (F5 = reload)"))
-        };
-        let (hk_tile_title, hk_tile_val) = if s.hotkeys.f11_f12_supported {
-            let f12_lbl = HOTKEY_IDS
-                .iter()
-                .find(|(id, _)| *id == s.hotkeys.f12_action)
-                .map(|(_, l)| t(l))
-                .unwrap_or_else(|| t("Nothing"));
-            (t("F10 – F12 keys"), format!("F12: {f12_lbl}"))
-        } else {
-            let f10_lbl = HOTKEY_IDS
-                .iter()
-                .find(|(id, _)| *id == s.hotkeys.f10_action)
-                .map(|(_, l)| t(l))
-                .unwrap_or_else(|| t("Nothing"));
-            (t("F10 key"), format!("F10: {f10_lbl}"))
-        };
-
-        let charge_val = if s.charge.once {
-            t("100% once")
-        } else {
-            match s.charge.current.as_deref().or(s.charge.chosen.as_deref()) {
-                Some("Home") => t("Home§charge"),
-                Some("Office") => t("Office"),
-                Some("Travel") => t("Travel"),
-                Some("Off") => t("Off"),
-                Some(v) => charge_limit::parse_custom_preset(v)
-                    .map(|(cs, ce)| format!("自定义 {cs}–{ce}%"))
-                    .unwrap_or_else(|| "—".to_string()),
-                None => "—".to_string(),
-            }
-        };
-
-        let mut quick_items: Vec<View> = Vec::new();
-        let mut tiles_data: Vec<(&str, String, String, bool, Callback<()>)> = vec![
-            (
-                "\u{EC4A}",
-                t("Power mode"),
-                perf_val,
-                false,
-                ctx.message(MainMsg::Navigate(Some("performance".into()))),
-            ),
-            (
-                "\u{E83F}",
-                t("Charge limit"),
-                charge_val,
-                false,
-                ctx.message(MainMsg::Navigate(Some("battery_display".into()))),
-            ),
-        ];
-        if s.cooling.supported {
-            let cool_val = if s.cooling.fan_full {
-                t("Turbo fan")
-            } else if s.cooling.custom_curve_enabled {
-                t("Custom curve")
-            } else {
-                t("Auto")
-            };
-            tiles_data.push((
-                "\u{E945}",
-                t("Cooling"),
-                cool_val,
-                false,
-                ctx.message(MainMsg::Navigate(Some("cooling".into()))),
-            ));
-        }
-        if s.gpu_mux.supported || s.gpu_oc.nvapi_supported {
-            let g_val = match s.gpu_mux.effective_mode.as_str() {
-                "Smart" => "智能切换".to_string(),
-                "Integrated" => "集显模式".to_string(),
-                "Discrete" => "独显直连".to_string(),
-                _ => "双显卡混合".to_string(),
-            };
-            tiles_data.push((
-                "\u{F211}",
-                "显卡与超频".into(),
-                g_val,
-                false,
-                ctx.message(MainMsg::Navigate(Some("gpu".into()))),
-            ));
-        }
-        if s.keyboard.supported {
-            tiles_data.push((
-                "\u{E765}",
-                t("Keyboard light"),
-                kb_val,
-                false,
-                ctx.message(MainMsg::Navigate(Some("input".into()))),
-            ));
-        }
-        tiles_data.push((
-            "\u{E7F4}",
-            t("Refresh rate"),
-            rate_val,
-            false,
-            ctx.message(MainMsg::Navigate(Some("battery_display".into()))),
-        ));
-        if s.display.color_supported {
-            tiles_data.push((
-                "\u{E790}",
-                t("Color mode"),
-                color_val,
-                false,
-                ctx.message(MainMsg::Navigate(Some("battery_display".into()))),
-            ));
-        }
-        tiles_data.extend([
-            (
-                "\u{EC32}",
-                t("Keep awake"),
-                awake_val,
-                false,
-                ctx.message(MainMsg::Navigate(Some("battery_display".into()))),
-            ),
-            (
-                "\u{E72E}",
-                t("Top row keys"),
-                fn_val,
-                true,
-                ctx.message(MainMsg::FnMode(if fn_is_media { "Standard" } else { "Media" })),
-            ),
-            (
-                "\u{E8A7}",
-                hk_tile_title,
-                hk_tile_val,
-                false,
-                ctx.message(MainMsg::Navigate(Some("input".into()))),
-            ),
-        ]);
-
-        if s.sound.spatial_supported {
-            let is_spatial = s.sound.spatial_audio.unwrap_or(false);
-            tiles_data.push((
-                "\u{E767}",
-                t("Sound"),
-                if is_spatial { t("Spatial") } else { t("Stereo") },
-                true,
-                ctx.message(MainMsg::SetSpatialAudio(!is_spatial)),
-            ));
-        }
-
-        if s.touchscreen_supported {
-            let is_on = !s.touchscreen_off;
-            tiles_data.push((
-                "\u{E7C9}",
-                t("Touchscreen"),
-                if is_on { t("On") } else { t("Off") },
-                true,
-                ctx.message(MainMsg::ToggleTouchscreen(!is_on)),
-            ));
-        }
-
-        let tier_lbl = crate::features::memory_trim::tier_name(s.app.ram_trim_tier);
-        let mem_sub = if s.sensors.mem_total_gb > 0.1 {
-            let pct = s.sensors.mem_load_pct.unwrap_or(0);
-            format!(
-                "{pct}% · {:.1}/{:.0} GiB · {tier_lbl}",
-                s.sensors.mem_used_gb, s.sensors.mem_total_gb
-            )
-        } else {
-            format!("手动点击整理 · {tier_lbl}")
-        };
-        tiles_data.push((
-            "\u{E950}",
-            if self.ram_trimming { "正在整理内存…".into() } else { "一键整理内存".into() },
-            mem_sub,
-            false,
-            ctx.message(MainMsg::RunRamTrim(s.app.ram_trim_tier)),
-        ));
-        tiles_data.push((
-            "\u{E74D}",
-            "磁盘清理".into(),
-            "DISM++ 空间回收".into(),
-            false,
-            ctx.message(MainMsg::Navigate(Some("cleaner".into()))),
-        ));
-
-        let trailing_odd = if tiles_data.len() % 2 == 1 {
-            tiles_data.pop()
-        } else {
-            None
-        };
-        let num_rows = (tiles_data.len() + 1) / 2;
-        let row_defs = vec![GridLength::Auto; num_rows];
-        for (idx, (glyph, title, val, switches, cb)) in tiles_data.into_iter().enumerate() {
-            let col = (idx % 2) as i32;
-            let row = (idx / 2) as i32;
-            quick_items.push(quick_tile(glyph, &title, &val, switches, col, row, c, cb));
-        }
-        let pairs_grid = Grid::new()
-            .columns([GridLength::Star(1.0), GridLength::Star(1.0)])
-            .column_spacing(10.0)
-            .row_spacing(10.0)
-            .rows(row_defs)
-            .children(quick_items);
-        let quick_grid: View = if let Some((glyph, title, val, switches, cb)) = trailing_odd {
-            let centered_row = Grid::new()
-                .columns([GridLength::Star(1.0), GridLength::Star(2.0), GridLength::Star(1.0)])
-                .children((quick_tile(glyph, &title, &val, switches, 1, 0, c, cb),));
-            StackPanel::new()
-                .spacing(10.0)
-                .children((pairs_grid, centered_row))
-                .into()
-        } else {
-            pairs_grid.into()
-        };
-
-        // Hardware 2x2 summary
-        let cpu_parts: Vec<String> = [
-            s.sensors.cpu_temp_c.map(|v| format!("{v}°C")),
-            s.sensors.cpu_load_pct.map(|v| format!("{v}%")),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let cpu_t = if cpu_parts.is_empty() {
-            "—".into()
-        } else {
-            cpu_parts.join(" · ")
-        };
-        let fans = match (s.sensors.fan1_rpm, s.sensors.fan2_rpm) {
-            (Some(a), Some(b)) if a > 0 || b > 0 => {
-                let a_s = a.to_string();
-                let b_s = b.to_string();
-                Some(tf("{0} / {1} rpm", &[&a_s, &b_s]))
-            }
-            (Some(0), _) => Some(t("Off")),
-            (Some(a), _) => {
-                let a_s = a.to_string();
-                Some(tf("{0} rpm", &[&a_s]))
-            }
-            _ => None,
-        };
-        let gpu_temp = if is_dgpu_inactive(&s.sensors.dgpu_power_state) {
-            Some(t("Sleeping"))
-        } else {
-            s.sensors.gpu_temp_c.map(|g| format!("{g}°C"))
-        };
-        let gpu_parts: Vec<String> = [gpu_temp, fans].into_iter().flatten().collect();
-        let gpu_val = if gpu_parts.is_empty() {
-            "—".into()
-        } else {
-            gpu_parts.join(" · ")
-        };
-
-        let bat_val = if let Some(bh) = &s.battery_health {
-            let hp = bh.health_percent.to_string();
-            if let Some(cycles) = bh.cycles {
-                let cs = cycles.to_string();
-                tf("{0}% · {1} cycles", &[&hp, &cs])
-            } else {
-                format!("{hp}%")
-            }
-        } else {
-            s.power
-                .percent
-                .map(|p| format!("{p}%"))
-                .unwrap_or_else(|| "—".into())
-        };
-
-        let mut mem_parts = Vec::new();
-        if let Some(st) = &s.specs.storage_text {
-            mem_parts.push(st.clone());
-        }
-        if let Some(ram) = s.specs.ram_gb {
-            let rs = ram.to_string();
-            mem_parts.push(tf("{0} GB RAM", &[&rs]));
-        }
-        if let Some(vram) = s.specs.vram_gb {
-            let vs = vram.to_string();
-            mem_parts.push(tf("{0} GB VRAM", &[&vs]));
-        }
-        let mem_val = if mem_parts.is_empty() {
-            "—".into()
-        } else {
-            mem_parts.join(" · ")
-        };
-
-        let hw_card: View = Grid::new()
-            .columns([GridLength::Star(1.0), GridLength::Star(1.0)])
-            .rows([GridLength::Auto, GridLength::Auto])
-            .column_spacing(10.0)
-            .row_spacing(10.0)
-            .children((
-                hw_cell("\u{E9D9}", &s.specs.cpu_name, &cpu_t, 0, 0, c),
-                hw_cell("\u{E7F4}", &s.specs.gpu_name, &gpu_val, 1, 0, c),
-                hw_cell("\u{E83F}", &t("Battery"), &bat_val, 0, 1, c),
-                hw_cell("\u{E95F}", &t("Storage & memory"), &mem_val, 1, 1, c),
-            ))
-            .into();
-
-        // Contextual daily tip
-        let tip_text = home_tip(s);
-        let tip_card = grouped_card(vec![info_row(Some("\u{E82F}"), &tip_text, None, None, c)]);
-
-        let mut out = Vec::new();
-        if !s.app.elevated {
-            out.push(grouped_card(vec![info_row(
-                Some("\u{E7BA}"),
-                &t("Administrator rights are needed to talk to the laptop BIOS."),
-                Some(&t("Restart with admin rights")),
-                None,
-                c,
-            )]));
-        } else if !s.bios_wmi_available {
-            out.push(grouped_card(vec![info_row(
-                Some("\u{E7BA}"),
-                &t("BIOS WMI driver (HnOsd / HwOsd) not found."),
-                Some(&t("Install the manufacturer's OSD / Hotkey driver from Drivers to enable charge limit, Fn keys and sensors.")),
-                None,
-                c,
-            )]));
-        }
-        out.extend([
-            device_card,
-            section_title(&t("Quick settings")),
-            quick_grid.into(),
-            section_title(&t("Hardware")),
-            hw_card,
-            tip_card,
-        ]);
-        out
+        super::home_page::render_home(
+            HomeContext {
+                snap: &self.snap,
+                ram_trimming: self.ram_trimming,
+                cleaner_summary: self.cleaner_state.home_summary(),
+                popup_summary: self.popup_blocker_state.home_summary(),
+                drivers_summary,
+            },
+            ctx,
+            c,
+        )
     }
 
     fn render_keep_awake(&self, ctx: &mut ViewContext<Self>, c: UiColors) -> Vec<View> {
@@ -5333,6 +4817,7 @@ impl MainWindow {
             ("refresh_rate", "屏幕刷新率".into(), "\u{E7F4}"),
             ("black_curtain", "黑屏幕布".into(), "\u{E708}"),
             ("keep_awake", t("Keep awake"), "\u{EC32}"),
+            ("popup_blocker", "弹窗拦截".into(), "\u{F140}"),
             ("startup", t("Start with Windows"), "\u{E7E8}"),
         ]);
 
@@ -5417,39 +4902,7 @@ impl MainWindow {
     }
 }
 
-// ---- Helpers & Fluent UI building blocks ----
-
-#[derive(Clone, Copy)]
-pub(super) struct UiColors {
-    pub(super) accent: Brush,
-    pub(super) secondary: Brush,
-    pub(super) tertiary: Brush,
-    pub(super) divider: Brush,
-    #[allow(dead_code)]
-    pub(super) control_stroke: Brush,
-}
-
-impl UiColors {
-    pub(super) fn for_mode(dark: bool) -> Self {
-        if dark {
-            Self {
-                accent: Brush::Solid(Color { a: 255, r: 0x4C, g: 0xC2, b: 0xFF }),
-                secondary: Brush::Solid(Color { a: 255, r: 0xC5, g: 0xC5, b: 0xC5 }),
-                tertiary: Brush::Solid(Color { a: 255, r: 0x9A, g: 0x9A, b: 0x9A }),
-                divider: Brush::Solid(Color { a: 255, r: 0x3A, g: 0x3A, b: 0x3A }),
-                control_stroke: Brush::Solid(Color { a: 255, r: 0x9F, g: 0x9F, b: 0x9F }),
-            }
-        } else {
-            Self {
-                accent: Brush::Solid(Color { a: 255, r: 0x00, g: 0x5F, b: 0xB8 }),
-                secondary: Brush::Solid(Color { a: 255, r: 0x5D, g: 0x5D, b: 0x5D }),
-                tertiary: Brush::Solid(Color { a: 255, r: 0x76, g: 0x76, b: 0x76 }),
-                divider: Brush::Solid(Color { a: 255, r: 0xE0, g: 0xE0, b: 0xE0 }),
-                control_stroke: Brush::Solid(Color { a: 255, r: 0x87, g: 0x87, b: 0x87 }),
-            }
-        }
-    }
-}
+// ---- Navigation & page helpers ----
 
 fn is_sensor_page(page: &str) -> bool {
     matches!(page, "home" | "performance" | "gpu" | "cooling")
@@ -5464,6 +4917,7 @@ fn normalize_page(page: &str) -> String {
         "battery_display" | "charge" | "display" | "awake" | "keep_awake" => "battery_display",
         "input" | "keyboard" | "fn" | "hotkeys" | "touchpad" | "audio" | "sound" => "input",
         "cleaner" | "cleanup" => "cleaner",
+        "popup_blocker" | "popup" => "popup_blocker",
         "game_mode" | "gamemode" => "game_mode",
         "drivers" => "drivers",
         "system" => "system",
@@ -5488,6 +4942,7 @@ fn build_nav_items(snap: &AppSnapshot) -> Vec<(&'static str, String, &'static st
         ("battery_display", "电池与显示".into(), "\u{E83F}"),
         ("input", "输入与外设".into(), "\u{E765}"),
         ("cleaner", "磁盘清理".into(), "\u{E74D}"),
+        ("popup_blocker", "弹窗拦截".into(), "\u{F140}"),
         ("drivers", "驱动与日程".into(), "\u{E895}"),
     ]);
     items
@@ -5502,6 +4957,7 @@ fn page_description(page: &str) -> Option<String> {
         "battery_display" => "电池养护与自定义充电区间、刷新率色彩、黑屏幕布与防休眠。",
         "input" => "Fn 锁定、F10–F12 自定义按键、键盘背光、触控板与音频控制。",
         "cleaner" => "按需勾选扫描系统与软件垃圾、WinSxS 诊断修复与冗余驱动清理。",
+        "popup_blocker" => "零轮询事件驱动弹窗拦截、按软件分组规则管理、窗口记录与截图抓窗拦截。",
         "drivers" => "BIOS 与官方驱动检测更新及本机驱动一键备份。",
         "system" => "开机自启、电脑管家接管策略、外观主题、托盘定制与诊断。",
         _ => return None,
@@ -5509,677 +4965,19 @@ fn page_description(page: &str) -> Option<String> {
     Some(text.to_string())
 }
 
-fn short_name(text: &str) -> String {
+pub(super) fn short_name(text: &str) -> String {
     match text.find(|c| matches!(c, '(' | ':' | '·' | '（' | '：')) {
         Some(idx) if idx > 0 => text[..idx].trim().to_string(),
         _ => text.trim().to_string(),
     }
 }
 
-fn is_dgpu_inactive(state: &str) -> bool {
+pub(super) fn is_dgpu_inactive(state: &str) -> bool {
     state.eq_ignore_ascii_case("sleeping")
         || state.eq_ignore_ascii_case("notpresent")
         || state.eq_ignore_ascii_case("not_present")
 }
 
-fn home_tip(s: &AppSnapshot) -> String {
-    let charge_off = s.charge.current.as_deref().or(s.charge.chosen.as_deref()) == Some("Off");
-    if charge_off {
-        return t("The charge limit is off. If the laptop is plugged in most of the day, Home (40–70%) is kinder to the battery.");
-    }
-    if let Some(info) = &s.display.info {
-        if !s.power.plugged_in
-            && !s.display.auto_rate
-            && info.highest_hz > 60
-            && info.current_hz == Some(info.highest_hz)
-        {
-            return t("You're on battery at the highest refresh rate. Auto drops to 60 Hz on battery and saves power.");
-        }
-    }
-    let tips = [
-        "Left-click the tray icon for this window, right-click it for the quick menu.",
-        "Going to reinstall Windows? Back up your drivers on the Drivers page first.",
-        "On Auto, the keyboard light turns on in the dark and off in bright light, by itself.",
-        "sRGB shows websites and photos as intended; P3 is wider, for photo and video work.",
-        "Knock twice on the touchpad with a knuckle to save a screenshot to Pictures\\Screenshots.",
-    ];
-    let day = chrono::Local::now().ordinal() as usize;
-    t(tips[day % tips.len()])
-}
-
-pub(super) fn section_title(title: &str) -> View {
-    TextBlock::new()
-        .text(title.to_string())
-        .font_size(14.5)
-        .font_weight(FontWeight::SEMI_BOLD)
-        .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
-        .into()
-}
-
-pub(super) fn grouped_card(children: Vec<View>) -> View {
-    Border::new()
-        .background(Brush::Theme(ThemeBrush::CardBackground))
-        .border_brush(Brush::Theme(ThemeBrush::CardStroke))
-        .border_thickness(Thickness::uniform(1.0))
-        .corner_radius(8.0)
-        .content(StackPanel::new().children(children))
-        .into()
-}
-
-pub(super) fn grouped_card_with_dividers(rows: Vec<View>, c: UiColors) -> View {
-    let mut children = Vec::with_capacity(rows.len() * 2);
-    for (idx, row) in rows.into_iter().enumerate() {
-        if idx > 0 {
-            children.push(Border::new().height(1.0).background(c.divider).into());
-        }
-        children.push(row);
-    }
-    grouped_card(children)
-}
-
-pub(super) fn choice_row(
-    title: &str,
-    secondary: Option<&str>,
-    selected: bool,
-    c: UiColors,
-    on_click: Callback<()>,
-) -> View {
-    let radio: View = if selected {
-        Border::new()
-            .width(18.0)
-            .height(18.0)
-            .corner_radius(9.0)
-            .border_brush(c.accent)
-            .border_thickness(Thickness::uniform(5.0))
-            .vertical_alignment(VerticalAlignment::Center)
-            .grid_column(0)
-            .into()
-    } else {
-        Border::new()
-            .width(18.0)
-            .height(18.0)
-            .corner_radius(9.0)
-            .border_brush(c.control_stroke)
-            .border_thickness(Thickness::uniform(1.5))
-            .vertical_alignment(VerticalAlignment::Center)
-            .grid_column(0)
-            .into()
-    };
-
-    let text_col: View = if let Some(sub) = secondary {
-        StackPanel::new()
-            .spacing(2.0)
-            .vertical_alignment(VerticalAlignment::Center)
-            .grid_column(1)
-            .children((
-                TextBlock::new().text(title.to_string()).font_size(14.0),
-                TextBlock::new()
-                    .text(sub.to_string())
-                    .font_size(12.0)
-                    .foreground(c.secondary)
-                    .text_wrapping(TextWrapping::Wrap),
-            ))
-            .into()
-    } else {
-        TextBlock::new()
-            .text(title.to_string())
-            .font_size(14.0)
-            .vertical_alignment(VerticalAlignment::Center)
-            .grid_column(1)
-            .into()
-    };
-
-    Border::new()
-        .pointer_cursor(InputSystemCursorShape::Hand)
-        .content(
-            Button::new()
-                .style(ButtonStyle::Subtle)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .horizontal_content_alignment(HorizontalAlignment::Stretch)
-                .padding(Thickness::new(18.0, 13.0, 18.0, 13.0))
-                .on_click(on_click)
-                .content(
-                    Grid::new()
-                        .columns([GridLength::Auto, GridLength::Star(1.0)])
-                        .column_spacing(14.0)
-                        .children((radio, text_col)),
-                ),
-        )
-        .into()
-}
-
-pub(super) fn toggle_row(
-    glyph: Option<&str>,
-    title: &str,
-    secondary: Option<&str>,
-    is_on: bool,
-    enabled: bool,
-    c: UiColors,
-    on_toggled: Callback<bool>,
-) -> View {
-    let text_col: View = if let Some(sub) = secondary {
-        StackPanel::new()
-            .spacing(2.0)
-            .vertical_alignment(VerticalAlignment::Center)
-            .children((
-                TextBlock::new().text(title.to_string()).font_size(14.0),
-                TextBlock::new()
-                    .text(sub.to_string())
-                    .font_size(12.0)
-                    .foreground(c.secondary)
-                    .text_wrapping(TextWrapping::Wrap),
-            ))
-            .into()
-    } else {
-        TextBlock::new()
-            .text(title.to_string())
-            .font_size(14.0)
-            .vertical_alignment(VerticalAlignment::Center)
-            .into()
-    };
-
-    let left_content: View = if let Some(g) = glyph {
-        Grid::new()
-            .columns([GridLength::Auto, GridLength::Star(1.0)])
-            .column_spacing(14.0)
-            .grid_column(0)
-            .children((
-                FontIcon::new()
-                    .glyph(g)
-                    .font_size(18.0)
-                    .foreground(c.secondary)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .grid_column(0),
-                Border::new().grid_column(1).content(text_col),
-            ))
-            .into()
-    } else {
-        Border::new().grid_column(0).content(text_col).into()
-    };
-
-    Border::new()
-        .padding(Thickness::new(18.0, 12.0, 18.0, 12.0))
-        .content(
-            Grid::new()
-                .columns([GridLength::Star(1.0), GridLength::Auto])
-                .column_spacing(16.0)
-                .children((
-                    left_content,
-                    Border::new()
-                        .pointer_cursor(InputSystemCursorShape::Hand)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .grid_column(1)
-                        .content(
-                            ToggleSwitch::new()
-                                .is_on(is_on)
-                                .is_enabled(enabled)
-                                .on_content("")
-                                .off_content("")
-                                .min_width(0.0)
-                                .on_toggled(on_toggled),
-                        ),
-                )),
-        )
-        .into()
-}
-
-pub(super) fn action_row(
-    glyph: Option<&str>,
-    title: &str,
-    secondary: Option<&str>,
-    value: Option<&str>,
-    c: UiColors,
-    on_click: Callback<()>,
-) -> View {
-    let text_col: View = if let Some(sub) = secondary {
-        StackPanel::new()
-            .spacing(2.0)
-            .vertical_alignment(VerticalAlignment::Center)
-            .children((
-                TextBlock::new().text(title.to_string()).font_size(14.0),
-                TextBlock::new()
-                    .text(sub.to_string())
-                    .font_size(12.0)
-                    .foreground(c.secondary)
-                    .text_wrapping(TextWrapping::Wrap),
-            ))
-            .into()
-    } else {
-        TextBlock::new()
-            .text(title.to_string())
-            .font_size(14.0)
-            .vertical_alignment(VerticalAlignment::Center)
-            .into()
-    };
-
-    let left_content: View = if let Some(g) = glyph {
-        Grid::new()
-            .columns([GridLength::Auto, GridLength::Star(1.0)])
-            .column_spacing(14.0)
-            .grid_column(0)
-            .children((
-                FontIcon::new()
-                    .glyph(g)
-                    .font_size(18.0)
-                    .foreground(c.secondary)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .grid_column(0),
-                Border::new().grid_column(1).content(text_col),
-            ))
-            .into()
-    } else {
-        Border::new().grid_column(0).content(text_col).into()
-    };
-
-    let right_content: View = if let Some(v) = value {
-        StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(10.0)
-            .vertical_alignment(VerticalAlignment::Center)
-            .grid_column(1)
-            .children((
-                TextBlock::new()
-                    .text(v.to_string())
-                    .font_size(13.0)
-                    .foreground(c.secondary)
-                    .vertical_alignment(VerticalAlignment::Center),
-                FontIcon::new()
-                    .glyph("\u{E76C}")
-                    .font_size(12.0)
-                    .foreground(c.tertiary)
-                    .vertical_alignment(VerticalAlignment::Center),
-            ))
-            .into()
-    } else {
-        FontIcon::new()
-            .glyph("\u{E76C}")
-            .font_size(12.0)
-            .foreground(c.tertiary)
-            .vertical_alignment(VerticalAlignment::Center)
-            .grid_column(1)
-            .into()
-    };
-
-    Border::new()
-        .pointer_cursor(InputSystemCursorShape::Hand)
-        .content(
-            Button::new()
-                .style(ButtonStyle::Subtle)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .horizontal_content_alignment(HorizontalAlignment::Stretch)
-                .padding(Thickness::new(18.0, 13.0, 18.0, 13.0))
-                .on_click(on_click)
-                .content(
-                    Grid::new()
-                        .columns([GridLength::Star(1.0), GridLength::Auto])
-                        .column_spacing(12.0)
-                        .children((left_content, right_content)),
-                ),
-        )
-        .into()
-}
-
-pub(super) fn info_row(
-    glyph: Option<&str>,
-    title: &str,
-    secondary: Option<&str>,
-    value: Option<&str>,
-    c: UiColors,
-) -> View {
-    let text_col: View = if let Some(sub) = secondary {
-        StackPanel::new()
-            .spacing(2.0)
-            .vertical_alignment(VerticalAlignment::Center)
-            .children((
-                TextBlock::new()
-                    .text(title.to_string())
-                    .font_size(14.0)
-                    .text_wrapping(TextWrapping::Wrap),
-                TextBlock::new()
-                    .text(sub.to_string())
-                    .font_size(12.0)
-                    .foreground(c.secondary)
-                    .text_wrapping(TextWrapping::Wrap),
-            ))
-            .into()
-    } else {
-        TextBlock::new()
-            .text(title.to_string())
-            .font_size(14.0)
-            .text_wrapping(TextWrapping::Wrap)
-            .vertical_alignment(VerticalAlignment::Center)
-            .into()
-    };
-
-    let left_content: View = if let Some(g) = glyph {
-        Grid::new()
-            .columns([GridLength::Auto, GridLength::Star(1.0)])
-            .column_spacing(14.0)
-            .grid_column(0)
-            .children((
-                FontIcon::new()
-                    .glyph(g)
-                    .font_size(18.0)
-                    .foreground(c.secondary)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .grid_column(0),
-                Border::new().grid_column(1).content(text_col),
-            ))
-            .into()
-    } else {
-        Border::new().grid_column(0).content(text_col).into()
-    };
-
-    let inner: View = if let Some(v) = value {
-        Grid::new()
-            .columns([GridLength::Star(1.0), GridLength::Auto])
-            .column_spacing(12.0)
-            .children((
-                left_content,
-                TextBlock::new()
-                    .text(v.to_string())
-                    .font_size(14.0)
-                    .foreground(c.secondary)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .grid_column(1),
-            ))
-            .into()
-    } else {
-        left_content
-    };
-
-    Border::new()
-        .padding(Thickness::new(18.0, 13.0, 18.0, 13.0))
-        .content(inner)
-        .into()
-}
-
-fn combo_row(
-    title: &str,
-    items: Vec<String>,
-    selected: Option<usize>,
-    on_changed: Callback<Option<usize>>,
-) -> View {
-    combo_row_width(title, items, selected, 140.0, on_changed)
-}
-
-pub(super) fn combo_row_width(
-    title: &str,
-    items: Vec<String>,
-    selected: Option<usize>,
-    combo_width: f64,
-    on_changed: Callback<Option<usize>>,
-) -> View {
-    Border::new()
-        .padding(Thickness::new(18.0, 10.0, 18.0, 10.0))
-        .content(
-            Grid::new()
-                .columns([GridLength::Star(1.0), GridLength::Auto])
-                .column_spacing(16.0)
-                .children((
-                    TextBlock::new()
-                        .text(title.to_string())
-                        .font_size(14.0)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .grid_column(0),
-                    ComboBox::new()
-                        .width(combo_width)
-                        .horizontal_alignment(HorizontalAlignment::Right)
-                        .items_source(items)
-                        .selected_index(selected)
-                        .on_selection_changed(on_changed)
-                        .grid_column(1),
-                )),
-        )
-        .into()
-}
-
-fn quick_tile(
-    glyph: &str,
-    label: &str,
-    value: &str,
-    is_toggle: bool,
-    col: i32,
-    row: i32,
-    c: UiColors,
-    on_click: Callback<()>,
-) -> View {
-    let sign = if is_toggle { "\u{E8AB}" } else { "\u{E76C}" };
-    Border::new()
-        .pointer_cursor(InputSystemCursorShape::Hand)
-        .background(Brush::Theme(ThemeBrush::CardBackground))
-        .border_brush(Brush::Theme(ThemeBrush::CardStroke))
-        .border_thickness(Thickness::uniform(1.0))
-        .corner_radius(8.0)
-        .grid_column(col)
-        .grid_row(row)
-        .content(
-            Button::new()
-                .style(ButtonStyle::Subtle)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .horizontal_content_alignment(HorizontalAlignment::Stretch)
-                .padding(Thickness::new(18.0, 14.0, 18.0, 14.0))
-                .on_click(on_click)
-                .content(
-                    Grid::new()
-                        .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
-                        .column_spacing(16.0)
-                        .children((
-                            FontIcon::new()
-                                .glyph(glyph)
-                                .font_size(20.0)
-                                .foreground(c.accent)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .grid_column(0),
-                            StackPanel::new()
-                                .spacing(2.0)
-                                .grid_column(1)
-                                .children((
-                                    TextBlock::new()
-                                        .text(label.to_string())
-                                        .font_size(13.0)
-                                        .foreground(c.secondary),
-                                    TextBlock::new()
-                                        .text(value.to_string())
-                                        .font_size(15.0)
-                                        .font_weight(FontWeight::SEMI_BOLD),
-                                )),
-                            FontIcon::new()
-                                .glyph(sign)
-                                .font_size(13.0)
-                                .foreground(c.tertiary)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .grid_column(2),
-                        )),
-                ),
-        )
-        .into()
-}
-
-fn hw_cell(glyph: &str, title: &str, value: &str, col: i32, row: i32, c: UiColors) -> View {
-    Border::new()
-        .pointer_cursor(InputSystemCursorShape::Hand)
-        .background(Brush::Theme(ThemeBrush::CardBackground))
-        .border_brush(Brush::Theme(ThemeBrush::CardStroke))
-        .border_thickness(Thickness::uniform(1.0))
-        .corner_radius(8.0)
-        .padding(Thickness::new(20.0, 16.0, 16.0, 16.0))
-        .grid_column(col)
-        .grid_row(row)
-        .content(
-            Grid::new()
-                .columns([GridLength::Auto, GridLength::Star(1.0)])
-                .column_spacing(14.0)
-                .children((
-                    FontIcon::new()
-                        .glyph(glyph)
-                        .font_size(18.0)
-                        .foreground(c.secondary)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .grid_column(0),
-                    StackPanel::new()
-                        .spacing(4.0)
-                        .grid_column(1)
-                        .children((
-                            TextBlock::new()
-                                .text(title.to_string())
-                                .font_size(13.0)
-                                .foreground(c.secondary),
-                            TextBlock::new()
-                                .text(value.to_string())
-                                .font_size(16.0)
-                                .font_weight(FontWeight::SEMI_BOLD),
-                        )),
-                )),
-        )
-        .into()
-}
-
-
-#[allow(dead_code)]
-pub(super) fn stepper_row(
-    title: &str,
-    secondary: Option<&str>,
-    value: &str,
-    can_dec: bool,
-    can_inc: bool,
-    c: UiColors,
-    on_dec: Callback<()>,
-    on_inc: Callback<()>,
-) -> View {
-    let text_col: View = if let Some(sub) = secondary {
-        StackPanel::new()
-            .spacing(2.0)
-            .vertical_alignment(VerticalAlignment::Center)
-            .grid_column(0)
-            .children((
-                TextBlock::new().text(title.to_string()).font_size(14.0),
-                TextBlock::new()
-                    .text(sub.to_string())
-                    .font_size(12.0)
-                    .foreground(c.secondary)
-                    .text_wrapping(TextWrapping::Wrap),
-            ))
-            .into()
-    } else {
-        TextBlock::new()
-            .text(title.to_string())
-            .font_size(14.0)
-            .vertical_alignment(VerticalAlignment::Center)
-            .grid_column(0)
-            .into()
-    };
-
-    let controls = StackPanel::new()
-        .orientation(Orientation::Horizontal)
-        .spacing(8.0)
-        .vertical_alignment(VerticalAlignment::Center)
-        .grid_column(1)
-        .children((
-            Border::new().pointer_cursor(InputSystemCursorShape::Hand).content(
-                Button::new()
-                    .width(34.0)
-                    .height(30.0)
-                    .is_enabled(can_dec)
-                    .content("−")
-                    .on_click(on_dec),
-            ),
-            TextBlock::new()
-                .text(value.to_string())
-                .font_size(13.0)
-                .font_weight(FontWeight::SEMI_BOLD)
-                .min_width(64.0)
-                .text_alignment(TextAlignment::Center)
-                .vertical_alignment(VerticalAlignment::Center),
-            Border::new().pointer_cursor(InputSystemCursorShape::Hand).content(
-                Button::new()
-                    .width(34.0)
-                    .height(30.0)
-                    .is_enabled(can_inc)
-                    .content("+")
-                    .on_click(on_inc),
-            ),
-        ));
-
-    Grid::new()
-        .margin(Thickness::new(18.0, 10.0, 18.0, 10.0))
-        .columns([GridLength::Star(1.0), GridLength::Auto])
-        .column_spacing(12.0)
-        .children((text_col, controls))
-        .into()
-}
-
-
-#[allow(dead_code)]
-pub(super) fn dimmed_card(rows: Vec<View>, enabled: bool, c: UiColors) -> View {
-    let mut children = Vec::with_capacity(rows.len() * 2);
-    for (idx, row) in rows.into_iter().enumerate() {
-        if idx > 0 {
-            children.push(Border::new().height(1.0).background(c.divider).into());
-        }
-        children.push(row);
-    }
-    Border::new()
-        .background(Brush::Theme(ThemeBrush::CardBackground))
-        .border_brush(Brush::Theme(ThemeBrush::CardStroke))
-        .border_thickness(Thickness::uniform(1.0))
-        .corner_radius(8.0)
-        .opacity(if enabled { 1.0 } else { 0.45 })
-        .content(StackPanel::new().children(children))
-        .into()
-}
-
-pub(super) fn button_row(
-    title: &str,
-    secondary: Option<&str>,
-    btn_label: &str,
-    enabled: bool,
-    c: UiColors,
-    on_click: Callback<()>,
-) -> View {
-    let text_col: View = if let Some(sub) = secondary {
-        StackPanel::new()
-            .spacing(2.0)
-            .vertical_alignment(VerticalAlignment::Center)
-            .grid_column(0)
-            .children((
-                TextBlock::new().text(title.to_string()).font_size(14.0),
-                TextBlock::new()
-                    .text(sub.to_string())
-                    .font_size(12.0)
-                    .foreground(c.secondary)
-                    .text_wrapping(TextWrapping::Wrap),
-            ))
-            .into()
-    } else {
-        TextBlock::new()
-            .text(title.to_string())
-            .font_size(14.0)
-            .vertical_alignment(VerticalAlignment::Center)
-            .grid_column(0)
-            .into()
-    };
-
-    let btn = Border::new()
-        .pointer_cursor(InputSystemCursorShape::Hand)
-        .vertical_alignment(VerticalAlignment::Center)
-        .grid_column(1)
-        .content(
-            Button::new()
-                .min_width(96.0)
-                .height(32.0)
-                .is_enabled(enabled)
-                .content(btn_label.to_string())
-                .on_click(on_click),
-        );
-
-    Grid::new()
-        .margin(Thickness::new(18.0, 11.0, 18.0, 11.0))
-        .columns([GridLength::Star(1.0), GridLength::Auto])
-        .column_spacing(12.0)
-        .children((text_col, btn))
-        .into()
-}
 
 #[cfg(test)]
 mod tests {

@@ -2,7 +2,7 @@
 
 # MagicDeck
 
-![Version](https://img.shields.io/badge/version-0.5.0-blue)
+![Version](https://img.shields.io/badge/version-0.8.0-blue)
 ![License](https://img.shields.io/badge/license-GPL--3.0-orange)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4)
 ![Stack](https://img.shields.io/badge/built%20with-Rust%20%2B%20Win32%20%2F%20Direct2D-DEA584)
@@ -95,7 +95,7 @@ Built as a single standalone native binary without .NET, Electron, or WebView2 r
 | --- | --- |
 | `--version` / `-V` | Print SemVer, Git commit hash, and build date |
 | `--tray` | Start in background system tray daemon mode |
-| `--window [page]` | Open the main window (`home`, `performance`, `gpu`, `cooling`, `battery_display`, `input`, `cleaner`, `drivers`, `system`) |
+| `--window [page]` | Open the main window (`home`, `performance`, `gpu`, `cooling`, `game_mode`, `battery_display`, `input`, `cleaner`, `popup_blocker`, `drivers`, `system`) |
 | `--self-test` | Run read-only diagnostics across WMI, Direct2D, i18n, and memory without modifying settings |
 | `--takeover-oem` / `--restore-oem` | Take over or restore OEM PC Manager / OSD services |
 | `--install [opts]` / `--uninstall [opts]` | Run installer or uninstaller actions |

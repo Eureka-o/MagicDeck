@@ -1,9 +1,12 @@
 pub mod cleaner_page;
+pub mod components;
 pub mod d2d;
 pub mod game_hud;
 pub mod game_mode_page;
+pub mod home_page;
 pub mod main_window;
 pub mod osd_window;
+pub mod popup_blocker_page;
 pub mod setup_window;
 pub mod theme;
 pub mod tray_menu;

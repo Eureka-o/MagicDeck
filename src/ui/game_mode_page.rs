@@ -1,8 +1,8 @@
-use super::cleaner_page::{hand_btn_wide, hand_wrap};
-use super::main_window::{
-    grouped_card, grouped_card_with_dividers, info_row, section_title, MainMsg, MainWindow,
+use super::components::{
+    grouped_card, grouped_card_with_dividers, hand_btn_wide, hand_wrap, info_row, section_title,
     UiColors,
 };
+use super::main_window::{MainMsg, MainWindow};
 use crate::features::app_profiles::{
     self, ActiveGameStatus, AppProfileRule, CpuPowerSource, CpuTempSource, FpsWarnPolicy,
     GameModeConfig, GameSessionRecord, HudStyle, OptimizationProfile, ProcessHistoryEntry,

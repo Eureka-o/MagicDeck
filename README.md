@@ -2,7 +2,7 @@
 
 # MagicDeck
 
-![Version](https://img.shields.io/badge/version-0.5.0-blue)
+![Version](https://img.shields.io/badge/version-0.8.0-blue)
 ![License](https://img.shields.io/badge/license-GPL--3.0-orange)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4)
 ![Stack](https://img.shields.io/badge/built%20with-Rust%20%2B%20Win32%20%2F%20Direct2D-DEA584)
@@ -96,7 +96,7 @@
 | --- | --- |
 | `--version` / `-V` | 输出当前版本号、Git 短提交号与构建日期 |
 | `--tray` | 以托盘后台守护模式启动 |
-| `--window [page]` | 打开主窗口（可指定页面：`home`、`performance`、`gpu`、`cooling`、`battery_display`、`input`、`cleaner`、`drivers`、`system`） |
+| `--window [page]` | 打开主窗口（可指定页面：`home`、`performance`、`gpu`、`cooling`、`game_mode`、`battery_display`、`input`、`cleaner`、`popup_blocker`、`drivers`、`system`） |
 | `--self-test` | 执行只读硬件与渲染自检（不修改任何系统或硬件配置） |
 | `--takeover-oem` / `--restore-oem` | 接管或恢复官方电脑管家 / OSD 服务 |
 | `--install [opts]` / `--uninstall [opts]` | 执行安装或卸载流程 |
