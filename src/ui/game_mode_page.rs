@@ -2800,7 +2800,7 @@ impl GameModeState {
             setting_combo_row(
                 "\u{E9D9}",
                 "帧率低帧报警策略",
-                Some("当帧率跌破设定阈值时自动高亮琥珀或红色，方便第一时间察觉掉帧与卡顿。"),
+                Some("按阈值分段着色：达到预警阈值显示绿色，低于预警阈值显示琥珀色，低于严重掉帧阈值显示红色；平均 FPS 与 Low 1% 共用阈值。"),
                 vec![
                     "关闭（保持默认配色）".into(),
                     "仅监控平均 FPS".into(),
@@ -2818,7 +2818,7 @@ impl GameModeState {
             sensor_rows.push(setting_slider_row(
                 "\u{E7BA}",
                 "帧率预警阈值（琥珀）",
-                Some("低于该帧率时显示琥珀色提醒。"),
+                Some("低于该帧率时显示琥珀色提醒，达到或高于该阈值时显示绿色。"),
                 f64::from(warn_fps),
                 20.0,
                 240.0,

@@ -458,7 +458,7 @@ struct MetricPart {
     text: String,
     /// Representative widest string for tabular stability; measured with the active DirectWrite font.
     slot_template: &'static str,
-    /// 0=normal, 1=warn(amber), 2=hot/crit(red), 3=fps_good(green), 4=low1(gold), 5=gpu_accent(sky)
+    /// 0=normal, 1=warn(amber), 2=hot/crit(red), 3=fps_good(green), 4=low1(gold), 5=gpu_accent(sky), 6=fps_threshold_good(always green)
     tone: u8,
 }
 
@@ -1007,6 +1007,7 @@ fn fps_tone(fps_val: f32, is_low1: bool, cfg: &GameModeConfig) -> u8 {
         } else if v < warn {
             return 1;
         }
+        return 6;
     }
     if is_low1 { 4 } else { 3 }
 }
@@ -1039,6 +1040,7 @@ fn part_color(tone: u8, colored: bool) -> Rgba {
     match tone {
         2 => Rgba::new(255, 106, 106, 1.0),
         1 => Rgba::new(255, 196, 86, 1.0),
+        6 => Rgba::new(82, 224, 106, 1.0),
         3 if colored => Rgba::new(82, 224, 106, 1.0),
         4 if colored => Rgba::new(236, 198, 72, 1.0),
         5 if colored => Rgba::new(72, 176, 255, 1.0),
@@ -2921,18 +2923,31 @@ mod tests {
             fps_crit_fps: 30,
             ..Default::default()
         };
-        assert_eq!(fps_tone(120.0, false, &fps_cfg), 3);
+        assert_eq!(fps_tone(120.0, false, &fps_cfg), 6);
+        assert_eq!(fps_tone(60.0, false, &fps_cfg), 6);
         assert_eq!(fps_tone(55.0, false, &fps_cfg), 1);
         assert_eq!(fps_tone(25.0, false, &fps_cfg), 2);
+        assert_eq!(fps_tone(90.0, true, &fps_cfg), 6);
+        assert_eq!(fps_tone(60.0, true, &fps_cfg), 6);
         assert_eq!(fps_tone(45.0, true, &fps_cfg), 1);
         assert_eq!(fps_tone(20.0, true, &fps_cfg), 2);
+        let expected_green = Rgba::new(82, 224, 106, 1.0);
+        for colored in [true, false] {
+            let c = part_color(6, colored);
+            assert_eq!(
+                (c.r, c.g, c.b, c.a),
+                (expected_green.r, expected_green.g, expected_green.b, expected_green.a)
+            );
+        }
         let fps_only_cfg = GameModeConfig {
             fps_warn_policy: FpsWarnPolicy::FpsOnly,
             fps_warn_fps: 60,
             fps_crit_fps: 30,
             ..Default::default()
         };
+        assert_eq!(fps_tone(90.0, false, &fps_only_cfg), 6);
         assert_eq!(fps_tone(20.0, true, &fps_only_cfg), 4);
+        assert_eq!(fps_tone(90.0, true, &fps_only_cfg), 4);
 
         let cfg = GameModeConfig {
             show_fps: true,
