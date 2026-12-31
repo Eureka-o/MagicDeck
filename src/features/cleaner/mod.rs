@@ -279,7 +279,6 @@ mod tests;
 
 use catalog::*;
 #[cfg(test)]
-#[cfg(test)]
 use execute::*;
 use policy::*;
 use space::*;
@@ -300,3 +299,7 @@ pub use space::{
     reveal_in_explorer, space_analysis_targets,
 };
 pub use winsxs::{parse_dism_analyze_report, parse_dism_recommend_cleanup, DismAnalyzeInfo};
+
+pub(crate) use execute::execute_prepared;
+pub(crate) use scan::scan_selected_prepared;
+pub(crate) use space::analyze_space_prepared;

@@ -73,20 +73,32 @@ pub fn is_known_oem_process_name(name: &str) -> bool {
     KNOWN_OEM_PROCESSES.iter().any(|&p| p == lower)
 }
 
+// Share observations from a full status read with the short hotkey cache.
+// The actual takeover/compatibility audit (oem_status) still reads freshly.
+static PROCESS_RUNNING_CACHE: OnceLock<Mutex<(bool, Option<Instant>)>> = OnceLock::new();
+
+fn remember_process_observation(names: &[String]) -> bool {
+    let running = names.iter().any(|name| is_known_oem_process_name(name));
+    // A real process snapshot always includes at least this process.
+    // Do not cache a failed/empty observation as "not running".
+    if !names.is_empty() {
+        let lock = PROCESS_RUNNING_CACHE.get_or_init(|| Mutex::new((false, None)));
+        if let Ok(mut guard) = lock.lock() {
+            *guard = (running, Some(Instant::now()));
+        }
+    }
+    running
+}
+
 /// Checks if any HONOR/HUAWEI PC Manager or OEM OSD process is currently running (cached 15s).
 pub fn is_pc_manager_running() -> bool {
-    static CACHE: OnceLock<Mutex<(bool, Option<Instant>)>> = OnceLock::new();
-    let lock = CACHE.get_or_init(|| Mutex::new((false, None)));
+    let lock = PROCESS_RUNNING_CACHE.get_or_init(|| Mutex::new((false, None)));
     if let Ok(guard) = lock.lock() {
         if guard.1.is_some_and(|at| at.elapsed() < Duration::from_secs(15)) {
             return guard.0;
         }
     }
-    let running = detect_oem_process_running();
-    if let Ok(mut guard) = lock.lock() {
-        *guard = (running, Some(Instant::now()));
-    }
-    running
+    remember_process_observation(&snapshot_process_names_lower())
 }
 
 fn snapshot_process_names_lower() -> Vec<String> {
@@ -129,12 +141,6 @@ fn snapshot_process_names_lower() -> Vec<String> {
         CloseHandle(snap);
     }
     names
-}
-
-fn detect_oem_process_running() -> bool {
-    snapshot_process_names_lower()
-        .iter()
-        .any(|name| is_known_oem_process_name(name))
 }
 
 #[derive(Debug, Default, Clone, Copy, Serialize)]
@@ -225,7 +231,7 @@ pub fn should_yield_hotkeys() -> bool {
 pub fn read_state() -> PcManagerCompatState {
     let mode = read_mode();
     let names = snapshot_process_names_lower();
-    let pc_manager_running = names.iter().any(|name| is_known_oem_process_name(name));
+    let pc_manager_running = remember_process_observation(&names);
     let currently_yielding = should_yield_hotkeys_for(&mode, pc_manager_running);
     PcManagerCompatState {
         mode,

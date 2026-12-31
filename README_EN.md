@@ -2,16 +2,16 @@
 
 # MagicDeck
 
-![Version](https://img.shields.io/badge/version-0.8.0-blue)
+![Version](https://img.shields.io/badge/version-0.9.0-blue)
 ![License](https://img.shields.io/badge/license-GPL--3.0-orange)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4)
-![Stack](https://img.shields.io/badge/built%20with-Rust%20%2B%20Win32%20%2F%20Direct2D-DEA584)
+![Stack](https://img.shields.io/badge/built%20with-Rust%20%2B%20WinUI%203%20%2F%20Direct2D-DEA584)
 
 <p align="center">
   <img src="docs/poster.jpg" alt="MagicDeck v0.5.0 Poster" width="100%" />
 </p>
 
-A lightweight, native Windows 10/11 hardware control center for HONOR and HUAWEI laptops, built in pure Rust with Win32 and Direct2D.
+A lightweight, native Windows 10/11 hardware control center for HONOR and HUAWEI laptops, built in pure Rust with WinUI 3 and Direct2D.
 
 Built as a single standalone native binary without .NET, Electron, or WebView2 runtimes, designed to stay unobtrusively resident in the system tray with minimal memory footprint.
 
@@ -72,14 +72,28 @@ Built as a single standalone native binary without .NET, Electron, or WebView2 r
 - Includes Windows **WinSxS analysis & DISM repair prompts**, redundant third-party driver cleanup, explicit Recycle Bin confirmation, and large-file space analysis.
 
 ### 10. Memory Trim
-- Provides Light, Standard, and Deep manual working-set trimming (optionally bound to middle-click on the tray icon), reporting exact before/after memory usage and percentage in both the main window and capsule OSD.
+- Implements an **8-region Windows NT kernel purge pipeline** in pure Rust (architecturally inspired by Mem Reduct), offering Light, Standard, and Deep manual presets (optionally bound to middle-click on the tray icon).
+- Excludes critical system and anti-cheat processes and protects the active game process tree during in-game trims, reporting exact before/after memory usage and percentage in both the main window and capsule OSD.
 
-### 11. Driver Backup & Self-Test Diagnostics
+### 11. Auto Theme (SolarSwitch P5)
+- Automatically switches Windows light and dark themes using local sunrise/sunset calculation (with WinRT geolocation) or fixed schedules.
+- Supports 1-hour postpone, skip-once, reset-to-default, and automatic light/dark mouse cursor scheme switching, with EN/ZH/RU localization.
+
+### 12. Windows Security Center
+- Provides on-demand health inspection for Windows Security Center, Microsoft Defender, and Firewall status with quick links to system security pages. Bundles no AV engine and runs no background polling daemon.
+
+### 13. Game Mode & Enhanced Monitoring HUD
+- Uses a `GameBoost > GameThrottle` process lease arbiter with in-game manual override detection, ordered exit recovery, and game-mode-only NVIDIA P0 overclocking with readback verification and safe `NvAPI_Unload`.
+- The injection-free ETW + Direct2D HUD displays live FPS, 1% Low FPS, weighted CPU frequency, and system statistics with windowed client-area attachment and hot rebinding.
+
+### 14. Driver Backup & Self-Test Diagnostics
 - Inspect BIOS/device/driver profiles, jump to official laptop support pages, and back up local drivers in one click.
 - Supports settings backup/import (compatible with legacy `H-Super` backups), read-only `--self-test`, and `--version` metadata output.
 
-### 12. Themes, Localization & Tray Customization
-- Supports `Mica`, `Acrylic`, and `Solid` window backdrops, System/Light/Dark themes, customizable tray menu entries, and English / Simplified Chinese / Russian localization on core views (`v0.5.0` Disk Cleaner expansion currently displays primarily in Simplified Chinese).
+### 15. Themes, Localization & Tray Customization
+- Uses native WinUI 3 controls (including dynamic-width `ComboBox` controls and consistent corner-radius styling) with `Mica`, `Acrylic`, and `Solid` backdrops and System/Light/Dark themes.
+- Core settings and Auto Theme views support English, Simplified Chinese, and Russian. Newer WinUI pages (`security`, `cleaner`, `popup_blocker`, `game_mode`) are currently Chinese-UI-first.
+- Supports customizable tray menu entries with faster menu opening and improved autostart reliability.
 
 ---
 
@@ -95,7 +109,7 @@ Built as a single standalone native binary without .NET, Electron, or WebView2 r
 | --- | --- |
 | `--version` / `-V` | Print SemVer, Git commit hash, and build date |
 | `--tray` | Start in background system tray daemon mode |
-| `--window [page]` | Open the main window (`home`, `performance`, `gpu`, `cooling`, `game_mode`, `battery_display`, `input`, `cleaner`, `popup_blocker`, `drivers`, `system`) |
+| `--window [page]` | Open the main window (`home`, `performance`, `gpu`, `cooling`, `game_mode`, `battery_display`, `auto_theme`, `input`, `cleaner`, `security`, `popup_blocker`, `drivers`, `system`) |
 | `--self-test` | Run read-only diagnostics across WMI, Direct2D, i18n, and memory without modifying settings |
 | `--takeover-oem` / `--restore-oem` | Take over or restore OEM PC Manager / OSD services |
 | `--install [opts]` / `--uninstall [opts]` | Run installer or uninstaller actions |
@@ -107,11 +121,11 @@ Built as a single standalone native binary without .NET, Electron, or WebView2 r
 Requirements: Windows 10/11 x64 and Rust toolchain (`2021` edition).
 
 ```powershell
-# Run unit tests
-cargo test
+# Run unit tests (default features include ui-winui and auto-theme-p5)
+cargo test --locked
 
 # Build standalone release binary (target\release\MagicDeck.exe)
-cargo build --release
+cargo build --locked --release
 ```
 
 ---
@@ -133,6 +147,8 @@ MagicDeck builds upon and gratefully acknowledges the following open-source repo
 - **[H-Super](https://github.com/gregsuper/H-Super)** (`GPL-3.0-only`) — core pure-Rust Win32 / Direct2D architecture, HONOR/HUAWEI ACPI WMI & HID implementations, Direct2D capsule OSD, fan curves, display controls, localization tables, and self-installer workflows.
 - **[art14-helper](https://github.com/hrach-gevorgyan/art14-helper)** by `hrach-gevorgyan` (`GPL-3.0`) — pioneering HONOR MagicBook ACPI-WMI / Goodix HID research and open-source utility concept.
 - **[G-Helper](https://github.com/seerge/g-helper)** by `seerge` (`GPL-3.0`) — lightweight single-binary OEM control center philosophy, charge protection presets, and tray ergonomics.
-- **Rust Ecosystem Crates**: `windows`, `windows-sys`, `windows-reactor`, `serde`, `serde_json`, `chrono`, and `embed-resource`.
+- **[SolarSwitch](https://github.com/Eureka-o/SolarSwitch)** by `Eureka-o` (`MIT`, commit `0485897df21e01a13334a5274c844890be425dee`) — solar sunrise/sunset calculation, Personalize provider, and light/dark cursor scheme switching; see `src/features/auto_theme/SOLARSWITCH-LICENSE.txt`.
+- **[Mem Reduct](https://github.com/henrypp/memreduct)** by `Henry++` (`GPL-3.0`) — architectural reference for the 8-region Windows NT kernel memory cleanup pipeline, independently implemented in Rust.
+- **Rust Ecosystem Crates**: `windows`, `windows-sys`, `windows-reactor`, `semver`, `serde`, `serde_json`, `chrono`, and `embed-resource`.
 
 MagicDeck is licensed under the **GNU General Public License v3.0 only (`GPL-3.0-only`)**. See [LICENSE](LICENSE) for full terms, [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for third-party notices, and [SIGNING.md](SIGNING.md) for our Code Signing Policy.

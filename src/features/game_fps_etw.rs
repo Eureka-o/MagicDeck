@@ -337,6 +337,26 @@ fn stop_existing_session_by_name() {
     }
 }
 
+unsafe fn is_dxgi_present_test(
+    header_flags: u16,
+    user_data: *const core::ffi::c_void,
+    user_data_len: u16,
+) -> bool {
+    if user_data.is_null() {
+        return false;
+    }
+    // Flags is a u32 immediately after the SwapChain pointer: +8 on 64-bit (0x0040), +4 on 32-bit (0x0020).
+    let flags_offset = if (header_flags & 0x0040) != 0 && user_data_len >= 12 {
+        8
+    } else if (header_flags & 0x0020) != 0 && user_data_len >= 8 {
+        4
+    } else {
+        return false;
+    };
+    let flags_ptr = (user_data as *const u8).add(flags_offset) as *const u32;
+    (std::ptr::read_unaligned(flags_ptr) & DXGI_PRESENT_TEST_FLAG) != 0
+}
+
 unsafe extern "system" fn event_record_callback(record: *mut EVENT_RECORD) {
     if record.is_null() {
         return;
@@ -354,13 +374,8 @@ unsafe extern "system" fn event_record_callback(record: *mut EVENT_RECORD) {
     let provider = hdr.ProviderId;
     let source = if provider == DXGI_PROVIDER {
         if id == DXGI_PRESENT_START {
-            // On 64-bit DXGI Present_Start, Flags is a u32 immediately after the 8-byte SwapChain pointer.
-            if (hdr.Flags & 0x0040) != 0 && rec.UserDataLength >= 12 && !rec.UserData.is_null() {
-                let flags_ptr = (rec.UserData as *const u8).add(8) as *const u32;
-                let flags = std::ptr::read_unaligned(flags_ptr);
-                if (flags & DXGI_PRESENT_TEST_FLAG) != 0 {
-                    return;
-                }
+            if is_dxgi_present_test(hdr.Flags, rec.UserData, rec.UserDataLength) {
+                return;
             }
             PresentSource::Api
         } else if id == DXGI_PRESENT_MPO_START {
@@ -501,10 +516,10 @@ pub fn start(pid: u32) -> Result<(), EtwStatus> {
     }
 
     let th_val = trace_handle.Value;
+    // Set RUNNING before spawn so a fast thread exit cannot be overwritten by a late store.
     RUNNING.store(true, Ordering::SeqCst);
-    set_status(EtwStatus::Running(pid));
 
-    let worker = std::thread::Builder::new()
+    let worker = match std::thread::Builder::new()
         .name("md-game-fps-etw".into())
         .spawn(move || {
             let handles = [PROCESSTRACE_HANDLE { Value: th_val }];
@@ -512,13 +527,35 @@ pub fn start(pid: u32) -> Result<(), EtwStatus> {
                 let _ = ProcessTrace(&handles, None, None);
             }
             RUNNING.store(false, Ordering::SeqCst);
-        })
-        .ok();
+        }) {
+        Ok(w) => w,
+        Err(e) => {
+            let mut stop_buf = TracePropsBuf::new(SESSION_NAME);
+            unsafe {
+                let _ = ControlTraceW(
+                    session,
+                    PCWSTR::null(),
+                    &mut stop_buf.props,
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+                let _ = CloseTrace(PROCESSTRACE_HANDLE { Value: th_val });
+            }
+            RUNNING.store(false, Ordering::SeqCst);
+            TARGET_PID.store(0, Ordering::SeqCst);
+            let st = EtwStatus::Error(format!("ETW consumer thread spawn failed: {e}"));
+            set_status(st.clone());
+            crate::maintenance::logger::warn(&format!(
+                "Game FPS ETW consumer thread spawn failed: {e}"
+            ));
+            return Err(st);
+        }
+    };
 
+    set_status(EtwStatus::Running(pid));
     *cap_guard = Some(CaptureHandle {
         session_handle: session.Value,
         trace_handle: th_val,
-        worker,
+        worker: Some(worker),
     });
     crate::maintenance::logger::info(&format!("Game FPS ETW session started for PID {pid}"));
     Ok(())
@@ -590,5 +627,20 @@ mod tests {
         let stale = ring.snapshot(now + 2000);
         assert!(stale.fps.is_none());
         assert!(stale.low_1pct_fps.is_none());
+    }
+
+    #[test]
+    fn detects_dxgi_present_test_for_32_and_64_bit_headers() {
+        let mut buf64 = [0u8; 12];
+        buf64[8..12].copy_from_slice(&DXGI_PRESENT_TEST_FLAG.to_le_bytes());
+        assert!(unsafe { is_dxgi_present_test(0x0040, buf64.as_ptr().cast(), 12) });
+        assert!(!unsafe { is_dxgi_present_test(0x0040, buf64.as_ptr().cast(), 11) });
+
+        let mut buf32 = [0u8; 8];
+        buf32[4..8].copy_from_slice(&DXGI_PRESENT_TEST_FLAG.to_le_bytes());
+        assert!(unsafe { is_dxgi_present_test(0x0020, buf32.as_ptr().cast(), 8) });
+        assert!(!unsafe { is_dxgi_present_test(0x0020, buf32.as_ptr().cast(), 7) });
+        buf32[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!unsafe { is_dxgi_present_test(0x0020, buf32.as_ptr().cast(), 8) });
     }
 }

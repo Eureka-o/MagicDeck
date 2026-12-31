@@ -10,6 +10,7 @@ use crate::features::cleaner::{
     self, CleanItemReport, DiskCleanExecuteCmd, DiskCleanExecuteResult, DiskCleanScanReport,
     DriveSpaceInfo,
 };
+use crate::i18n::t;
 use crate::native::{registry, win32};
 use serde::{Deserialize, Serialize};
 
@@ -1311,12 +1312,35 @@ impl CleanerState {
         }
 
         if tree_rows.is_empty() {
-            tree_rows.push(
+            let can_show_all = self.results_only && has_scanned && !is_locked;
+            let message = if can_show_all {
+                t("No items match the filter. Show all to see scan details.")
+            } else if self.results_only {
+                t("No results to show.")
+            } else {
+                t("No cleanup items.")
+            };
+            let mut empty_rows: Vec<View> = vec![
                 TextBlock::new()
-                    .text("本次扫描没有可执行的项目。点击“显示全部”查看各项状态。")
-                    .margin(Thickness::uniform(14.0))
+                    .text(message)
                     .text_wrapping(TextWrapping::Wrap)
                     .foreground(c.secondary)
+                    .into(),
+            ];
+            if can_show_all {
+                empty_rows.push(
+                    Button::new()
+                        .content(t("Show all"))
+                        .horizontal_alignment(HorizontalAlignment::Left)
+                        .on_click(ctx.message(MainMsg::Cleaner(CleanerMsg::ToggleResults)))
+                        .into(),
+                );
+            }
+            tree_rows.push(
+                StackPanel::new()
+                    .margin(Thickness::uniform(14.0))
+                    .spacing(8.0)
+                    .children(empty_rows)
                     .into(),
             );
         }

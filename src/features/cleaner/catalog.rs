@@ -214,6 +214,11 @@ pub fn preset_catalog_skeleton() -> DiskCleanScanReport {
     let sys_drive = std::env::var_os("SystemDrive")
         .map(|s| PathBuf::from(format!("{}\\", s.to_string_lossy().trim_end_matches('\\'))))
         .unwrap_or_else(|| PathBuf::from(r"C:\"));
+    preset_catalog_from_free_bytes(drive_free_bytes(&sys_drive))
+}
+
+/// Pure static catalog; no filesystem, environment or capability probes.
+pub(crate) fn preset_catalog_from_free_bytes(system_drive_free_bytes:u64) -> DiskCleanScanReport {
     let items = CATALOG_SPECS
         .iter()
         .chain(EXTRA_CACHE_SPECS)
@@ -243,7 +248,7 @@ pub fn preset_catalog_skeleton() -> DiskCleanScanReport {
     DiskCleanScanReport {
         items,
         recycle_bin: RecycleBinReport::default(),
-        system_drive_free_bytes: drive_free_bytes(&sys_drive),
+        system_drive_free_bytes,
         scan_ms: 0,
     }
 }

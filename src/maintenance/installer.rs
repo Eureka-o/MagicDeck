@@ -1,12 +1,263 @@
 use crate::features::charge_limit;
 use crate::maintenance::autostart;
 use crate::native::registry;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
+    REG_VALUE_TYPE,
+};
+use windows_sys::Win32::System::Services::{
+    SERVICE_AUTO_START, SERVICE_DEMAND_START, SERVICE_DISABLED,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MagicDeck";
 const MACHINE_REG_KEY: &str = r"SOFTWARE\MagicDeck";
+const OEM_TAKEOVER_KEY: &str = "Setup.OemTakeoverV2";
+const OEM_TAKEOVER_VERSION: u32 = 2;
+const LEGACY_DISABLED_SERVICES_KEY: &str = "Setup.DisabledOemServices";
+// Separate from settings, import/export and the old NSIS uninstall key. A new key
+// directly under HKLM\SOFTWARE inherits the machine's administrator write ACL.
+const RECOVERY_KEY: &str = r"SOFTWARE\MagicDeck.OemRecovery";
+const RUN_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+const WOW_RUN_SUBKEY: &str = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
+const MAX_SNAPSHOT_BYTES: usize = 1_048_576;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SavedOemTask {
+    path: String,
+    executable: String,
+    arguments: String,
+    working_dir: String,
+    user: String,
+    group: String,
+    logon: i32,
+    run_level: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SavedRunValue {
+    root: String, // "HKLM" | "HKCU"
+    subkey: String,
+    name: String,
+    reg_type: u32, // REG_SZ (1) | REG_EXPAND_SZ (2)
+    value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SavedOemService {
+    name: String,
+    image_path: String,
+    orig_start_type: u32,
+    had_failure_actions: bool,
+    // Explicit null is a confirmed absence. Missing fields are incomplete.
+    #[serde(deserialize_with = "Option::deserialize")]
+    failure_actions_hex: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    failure_actions_flag: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct OemTakeoverRecord {
+    version: u32,
+    user_sid: Option<String>,
+    tasks: Vec<SavedOemTask>,
+    run_values: Vec<SavedRunValue>,
+    services: Vec<SavedOemService>,
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(test)]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    let s = hex.trim();
+    if s.len() % 2 != 0 {
+        return Err(format!("invalid hex length: {}", s.len()));
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let raw = s.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        let hi = hex_nibble(raw[i]).ok_or_else(|| format!("invalid hex byte at index {i}"))?;
+        let lo =
+            hex_nibble(raw[i + 1]).ok_or_else(|| format!("invalid hex byte at index {}", i + 1))?;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Ok(out)
+}
+
+fn merge_takeover_record(
+    existing: &mut OemTakeoverRecord,
+    new_tasks: Vec<SavedOemTask>,
+    new_runs: Vec<SavedRunValue>,
+    new_services: Vec<SavedOemService>,
+) {
+    existing.version = OEM_TAKEOVER_VERSION;
+    for t in new_tasks {
+        if !existing
+            .tasks
+            .iter()
+            .any(|x| x.path.eq_ignore_ascii_case(&t.path))
+        {
+            existing.tasks.push(t);
+        }
+    }
+    for rv in new_runs {
+        if !existing.run_values.iter().any(|x| {
+            x.root.eq_ignore_ascii_case(&rv.root)
+                && x.subkey.eq_ignore_ascii_case(&rv.subkey)
+                && x.name.eq_ignore_ascii_case(&rv.name)
+        }) {
+            existing.run_values.push(rv);
+        }
+    }
+    for svc in new_services {
+        if !existing
+            .services
+            .iter()
+            .any(|x| x.name.eq_ignore_ascii_case(&svc.name))
+        {
+            existing.services.push(svc);
+        }
+    }
+}
+
+fn current_sid() -> Result<String, String> {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        Security::{GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err("无法确认 OEM 恢复记录所属的用户".into());
+    }
+    let mut buf = [0usize; 64];
+    let mut len = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buf) as u32,
+            &mut len,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    if ok == 0 || (len as usize) < std::mem::size_of::<TOKEN_USER>() {
+        return Err("无法读取 OEM 恢复记录所属的用户 SID".into());
+    }
+    // TokenUser returns the SID in the same aligned buffer.
+    let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    let bytes = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize) };
+    Ok(bytes_to_hex(bytes))
+}
+
+fn validate_record(rec: &OemTakeoverRecord, paths: &OemPaths, sid: &str) -> Result<(), String> {
+    if rec.version != OEM_TAKEOVER_VERSION {
+        return Err(format!("不支持的 OEM 恢复记录版本 {}", rec.version));
+    }
+    let has_user_values = rec.run_values.iter().any(|v| v.root == "HKCU");
+    if rec.user_sid.as_deref() != has_user_values.then_some(sid) {
+        return Err("OEM 启动项属于其他用户或缺少用户标识，请使用原接管账户恢复".into());
+    }
+    let mut names = HashSet::new();
+    for service in &rec.services {
+        if !service.valid(paths) || !names.insert(service.name.to_ascii_lowercase()) {
+            return Err(format!("无效或重复的 OEM 服务快照：{}", service.name));
+        }
+    }
+    for task in &rec.tasks {
+        if !task.valid(paths) || !names.insert(task.path.to_ascii_lowercase()) {
+            return Err(format!("无效或重复的 OEM 任务快照：{}", task.path));
+        }
+    }
+    for run in &rec.run_values {
+        let key = format!("{}\\{}\\{}", run.root, run.subkey, run.name).to_ascii_lowercase();
+        if !run.valid(paths) || !names.insert(key.clone()) {
+            return Err(format!("无效或重复的 OEM 启动项快照：{key}"));
+        }
+    }
+    Ok(())
+}
+
+fn decode_record(raw: &str, paths: &OemPaths, sid: &str) -> Result<OemTakeoverRecord, String> {
+    let rec = serde_json::from_str(raw).map_err(|e| format!("无法解析 OEM 恢复记录：{e}"))?;
+    validate_record(&rec, paths, sid)?;
+    Ok(rec)
+}
+
+fn load_takeover_record() -> Result<Option<OemTakeoverRecord>, String> {
+    let raw = read_snapshot_string(HKEY_LOCAL_MACHINE, RECOVERY_KEY, OEM_TAKEOVER_KEY)?;
+    raw.map(|s| decode_record(&s, OemPaths::system(), &current_sid()?))
+        .transpose()
+}
+
+// Neither the old service list nor HKCU V2 proves that an administrator
+// captured the data. Never promote, apply or delete either as a fallback.
+fn check_legacy_records(
+    mut read: impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Result<(), String> {
+    for key in [OEM_TAKEOVER_KEY, LEGACY_DISABLED_SERVICES_KEY] {
+        if read(key)?.is_some() {
+            return Err(format!(
+                "发现旧版 HKCU\\Software\\MagicDeck\\{key}，无法验证来源，已保留原记录。请由管理员核对并恢复原厂设置后再处理旧记录。"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_no_legacy_records() -> Result<(), String> {
+    check_legacy_records(|name| {
+        read_snapshot_string(HKEY_CURRENT_USER, registry::H_SUPER_KEY, name)
+    })
+}
+
+fn save_takeover_record(rec: &OemTakeoverRecord) -> Result<(), String> {
+    validate_record(rec, OemPaths::system(), &current_sid()?)?;
+    let json = serde_json::to_string(rec)
+        .map_err(|e| format!("Failed to serialize {OEM_TAKEOVER_KEY}: {e}"))?;
+    if (json.encode_utf16().count() + 1) * 2 > MAX_SNAPSHOT_BYTES {
+        return Err("OEM 恢复记录过大，已取消接管".into());
+    }
+    registry::set_string(
+        HKEY_LOCAL_MACHINE,
+        RECOVERY_KEY,
+        OEM_TAKEOVER_KEY,
+        Some(&json),
+    )?;
+    if load_takeover_record()?.as_ref() != Some(rec) {
+        return Err("无法核实已写入的 OEM 恢复记录，已取消接管".into());
+    }
+    Ok(())
+}
 
 pub fn install_dir() -> PathBuf {
     if let Some(loc) = registry::read_hklm_string(MACHINE_REG_KEY, "InstallLocation") {
@@ -160,17 +411,50 @@ fn snapshot_processes() -> Vec<(u32, String)> {
     out
 }
 
-fn kill_other_installed_instances() {
-    let dir_lower = install_dir().to_string_lossy().to_ascii_lowercase();
+fn signal_quit_events() {
+    crate::native::win32::signal_show_event("Local\\MagicDeckUiQuit");
+    crate::native::win32::signal_show_event("Local\\MagicDeckTrayQuit");
+    crate::native::win32::signal_show_event("Local\\MagicDeckQuit");
+}
+
+fn other_installed_pids() -> Vec<u32> {
+    let mut dir_lower = install_dir().to_string_lossy().to_ascii_lowercase();
+    if !dir_lower.ends_with('\\') {
+        dir_lower.push('\\');
+    }
     let my_pid = std::process::id();
-    let pids: Vec<u32> = snapshot_processes()
+    snapshot_processes()
         .into_iter()
         .filter(|(pid, name)| *pid != my_pid && name == "magicdeck.exe")
         .filter(|(pid, _)| process_image_path_lower(*pid).starts_with(&dir_lower))
         .map(|(pid, _)| pid)
-        .collect();
+        .collect()
+}
+
+fn kill_other_installed_instances() {
+    let pids = other_installed_pids();
     if !pids.is_empty() {
         let _ = terminate_pids_and_wait(&pids, 1000);
+    }
+}
+
+fn stop_running_instances(max_wait_ms: u64) {
+    signal_quit_events();
+    let step_ms = 100u64;
+    let max_steps = (max_wait_ms + step_ms - 1) / step_ms;
+    for _ in 0..max_steps {
+        if other_installed_pids().is_empty() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(step_ms));
+    }
+    let remaining = other_installed_pids();
+    if !remaining.is_empty() {
+        install_log(&format!(
+            "Graceful quit timed out after {max_wait_ms}ms, terminating installed MagicDeck.exe PIDs: {remaining:?}"
+        ));
+        let _ = terminate_pids_and_wait(&remaining, 1000);
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
 
@@ -193,19 +477,7 @@ pub fn install_local(
 
     // Stop any running installed copy gracefully first (so tray icon & mutex release cleanly)
     if !is_installed_copy() {
-        crate::native::win32::signal_show_event("Local\\MagicDeckUiQuit");
-        crate::native::win32::signal_show_event("Local\\MagicDeckQuit");
-        for _ in 0..10 {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            if !is_installed_running() {
-                break;
-            }
-        }
-        if is_installed_running() {
-            install_log("Graceful quit timed out, terminating installed MagicDeck.exe");
-            kill_other_installed_instances();
-            std::thread::sleep(std::time::Duration::from_millis(350));
-        }
+        stop_running_instances(4000);
     }
 
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create Program Files dir: {e}"))?;
@@ -215,10 +487,12 @@ pub fn install_local(
         // us write the fresh MagicDeck.exe with zero sharing violations (os error 32).
         let old = dir.join("MagicDeck.exe.old");
         let _ = std::fs::remove_file(&old);
+        let mut renamed_old = false;
         if dst.exists() {
             if let Err(e) = std::fs::rename(&dst, &old) {
                 install_log(&format!("Rename old exe skipped ({e}), will overwrite directly"));
             } else {
+                renamed_old = true;
                 install_log("Renamed previous exe to MagicDeck.exe.old");
             }
         }
@@ -235,13 +509,18 @@ pub fn install_local(
                     if attempt == 1 {
                         kill_other_installed_instances();
                         let _ = std::fs::remove_file(&old);
-                        let _ = std::fs::rename(&dst, &old);
+                        if std::fs::rename(&dst, &old).is_ok() {
+                            renamed_old = true;
+                        }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
             }
         }
         if let Some(e) = last_err {
+            if renamed_old && !dst.exists() && old.exists() {
+                let _ = std::fs::rename(&old, &dst);
+            }
             install_log(&format!("Copy failed: {e}"));
             return Err(format!("Failed to copy exe: {e}"));
         }
@@ -270,8 +549,11 @@ pub fn install_local(
     create_start_menu_shortcut(&dst);
     create_desktop_shortcut(&dst);
     if disable_oem {
-        let _ = crate::features::pc_manager_compat::set_mode("full");
-        set_osd_server_enabled(false);
+        // Use the same guarded, verified path as a manual takeover. A failed
+        // takeover must not prevent the newly installed UI from launching.
+        if let Err(e) = take_over_oem_osd() {
+            install_log(&format!("OEM takeover error during install: {e}"));
+        }
     } else {
         install_log("Keeping OEM PC Manager / OSD services enabled (compatibility mode)");
         if crate::features::pc_manager_compat::read_mode() == "full" {
@@ -329,20 +611,25 @@ pub fn take_over_oem_osd() -> Result<(), String> {
     apply_oem_takeover(false)
 }
 
-pub(crate) fn apply_oem_takeover(at_startup: bool) -> Result<(), String> {
+fn oem_control_guard() -> Result<crate::native::win32::SingleInstanceGuard, String> {
     if !crate::native::win32::is_elevated() {
-        return Err("需要管理员权限才能停用并接管官方 OSD 与管家服务。".to_string());
+        return Err("需要管理员权限才能更改官方 OSD 与管家服务。".into());
     }
-    let _guard = crate::native::win32::SingleInstanceGuard::acquire(r"Local\MagicDeck.OemControl")
-        .ok_or("正在更改官方服务，请稍后再试")?;
+    // The recovery record is machine-wide, including across logon sessions.
+    crate::native::win32::SingleInstanceGuard::acquire(r"Global\MagicDeck.OemControl")
+        .ok_or_else(|| "正在更改官方服务，请稍后再试".into())
+}
+
+pub(crate) fn apply_oem_takeover(at_startup: bool) -> Result<(), String> {
+    let _guard = oem_control_guard()?;
+    if at_startup && crate::features::pc_manager_compat::read_mode() != "full" {
+        return Err("兼容模式已更改，取消自动接管".into());
+    }
     if at_startup {
-        if crate::features::pc_manager_compat::read_mode() != "full" {
-            return Err("兼容模式已更改，取消自动接管".into());
-        }
+        take_over_components(true)?;
     } else {
-        crate::features::pc_manager_compat::set_mode("full")?;
+        set_osd_server_enabled(false)?;
     }
-    set_osd_server_enabled(false);
     let status = crate::features::pc_manager_compat::oem_status();
     if !status.observed || status.conflicts() || status.update_active() {
         return Err(status.summary().into());
@@ -351,213 +638,344 @@ pub(crate) fn apply_oem_takeover(at_startup: bool) -> Result<(), String> {
 }
 
 pub fn restore_oem_osd() -> Result<(), String> {
-    if !crate::native::win32::is_elevated() {
-        return Err("需要管理员权限才能恢复官方 OSD 与管家服务。".to_string());
-    }
-    let _guard = crate::native::win32::SingleInstanceGuard::acquire(r"Local\MagicDeck.OemControl")
-        .ok_or("正在更改官方服务，请稍后再试")?;
-    crate::features::pc_manager_compat::set_mode("auto")?;
-    set_osd_server_enabled(true);
-    Ok(())
+    let _guard = oem_control_guard()?;
+    set_osd_server_enabled(true).map_err(|e| {
+        install_log(&format!("OEM restore stopped: {e}"));
+        e
+    })
 }
 
-fn matches_oem_service_policy(name: &str, display_name: &str, path: &str) -> bool {
-    let lower_name = name.to_ascii_lowercase();
-    if matches!(
-        lower_name.as_str(),
-        "magicdeck" | "hns" | "guardservice"
-    ) || lower_name.contains("hisuite")
-    {
-        return false;
-    }
-    const KNOWN: &[&str] = &[
-        "osdserver",
-        "osdservice",
-        "mbamainservice",
-        "matebookservice",
-        "hnbasicservice",
-        "hnservicemonitor",
-        "hwpccoreservice",
-        "hwdeviceservice",
-        "honordeviceservice",
-        "pcmanagerupdateservice",
-        "basicservice",
-        "hnrsmservice",
-        "hnlcdenhancement",
-        "huntercampservice",
-        "hnupdateservice",
-        "honorpcmanagerservice",
-        "huaweipcmanagerservice",
-        "pcmanagerservice",
-    ];
-    if KNOWN.iter().any(|k| k.eq_ignore_ascii_case(&lower_name)) {
-        return true;
-    }
-    let name_prefixes = [
-        "huawei", "honor", "hwosd", "mbamain", "matebook", "pcmanager", "osdserver",
-        "osdservice", "hnbasic", "hnservice", "huntercamp", "hnrsm", "hnlcd", "hnupdate",
-    ];
-    if name_prefixes.iter().any(|p| lower_name.starts_with(p)) {
-        return true;
-    }
-    let lower_disp = display_name.to_ascii_lowercase();
-    let disp_prefixes = [
-        "huawei", "honor", "matebook", "magicbook", "pc manager", "osd ",
-    ];
-    if disp_prefixes.iter().any(|p| lower_disp.starts_with(p)) {
-        return true;
-    }
-    matches_oem_path_token(path)
+const OEM_SERVICES: &[&str] = &[
+    "osdserver",
+    "osdservice",
+    "mbamainservice",
+    "matebookservice",
+    "hnbasicservice",
+    "hnservicemonitor",
+    "hwpccoreservice",
+    "hwdeviceservice",
+    "honordeviceservice",
+    "pcmanagerupdateservice",
+    "basicservice",
+    "hnrsmservice",
+    "hnlcdenhancement",
+    "huntercampservice",
+    "hnupdateservice",
+    "honorpcmanagerservice",
+    "huaweipcmanagerservice",
+    "pcmanagerservice",
+    "huawei osdmainservice",
+];
+
+const OEM_EXECUTABLES: &[&str] = &[
+    "osd_daemon.exe",
+    "osdservice.exe",
+    "startosdserver.exe",
+    "osdserver.exe",
+    "pcmanagermainservice.exe",
+    "mbaprocesswatcher.exe",
+    "mbamainservice.exe",
+    "matebookservice.exe",
+    "hnservicemonitor.exe",
+    "huntercampservice.exe",
+    "hnbasicservice.exe",
+    "hnrsmservice.exe",
+    "hnlcdenhancement.exe",
+    "hnupdateservice.exe",
+    "hncheckupdateui.exe",
+    "hnupdateclient.exe",
+    "pcmanager.exe",
+    "hwosd.exe",
+    "huaweipcmanager.exe",
+    "honorpcmanager.exe",
+    "hicenter.exe",
+    "hwpccoreservice.exe",
+    "osdmainservice.exe",
+    "hwdeviceservice.exe",
+    "honordeviceservice.exe",
+    "pcmanagerupdateservice.exe",
+    "basicservice.exe",
+    "honorpcmanagerservice.exe",
+    "huaweipcmanagerservice.exe",
+    "pcmanagerservice.exe",
+];
+
+struct OemPaths {
+    program_files: String,
+    program_files_x86: String,
+    system_dir: String,
 }
 
-fn matches_oem_path_token(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("magicdeck") || lower.contains("hisuite") || lower.contains("guardservice") {
-        return false;
+impl OemPaths {
+    fn system() -> &'static Self {
+        use std::sync::OnceLock;
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{
+            FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_System, SHGetKnownFolderPath,
+            KF_FLAG_DEFAULT,
+        };
+        fn folder(id: &windows::core::GUID) -> String {
+            let Ok(path) = (unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }) else {
+                return String::new();
+            };
+            let s = unsafe { path.to_string() }.unwrap_or_default();
+            unsafe { CoTaskMemFree(Some(path.0 as *const _)) };
+            s.to_ascii_lowercase()
+        }
+        static PATHS: OnceLock<OemPaths> = OnceLock::new();
+        PATHS.get_or_init(|| OemPaths {
+            program_files: folder(&FOLDERID_ProgramFiles),
+            program_files_x86: folder(&FOLDERID_ProgramFilesX86),
+            system_dir: folder(&FOLDERID_System),
+        })
     }
-    const PATH_TOKENS: &[&str] = &[
-        r"\huawei\pcmanager",
-        r"\honor\pcmanager",
-        r"\huawei\osd",
-        r"\honor\osd",
-        r"\honor\honorpcmanager",
-        r"\huawei\huaweipcmanager",
-        r"\honor\common",
-        r"\honor\basicservice",
-        r"\honor\huntercamp",
-        r"\honor\hnlcdenhancement",
-        r"\honor\hnrsmservice",
-        r"\honor\hnupdateservice",
-        r"\honor\magicanimation",
-        r"\honor\notifcontrolui",
-        r"\rpc\osd\",
-        "pcmanagermainservice.exe",
-        "mbaprocesswatcher.exe",
-        "hnupdateservice.exe",
-        "hncheckupdateui.exe",
-        "hnupdateclient.exe",
-        "hnservicemonitor.exe",
-        "huntercampservice.exe",
-        "osd_daemon.exe",
-        "osdservice.exe",
-        "startosdserver.exe",
-    ];
-    PATH_TOKENS.iter().any(|tok| lower.contains(tok))
+
+    // Check the executable itself. An OEM token in an argument, a sibling
+    // directory or a task display name conveys no authority.
+    fn image(&self, path: &str, expand: bool) -> bool {
+        let path = path.to_ascii_lowercase();
+        let Some((dir, exe)) = path.rsplit_once('\\') else {
+            return false;
+        };
+        if !OEM_EXECUTABLES.contains(&exe) {
+            return false;
+        }
+        if !self.system_dir.is_empty() && dir == format!(r"{}\rpc\osd", self.system_dir) {
+            return matches!(
+                exe,
+                "osdserver.exe"
+                    | "osdservice.exe"
+                    | "osd_daemon.exe"
+                    | "startosdserver.exe"
+                    | "osdmainservice.exe"
+                    | "hwosd.exe"
+            );
+        }
+        let roots = [
+            &*self.program_files,
+            &*self.program_files_x86,
+            "%programfiles%",
+            "%programfiles(x86)%",
+        ];
+        roots.iter().any(|&root| {
+            if root.is_empty() || (!expand && root.starts_with('%')) {
+                return false;
+            }
+            let Some(relative) = dir.strip_prefix(root).and_then(|s| s.strip_prefix('\\')) else {
+                return false;
+            };
+            let mut parts = relative.split('\\');
+            matches!(parts.next(), Some("honor" | "huawei"))
+                && matches!(
+                    parts.next(),
+                    Some(
+                        "pcmanager"
+                            | "honorpcmanager"
+                            | "huaweipcmanager"
+                            | "osd"
+                            | "common"
+                            | "basicservice"
+                            | "huntercamp"
+                            | "hnlcdenhancement"
+                            | "hnrsmservice"
+                            | "hnupdateservice"
+                            | "magicanimation"
+                            | "notifcontrolui"
+                    )
+                )
+                && parts.all(|p| {
+                    !p.is_empty()
+                        && !p.ends_with([' ', '.'])
+                        && p.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._- ".contains(&b))
+                })
+        })
+    }
+
+    fn command(&self, raw: &str, expand: bool) -> bool {
+        if raw.chars().any(char::is_control) {
+            return false;
+        }
+        let cmd = raw.trim();
+        let exe = if let Some(rest) = cmd.strip_prefix('"') {
+            let Some((exe, tail)) = rest.split_once('"') else {
+                return false;
+            };
+            if !tail.is_empty() && !tail.starts_with(' ') {
+                return false;
+            }
+            exe
+        } else {
+            cmd.split(' ').next().unwrap_or_default()
+        };
+        self.image(exe, expand)
+    }
 }
 
-fn matches_oem_process(exe_name: &str, full_path: &str) -> bool {
-    let lower_name = exe_name.trim().to_ascii_lowercase();
-    if matches!(
-        lower_name.as_str(),
-        "magicdeck.exe" | "hsuper.exe" | "h-super.exe" | "guardservice.exe"
-    ) {
-        return false;
-    }
-    const KNOWN_PROCS: &[&str] = &[
-        "osd_daemon.exe",
-        "osdservice.exe",
-        "startosdserver.exe",
-        "osdserver.exe",
-        "pcmanagermainservice.exe",
-        "mbaprocesswatcher.exe",
-        "mbamainservice.exe",
-        "matebookservice.exe",
-        "hnservicemonitor.exe",
-        "huntercampservice.exe",
-        "hnbasicservice.exe",
-        "hnrsmservice.exe",
-        "hnlcdenhancement.exe",
-        "hnupdateservice.exe",
-        "hncheckupdateui.exe",
-        "hnupdateclient.exe",
-        "pcmanager.exe",
-        "hwosd.exe",
-        "huaweipcmanager.exe",
-        "honorpcmanager.exe",
-        "hicenter.exe",
-        "hwpccoreservice.exe",
-    ];
-    if KNOWN_PROCS.iter().any(|&p| p == lower_name) {
-        return true;
-    }
-    !full_path.is_empty() && matches_oem_path_token(full_path)
-}
-
-fn matches_oem_task(task_path: &str, task_name: &str, action_cmd: &str) -> bool {
-    let lower_name = task_name.to_ascii_lowercase();
-    if lower_name.starts_with("magicdeck")
-        || lower_name.starts_with("guardservice")
-        || lower_name.contains("hisuite")
-    {
-        return false;
-    }
-    let lower_path = task_path.to_ascii_lowercase();
-    const TASK_TOKENS: &[&str] = &[
-        "pcmanager",
-        "huntercamp",
-        "hnupdate",
-        "updateservice",
-        "osdserver",
-        "osdservice",
-        "startosdserver",
-    ];
-    if TASK_TOKENS
+fn known_oem_entry(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let stem = name.strip_suffix(".exe").unwrap_or(&name);
+    OEM_EXECUTABLES
         .iter()
-        .any(|tok| lower_name.contains(tok) || lower_path.contains(tok))
-        || lower_name.starts_with("osd")
-        || lower_path.contains(r"\osd\")
-        || lower_path.contains(r"\honor\osd")
-        || lower_path.contains(r"\huawei\osd")
-    {
-        return true;
-    }
-    !action_cmd.is_empty() && matches_oem_path_token(action_cmd)
+        .any(|exe| exe.strip_suffix(".exe") == Some(stem))
+        || matches!(
+            stem,
+            "hnupdatecheck"
+                | "hnupdate"
+                | "pcmanagerupdate"
+                | "huntercamp"
+                | "huawei pc manager"
+                | "honor pc manager"
+                | "huawei osdmainservice"
+        )
 }
 
-fn disable_oem_scheduled_tasks_com() -> Vec<String> {
-    use windows::core::{Interface, BSTR, VARIANT};
-    use windows::Win32::Foundation::VARIANT_BOOL;
-    use windows::Win32::System::TaskScheduler::{IExecAction, ITaskFolder};
+impl SavedRunValue {
+    fn valid(&self, paths: &OemPaths) -> bool {
+        matches!(
+            (self.root.as_str(), self.subkey.as_str()),
+            ("HKLM", RUN_SUBKEY | WOW_RUN_SUBKEY) | ("HKCU", RUN_SUBKEY)
+        ) && known_oem_entry(&self.name)
+            && matches!(REG_VALUE_TYPE(self.reg_type), REG_SZ | REG_EXPAND_SZ)
+            && paths.command(&self.value, self.reg_type == REG_EXPAND_SZ.0)
+    }
+}
 
-    fn walk_folder(folder: &ITaskFolder, disabled: &mut Vec<String>) {
+impl SavedOemService {
+    fn valid(&self, paths: &OemPaths) -> bool {
+        OEM_SERVICES.contains(&self.name.to_ascii_lowercase().as_str())
+            && paths.command(&self.image_path, true)
+            && matches!(
+                self.orig_start_type,
+                SERVICE_AUTO_START | SERVICE_DEMAND_START
+            )
+            && matches!(self.failure_actions_flag, None | Some(0 | 1))
+            && match (
+                self.had_failure_actions,
+                self.failure_actions_hex.as_deref(),
+            ) {
+                (false, None) => true,
+                (true, Some(hex)) => {
+                    !hex.is_empty()
+                        && hex.len() % 2 == 0
+                        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                }
+                _ => false,
+            }
+    }
+}
+
+impl SavedOemTask {
+    fn valid(&self, paths: &OemPaths) -> bool {
+        let Some((folder, name)) = self.path.rsplit_once('\\') else {
+            return false;
+        };
+        matches!(
+            folder.to_ascii_lowercase().as_str(),
+            "" | r"\honor"
+                | r"\huawei"
+                | r"\honor\pcmanager"
+                | r"\huawei\pcmanager"
+                | r"\honor\osd"
+                | r"\huawei\osd"
+                | r"\osd"
+        ) && known_oem_entry(name)
+            && paths.image(&self.executable, true)
+            && matches!(self.run_level, 0 | 1)
+            && (0..=6).contains(&self.logon)
+            && !(self.user.is_empty() && self.group.is_empty())
+            && [&self.arguments, &self.working_dir, &self.user, &self.group]
+                .iter()
+                .all(|s| !s.contains('\0'))
+    }
+
+    fn verify_live(&self, live: &Self) -> Result<(), String> {
+        if self != live {
+            return Err("任务的路径、操作或运行账户已更改，已保留当前设置".into());
+        }
+        Ok(())
+    }
+}
+
+fn matches_oem_process(paths: &OemPaths, exe_name: &str, full_path: &str) -> bool {
+    full_path
+        .rsplit_once('\\')
+        .is_some_and(|(_, leaf)| leaf.eq_ignore_ascii_case(exe_name))
+        && paths.image(full_path, false)
+}
+
+fn task_identity(
+    task: &windows::Win32::System::TaskScheduler::IRegisteredTask,
+) -> Result<SavedOemTask, String> {
+    use windows::core::{Interface, BSTR};
+    use windows::Win32::System::TaskScheduler::IExecAction;
+
+    fn read(
+        task: &windows::Win32::System::TaskScheduler::IRegisteredTask,
+    ) -> windows::core::Result<Option<SavedOemTask>> {
+        unsafe {
+            let path = task.Path()?;
+            let def = task.Definition()?;
+            let actions = def.Actions()?;
+            let mut count = 0;
+            actions.Count(&mut count)?;
+            if count != 1 {
+                return Ok(None);
+            }
+            let exec = actions.get_Item(1)?.cast::<IExecAction>()?;
+            let (mut exe, mut args, mut dir) = (BSTR::new(), BSTR::new(), BSTR::new());
+            exec.Path(&mut exe)?;
+            exec.Arguments(&mut args)?;
+            exec.WorkingDirectory(&mut dir)?;
+            let principal = def.Principal()?;
+            let (mut user, mut group) = (BSTR::new(), BSTR::new());
+            let mut logon = windows::Win32::System::TaskScheduler::TASK_LOGON_TYPE::default();
+            let mut level = windows::Win32::System::TaskScheduler::TASK_RUNLEVEL_TYPE::default();
+            principal.UserId(&mut user)?;
+            principal.GroupId(&mut group)?;
+            principal.LogonType(&mut logon)?;
+            principal.RunLevel(&mut level)?;
+            Ok(Some(SavedOemTask {
+                path: path.to_string(),
+                executable: exe.to_string(),
+                arguments: args.to_string(),
+                working_dir: dir.to_string(),
+                user: user.to_string(),
+                group: group.to_string(),
+                logon: logon.0,
+                run_level: level.0,
+            }))
+        }
+    }
+
+    read(task)
+        .map_err(|e| format!("读取任务标识失败：{e}"))?
+        .filter(|t| t.valid(OemPaths::system()))
+        .ok_or_else(|| "任务路径或操作不属于受支持的 OEM 任务".into())
+}
+
+fn scan_enabled_oem_scheduled_tasks_com() -> Vec<SavedOemTask> {
+    use windows::core::{BSTR, VARIANT};
+    use windows::Win32::System::TaskScheduler::ITaskFolder;
+
+    fn walk_folder(folder: &ITaskFolder, matched: &mut Vec<SavedOemTask>) {
         if let Ok(tasks) = unsafe { folder.GetTasks(1) } {
             let count = unsafe { tasks.Count() }.unwrap_or(0);
             for idx in 1..=count {
                 let Ok(task) = (unsafe { tasks.get_Item(&VARIANT::from(idx)) }) else {
                     continue;
                 };
-                if unsafe { task.Enabled() }.ok().is_some_and(|b| !b.as_bool()) {
+                // Only record tasks confirmed enabled before disabling.
+                let enabled = match unsafe { task.Enabled() } {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                };
+                if !enabled.as_bool() {
                     continue;
                 }
-                let name = unsafe { task.Name() }.map(|b| b.to_string()).unwrap_or_default();
-                let path = unsafe { task.Path() }.map(|b| b.to_string()).unwrap_or_default();
-                let mut action_cmd = String::new();
-                if let Ok(def) = unsafe { task.Definition() } {
-                    if let Ok(actions) = unsafe { def.Actions() } {
-                        let mut acount = 0i32;
-                        if unsafe { actions.Count(&mut acount) }.is_ok() {
-                            for ai in 1..=acount {
-                                if let Ok(act) = unsafe { actions.get_Item(ai) } {
-                                    if let Ok(exec) = act.cast::<IExecAction>() {
-                                        let mut p = BSTR::new();
-                                        if unsafe { exec.Path(&mut p) }.is_ok() {
-                                            action_cmd.push(' ');
-                                            action_cmd.push_str(&p.to_string());
-                                        }
-                                        let mut a = BSTR::new();
-                                        if unsafe { exec.Arguments(&mut a) }.is_ok() {
-                                            action_cmd.push(' ');
-                                            action_cmd.push_str(&a.to_string());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if matches_oem_task(&path, &name, &action_cmd) {
-                    if unsafe { task.SetEnabled(VARIANT_BOOL::from(false)) }.is_ok() {
-                        disabled.push(path);
+                if unsafe { task.Name() }.is_ok_and(|n| known_oem_entry(&n.to_string())) {
+                    if let Ok(snapshot) = task_identity(&task) {
+                        matched.push(snapshot);
                     }
                 }
             }
@@ -566,42 +984,100 @@ fn disable_oem_scheduled_tasks_com() -> Vec<String> {
             let fcount = unsafe { subfolders.Count() }.unwrap_or(0);
             for idx in 1..=fcount {
                 if let Ok(sub) = unsafe { subfolders.get_Item(&VARIANT::from(idx)) } {
-                    walk_folder(&sub, disabled);
+                    walk_folder(&sub, matched);
                 }
             }
         }
     }
 
-    let mut disabled = Vec::new();
+    let mut matched = Vec::new();
     let _ = autostart::with_task_service(|service| {
         if let Ok(root) = unsafe { service.GetFolder(&BSTR::from(r"\")) } {
-            walk_folder(&root, &mut disabled);
+            walk_folder(&root, &mut matched);
         }
         Ok(())
     });
-    disabled
+    matched
 }
 
-fn kill_oem_processes_native() -> Vec<String> {
+fn set_task_enabled_by_path(
+    root: &windows::Win32::System::TaskScheduler::ITaskFolder,
+    saved: &SavedOemTask,
+    enabled: bool,
+) -> Result<(), String> {
+    use windows::core::BSTR;
+    use windows::Win32::Foundation::VARIANT_BOOL;
+
+    if !saved.valid(OemPaths::system()) {
+        return Err("无效的 OEM 任务路径或操作".into());
+    }
+    let normalized = saved.path.as_str();
+    let rel = normalized.trim_start_matches('\\');
+    let task = match unsafe { root.GetTask(&BSTR::from(rel)) } {
+        Ok(t) => t,
+        Err(e) => {
+            if let Some((parent, name)) = rel.rsplit_once('\\') {
+                let folder = unsafe { root.GetFolder(&BSTR::from(parent)) }
+                    .map_err(|fe| format!("GetFolder({parent}) failed: {fe} (GetTask: {e})"))?;
+                unsafe { folder.GetTask(&BSTR::from(name)) }
+                    .map_err(|te| format!("GetTask({name}) failed: {te}"))?
+            } else {
+                return Err(format!("GetTask({normalized}) failed: {e}"));
+            }
+        }
+    };
+    saved.verify_live(&task_identity(&task)?)?;
+    let state = || {
+        unsafe { task.Enabled() }
+            .map(|v| v.as_bool())
+            .map_err(|e| e.to_string())
+    };
+    if state()? != enabled {
+        unsafe { task.SetEnabled(VARIANT_BOOL::from(enabled)) }.map_err(|e| e.to_string())?;
+        if state()? != enabled {
+            return Err("未能确认 OEM 任务状态".into());
+        }
+    }
+    Ok(())
+}
+
+fn set_oem_tasks(tasks: &[SavedOemTask], enabled: bool) -> Vec<String> {
+    use windows::core::BSTR;
+
+    let mut failures = Vec::new();
+    if !tasks.is_empty() {
+        let res = autostart::with_task_service(|service| {
+            let root = unsafe { service.GetFolder(&BSTR::from(r"\")) }
+                .map_err(|e| format!("GetFolder(\\) failed: {e}"))?;
+            for task in tasks {
+                if let Err(e) = set_task_enabled_by_path(&root, task, enabled) {
+                    failures.push(format!("task {}: {e}", task.path));
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = res {
+            for task in tasks {
+                failures.push(format!("task {}: {e}", task.path));
+            }
+        }
+    }
+    failures
+}
+
+fn kill_oem_processes_native(service_pids: &HashSet<u32>) -> Vec<String> {
     let mut target_pids = Vec::new();
     let mut names = Vec::new();
     for (pid, name) in snapshot_processes() {
-        if pid <= 4 || pid == std::process::id() {
+        // An unreadable or pre-disabled service must not be stopped indirectly.
+        if pid <= 4 || pid == std::process::id() || service_pids.contains(&pid) {
             continue;
         }
-        let path = if name.contains("honor")
-            || name.contains("huawei")
-            || name.contains("hn")
-            || name.contains("osd")
-            || name.contains("mba")
-            || name.contains("pcmanager")
-            || name.contains("hunter")
-        {
-            process_image_path_lower(pid)
-        } else {
-            String::new()
-        };
-        if matches_oem_process(&name, &path) {
+        if !OEM_EXECUTABLES.contains(&name.as_str()) {
+            continue;
+        }
+        let path = process_image_path_lower(pid);
+        if matches_oem_process(OemPaths::system(), &name, &path) {
             target_pids.push(pid);
             names.push(format!("{name}({pid})"));
         }
@@ -612,81 +1088,218 @@ fn kill_oem_processes_native() -> Vec<String> {
     names
 }
 
-fn clean_oem_run_keys_native() {
-    use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
-        HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
-    };
+struct RegistryKey(HKEY);
 
-    const RUN_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
-    const WOW_RUN_SUBKEY: &str = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
-
-    for (root, subkey) in [
-        (HKEY_LOCAL_MACHINE, RUN_SUBKEY),
-        (HKEY_LOCAL_MACHINE, WOW_RUN_SUBKEY),
-        (HKEY_CURRENT_USER, RUN_SUBKEY),
-    ] {
-        let wide_sub = to_wide_null(subkey);
-        let mut hkey = HKEY::default();
-        if unsafe {
-            RegOpenKeyExW(
-                root,
-                PCWSTR(wide_sub.as_ptr()),
-                0,
-                KEY_READ | KEY_SET_VALUE,
-                &mut hkey,
-            )
+impl Drop for RegistryKey {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::Registry::RegCloseKey(self.0);
         }
-        .is_err()
-        {
-            continue;
-        }
-        let mut to_delete = Vec::new();
-        let mut index = 0u32;
-        loop {
-            let mut name_buf = [0u16; 256];
-            let mut name_len = name_buf.len() as u32;
-            let mut ty = 0u32;
-            let mut data = [0u8; 2048];
-            let mut data_len = data.len() as u32;
-            let res = unsafe {
-                RegEnumValueW(
-                    hkey,
-                    index,
-                    PWSTR(name_buf.as_mut_ptr()),
-                    &mut name_len,
-                    None,
-                    Some(&mut ty),
-                    Some(data.as_mut_ptr()),
-                    Some(&mut data_len),
-                )
-            };
-            if res.is_err() {
-                break;
-            }
-            let reg_ty = REG_VALUE_TYPE(ty);
-            if (reg_ty == REG_SZ || reg_ty == REG_EXPAND_SZ) && data_len >= 2 {
-                let u16_slice = unsafe {
-                    std::slice::from_raw_parts(data.as_ptr() as *const u16, (data_len as usize) / 2)
-                };
-                let end = u16_slice.iter().position(|&c| c == 0).unwrap_or(u16_slice.len());
-                let val_str = String::from_utf16_lossy(&u16_slice[..end]);
-                if matches_oem_path_token(&val_str) {
-                    let vname = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-                    to_delete.push(vname);
-                }
-            }
-            index += 1;
-        }
-        for vname in to_delete {
-            let wname = to_wide_null(&vname);
-            let _ = unsafe { RegDeleteValueW(hkey, PCWSTR(wname.as_ptr())) };
-        }
-        unsafe { let _ = RegCloseKey(hkey); }
     }
 }
 
+impl RegistryKey {
+    fn open(root: HKEY, subkey: &str, write: bool) -> Result<Option<Self>, String> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+        use windows::Win32::System::Registry::{RegOpenKeyExW, KEY_QUERY_VALUE, KEY_SET_VALUE};
+        let mut key = HKEY::default();
+        let sub = to_wide_null(subkey);
+        let access = if write {
+            KEY_QUERY_VALUE | KEY_SET_VALUE
+        } else {
+            KEY_QUERY_VALUE
+        };
+        let result = unsafe { RegOpenKeyExW(root, PCWSTR(sub.as_ptr()), 0, access, &mut key) };
+        if result == ERROR_FILE_NOT_FOUND {
+            Ok(None)
+        } else if result.is_err() {
+            Err(format!("RegOpenKeyExW({subkey}) failed: {result:?}"))
+        } else {
+            Ok(Some(Self(key)))
+        }
+    }
+
+    // Only a confirmed missing value means "absent". A failed second read,
+    // wrong type, truncated value or access denial must never mean that.
+    fn read(&self, name: &str) -> Result<Option<(u32, Vec<u8>)>, String> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+        use windows::Win32::System::Registry::RegQueryValueExW;
+
+        let wide = to_wide_null(name);
+        let mut ty = REG_VALUE_TYPE::default();
+        let mut len = 0;
+        let result = unsafe {
+            RegQueryValueExW(
+                self.0,
+                PCWSTR(wide.as_ptr()),
+                None,
+                Some(&mut ty),
+                None,
+                Some(&mut len),
+            )
+        };
+        if result == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if result.is_err() || len == 0 || len as usize > MAX_SNAPSHOT_BYTES {
+            return Err(format!("无法完整读取 {name}：{result:?}，长度 {len}"));
+        }
+        let mut bytes = vec![0; len as usize];
+        let original_type = ty;
+        let result = unsafe {
+            RegQueryValueExW(
+                self.0,
+                PCWSTR(wide.as_ptr()),
+                None,
+                Some(&mut ty),
+                Some(bytes.as_mut_ptr()),
+                Some(&mut len),
+            )
+        };
+        if result.is_err() || ty != original_type || len as usize != bytes.len() {
+            return Err(format!("读取 {name} 失败或内容已变更：{result:?}"));
+        }
+        Ok(Some((ty.0, bytes)))
+    }
+}
+
+fn decode_string(bytes: &[u8]) -> Result<String, String> {
+    let mut words: Vec<_> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    if bytes.len() % 2 != 0 || words.pop() != Some(0) || words.contains(&0) {
+        return Err("注册表字符串不完整或含有内嵌空字符".into());
+    }
+    String::from_utf16(&words).map_err(|e| e.to_string())
+}
+
+fn read_snapshot_string(root: HKEY, subkey: &str, name: &str) -> Result<Option<String>, String> {
+    let Some(key) = RegistryKey::open(root, subkey, false)? else {
+        return Ok(None);
+    };
+    key.read(name)?
+        .map(|(ty, bytes)| {
+            if ty != REG_SZ.0 {
+                return Err(format!("恢复记录 {name} 的注册表类型无效"));
+            }
+            decode_string(&bytes).map_err(|e| format!("{name}: {e}"))
+        })
+        .transpose()
+}
+
+fn scan_oem_run_keys_native() -> Vec<SavedRunValue> {
+    use windows::core::PWSTR;
+    use windows::Win32::System::Registry::RegEnumValueW;
+
+    let mut saved = Vec::new();
+    for (root_name, root, subkey) in [
+        ("HKLM", HKEY_LOCAL_MACHINE, RUN_SUBKEY),
+        ("HKLM", HKEY_LOCAL_MACHINE, WOW_RUN_SUBKEY),
+        ("HKCU", HKEY_CURRENT_USER, RUN_SUBKEY),
+    ] {
+        let Ok(Some(key)) = RegistryKey::open(root, subkey, false) else {
+            continue;
+        };
+        let mut buf = vec![0u16; 16_384];
+        for index in 0u32.. {
+            let mut len = buf.len() as u32;
+            let result = unsafe {
+                RegEnumValueW(
+                    key.0,
+                    index,
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if result.is_err() {
+                break;
+            }
+            let Ok(name) = String::from_utf16(&buf[..len as usize]) else {
+                continue;
+            };
+            if !known_oem_entry(&name) {
+                continue;
+            }
+            let Ok(Some((reg_type, bytes))) = key.read(&name) else {
+                continue;
+            };
+            let Ok(value) = decode_string(&bytes) else {
+                continue;
+            };
+            let run = SavedRunValue {
+                root: root_name.into(),
+                subkey: subkey.into(),
+                name,
+                reg_type,
+                value,
+            };
+            if run.valid(OemPaths::system()) {
+                saved.push(run);
+            }
+        }
+    }
+    saved
+}
+
+fn run_change_required(
+    saved: &(u32, Vec<u8>),
+    current: Option<&(u32, Vec<u8>)>,
+    restore: bool,
+) -> Result<bool, String> {
+    if current.is_some_and(|v| v != saved) {
+        return Err("启动项已更改，已保留当前设置".into());
+    }
+    Ok(current.is_some() != restore)
+}
+
+fn change_run_value(rv: &SavedRunValue, restore: bool) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegDeleteValueW, RegSetValueExW};
+
+    if !rv.valid(OemPaths::system()) {
+        return Err("无效的 OEM 启动项".into());
+    }
+    let root = match rv.root.as_str() {
+        "HKLM" => HKEY_LOCAL_MACHINE,
+        "HKCU" => HKEY_CURRENT_USER,
+        _ => return Err("无效的启动项根键".into()),
+    };
+    let key = RegistryKey::open(root, &rv.subkey, true)?.ok_or("Run 注册表项不存在")?;
+    let bytes: Vec<u8> = to_wide_null(&rv.value)
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let saved = (rv.reg_type, bytes);
+    let current = key.read(&rv.name)?;
+    if !run_change_required(&saved, current.as_ref(), restore)? {
+        return Ok(());
+    }
+    let name = to_wide_null(&rv.name);
+    let result = unsafe {
+        if restore {
+            RegSetValueExW(
+                key.0,
+                PCWSTR(name.as_ptr()),
+                0,
+                REG_VALUE_TYPE(rv.reg_type),
+                Some(&saved.1),
+            )
+        } else {
+            RegDeleteValueW(key.0, PCWSTR(name.as_ptr()))
+        }
+    };
+    if result.is_err() || key.read(&rv.name)? != restore.then_some(saved) {
+        return Err(format!("未能确认启动项状态：{result:?}"));
+    }
+    Ok(())
+}
 struct ScHandleGuard(windows_sys::Win32::System::Services::SC_HANDLE);
 impl Drop for ScHandleGuard {
     fn drop(&mut self) {
@@ -706,10 +1319,10 @@ fn query_service_config_info(
     unsafe {
         QueryServiceConfigW(hsvc, std::ptr::null_mut(), 0, &mut needed);
     }
-    if needed == 0 {
+    if (needed as usize) < std::mem::size_of::<QUERY_SERVICE_CONFIGW>() {
         return None;
     }
-    let mut buf = vec![0u8; needed as usize];
+    let mut buf = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
     let ok = unsafe {
         QueryServiceConfigW(
             hsvc,
@@ -722,47 +1335,104 @@ fn query_service_config_info(
         return None;
     }
     let cfg = unsafe { &*buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>() };
+    if cfg.dwServiceType & windows_sys::Win32::System::Services::SERVICE_WIN32 == 0 {
+        return None;
+    }
     Some((cfg.dwStartType, wider_to_string(cfg.lpBinaryPathName)))
 }
 
-fn disable_oem_services_native() -> (Vec<String>, Vec<String>, Vec<String>) {
+fn snapshot_service(
+    paths: &OemPaths,
+    name: &str,
+    start: u32,
+    image_path: &str,
+    previous: Option<&SavedOemService>,
+    mut read: impl FnMut(&str) -> Result<Option<(u32, Vec<u8>)>, String>,
+) -> Result<Option<SavedOemService>, String> {
+    if !OEM_SERVICES.contains(&name.to_ascii_lowercase().as_str())
+        || !paths.command(image_path, true)
+    {
+        return Ok(None);
+    }
+    let orig_start_type = match start {
+        SERVICE_AUTO_START | SERVICE_DEMAND_START => start,
+        SERVICE_DISABLED => match previous {
+            Some(saved) => saved.orig_start_type,
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let failure_actions_hex = match read("FailureActions")? {
+        Some((ty, bytes)) if ty == REG_BINARY.0 && !bytes.is_empty() => Some(bytes_to_hex(&bytes)),
+        Some(_) => return Err("无效的 FailureActions".into()),
+        None => None,
+    };
+    let failure_actions_flag = match read("FailureActionsOnNonCrashFailures")? {
+        Some((ty, bytes)) if ty == REG_DWORD.0 => {
+            let bytes = bytes
+                .try_into()
+                .map_err(|_| "无效的 FailureActionsOnNonCrashFailures")?;
+            Some(u32::from_le_bytes(bytes))
+        }
+        Some(_) => return Err("无效的 FailureActionsOnNonCrashFailures".into()),
+        None => None,
+    };
+    let saved = SavedOemService {
+        name: name.into(),
+        image_path: image_path.into(),
+        orig_start_type,
+        had_failure_actions: failure_actions_hex.is_some(),
+        failure_actions_hex,
+        failure_actions_flag,
+    };
+    if !saved.valid(paths) || previous.is_some_and(|old| old != &saved) {
+        return Err("服务配置与原快照不符，已保留当前设置".into());
+    }
+    Ok(Some(saved))
+}
+
+fn service_snapshot_from_registry(
+    name: &str,
+    start: u32,
+    image: &str,
+    previous: Option<&SavedOemService>,
+) -> Result<Option<SavedOemService>, String> {
+    let subkey = format!(r"SYSTEM\CurrentControlSet\Services\{name}");
+    let key = RegistryKey::open(HKEY_LOCAL_MACHINE, &subkey, false)?.ok_or("找不到服务注册表项")?;
+    if key.read("Start")? != Some((REG_DWORD.0, start.to_le_bytes().to_vec())) {
+        return Err("服务启动类型与注册表不一致".into());
+    }
+    snapshot_service(OemPaths::system(), name, start, image, previous, |value| {
+        key.read(value)
+    })
+}
+
+struct ServiceScan {
+    snapshots: Vec<SavedOemService>,
+    service_pids: HashSet<u32>,
+}
+
+fn capture_oem_services_snapshot(history: &[SavedOemService]) -> Result<ServiceScan, String> {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::Services::{
-        ChangeServiceConfig2W, ChangeServiceConfigW, ControlService, EnumServicesStatusExW,
-        OpenSCManagerW, OpenServiceW, QueryServiceStatus, ENUM_SERVICE_STATUS_PROCESSW,
-        SC_ENUM_PROCESS_INFO, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT,
-        SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ALL_ACCESS, SERVICE_CHANGE_CONFIG,
-        SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_STOP,
-        SERVICE_DISABLED, SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE, SERVICE_QUERY_CONFIG,
-        SERVICE_QUERY_STATUS, SERVICE_STATE_ALL, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
-        SERVICE_WIN32,
+        EnumServicesStatusExW, OpenSCManagerW, OpenServiceW, ENUM_SERVICE_STATUS_PROCESSW,
+        SC_ENUM_PROCESS_INFO, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
+        SERVICE_QUERY_CONFIG, SERVICE_STATE_ALL, SERVICE_WIN32,
     };
 
-    struct MatchedSvc {
-        name: String,
-        running_or_pending: bool,
-        start_type: u32,
-    }
-
-    let mut scm_raw = unsafe {
-        OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS)
+    let scm_raw = unsafe {
+        OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE,
+        )
     };
     if scm_raw.is_null() {
-        scm_raw = unsafe {
-            OpenSCManagerW(
-                std::ptr::null(),
-                std::ptr::null(),
-                SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE,
-            )
-        };
-    }
-    if scm_raw.is_null() {
-        let err = unsafe { GetLastError() };
-        install_log(&format!("OpenSCManagerW failed: err={err}"));
-        return (Vec::new(), Vec::new(), Vec::new());
+        return Err(format!("OpenSCManagerW failed: {}", unsafe {
+            GetLastError()
+        }));
     }
     let _scm = ScHandleGuard(scm_raw);
-
     let mut bytes_needed = 0u32;
     let mut services_returned = 0u32;
     let mut resume_handle = 0u32;
@@ -781,9 +1451,9 @@ fn disable_oem_services_native() -> (Vec<String>, Vec<String>, Vec<String>) {
         );
     }
     if bytes_needed == 0 {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return Err("无法确认当前服务列表，已取消接管".into());
     }
-    let mut buf = vec![0u8; bytes_needed as usize];
+    let mut buf = vec![0usize; (bytes_needed as usize).div_ceil(std::mem::size_of::<usize>())];
     resume_handle = 0;
     let ok = unsafe {
         EnumServicesStatusExW(
@@ -791,8 +1461,8 @@ fn disable_oem_services_native() -> (Vec<String>, Vec<String>, Vec<String>) {
             SC_ENUM_PROCESS_INFO,
             SERVICE_WIN32,
             SERVICE_STATE_ALL,
-            buf.as_mut_ptr(),
-            buf.len() as u32,
+            buf.as_mut_ptr().cast(),
+            bytes_needed,
             &mut bytes_needed,
             &mut services_returned,
             &mut resume_handle,
@@ -801,8 +1471,7 @@ fn disable_oem_services_native() -> (Vec<String>, Vec<String>, Vec<String>) {
     };
     if ok == 0 {
         let err = unsafe { GetLastError() };
-        install_log(&format!("EnumServicesStatusExW failed: err={err}"));
-        return (Vec::new(), Vec::new(), Vec::new());
+        return Err(format!("EnumServicesStatusExW failed: err={err}"));
     }
 
     let entries = unsafe {
@@ -812,268 +1481,291 @@ fn disable_oem_services_native() -> (Vec<String>, Vec<String>, Vec<String>) {
         )
     };
 
-    let mut matched = Vec::new();
+    let mut scan = ServiceScan {
+        snapshots: Vec::new(),
+        service_pids: HashSet::new(),
+    };
     for entry in entries {
+        scan.service_pids
+            .insert(entry.ServiceStatusProcess.dwProcessId);
         let name = wider_to_string(entry.lpServiceName);
-        let disp = wider_to_string(entry.lpDisplayName);
-        let pre_match = matches_oem_service_policy(&name, &disp, "");
-        let wname = to_wide_null(&name);
-        let desired = if pre_match {
-            SERVICE_ALL_ACCESS
-        } else {
-            SERVICE_QUERY_CONFIG
-        };
-        let mut hsvc = unsafe { OpenServiceW(scm_raw, wname.as_ptr(), desired) };
-        if hsvc.is_null() && pre_match {
-            hsvc = unsafe {
-                OpenServiceW(
-                    scm_raw,
-                    wname.as_ptr(),
-                    SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_STOP | SERVICE_QUERY_STATUS,
-                )
-            };
+        if !OEM_SERVICES.contains(&name.to_ascii_lowercase().as_str()) {
+            continue;
         }
+        let wname = to_wide_null(&name);
+        let hsvc = unsafe { OpenServiceW(scm_raw, wname.as_ptr(), SERVICE_QUERY_CONFIG) };
         if hsvc.is_null() {
-            if pre_match {
-                let err = unsafe { GetLastError() };
-                install_log(&format!("OpenServiceW failed for {name}: err={err}"));
-            }
+            install_log(&format!("Skipping unreadable service {name}"));
             continue;
         }
         let _svc = ScHandleGuard(hsvc);
-        let (start_type, bin_path) = query_service_config_info(hsvc).unwrap_or((u32::MAX, String::new()));
-        if matches_oem_service_policy(&name, &disp, &bin_path) {
-            matched.push(MatchedSvc {
-                name,
-                running_or_pending: entry.ServiceStatusProcess.dwCurrentState != SERVICE_STOPPED,
-                start_type,
-            });
-        }
-    }
-
-    // 1) Request clean stop on any running OEM service first, then force-kill OEM processes
-    // (including HnServiceMonitor.exe / HnUpdateService.exe) BEFORE setting Start=4.
-    for svc in &matched {
-        if !svc.running_or_pending {
+        let Some((start, image)) = query_service_config_info(hsvc) else {
+            install_log(&format!("Skipping unknown start type for {name}"));
+            continue;
+        };
+        // A disabled service can be verified against an old record during restore,
+        // but it must never be included in a new takeover pass.
+        if !matches!(start, SERVICE_AUTO_START | SERVICE_DEMAND_START) {
             continue;
         }
-        let wname = to_wide_null(&svc.name);
-        let hsvc = unsafe { OpenServiceW(scm_raw, wname.as_ptr(), SERVICE_STOP | SERVICE_QUERY_STATUS) };
-        if !hsvc.is_null() {
-            let _g = ScHandleGuard(hsvc);
-            let mut st = unsafe { std::mem::zeroed::<SERVICE_STATUS>() };
-            unsafe {
-                ControlService(hsvc, SERVICE_CONTROL_STOP, &mut st);
-            }
+        let previous = history.iter().find(|s| s.name.eq_ignore_ascii_case(&name));
+        match service_snapshot_from_registry(&name, start, &image, previous) {
+            Ok(Some(saved)) => scan.snapshots.push(saved),
+            Ok(None) => {}
+            Err(e) => install_log(&format!("Skipping service {name}: {e}")),
         }
     }
-    let mut killed = kill_oem_processes_native();
-    if matched.iter().any(|m| m.running_or_pending) {
+    Ok(scan)
+}
+
+fn change_service(saved: &SavedOemService, restore: bool) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE,
+    };
+    use windows_sys::Win32::System::Services::{
+        ChangeServiceConfigW, ControlService, OpenSCManagerW, OpenServiceW, StartServiceW,
+        SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG, SERVICE_CONTROL_STOP, SERVICE_NO_CHANGE,
+        SERVICE_QUERY_CONFIG, SERVICE_START, SERVICE_STATUS, SERVICE_STOP,
+    };
+
+    if !saved.valid(OemPaths::system()) {
+        return Err("无效的 OEM 服务快照".into());
+    }
+    let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+    if scm.is_null() {
+        return Err(format!("OpenSCManagerW err={}", unsafe { GetLastError() }));
+    }
+    let _scm = ScHandleGuard(scm);
+    let mut access = SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG;
+    if !restore {
+        access |= SERVICE_STOP;
+    } else if saved.orig_start_type == SERVICE_AUTO_START {
+        access |= SERVICE_START;
+    }
+    let name = to_wide_null(&saved.name);
+    let hsvc = unsafe { OpenServiceW(scm, name.as_ptr(), access) };
+    if hsvc.is_null() {
+        return Err(format!("OpenServiceW err={}", unsafe { GetLastError() }));
+    }
+    let _svc = ScHandleGuard(hsvc);
+    let (start, image) = query_service_config_info(hsvc).ok_or("无法核实服务标识")?;
+    if service_snapshot_from_registry(&saved.name, start, &image, Some(saved))?.is_none() {
+        return Err("服务标识或启动类型已更改".into());
+    }
+
+    // Disable through SCM before requesting a stop. Never clear, synthesize
+    // or replay FailureActions, and never force a denied SCM write via HKLM.
+    let target = if restore {
+        saved.orig_start_type
+    } else {
+        SERVICE_DISABLED
+    };
+    if start != target {
+        let ok = unsafe {
+            ChangeServiceConfigW(
+                hsvc,
+                SERVICE_NO_CHANGE,
+                target,
+                SERVICE_NO_CHANGE,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!("ChangeServiceConfigW err={}", unsafe {
+                GetLastError()
+            }));
+        }
+        let (now, image) = query_service_config_info(hsvc).ok_or("无法确认服务启动类型")?;
+        if now != target
+            || service_snapshot_from_registry(&saved.name, now, &image, Some(saved))?.is_none()
+        {
+            return Err("无法确认服务修改结果".into());
+        }
+    }
+    if !restore {
+        let mut status = unsafe { std::mem::zeroed::<SERVICE_STATUS>() };
+        if unsafe { ControlService(hsvc, SERVICE_CONTROL_STOP, &mut status) } == 0 {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_SERVICE_NOT_ACTIVE {
+                return Err(format!("ControlService err={err}"));
+            }
+        }
+    } else if target == SERVICE_AUTO_START
+        && unsafe { StartServiceW(hsvc, 0, std::ptr::null()) } == 0
+    {
+        let err = unsafe { GetLastError() };
+        if err != ERROR_SERVICE_ALREADY_RUNNING {
+            return Err(format!("StartServiceW err={err}"));
+        }
+    }
+    Ok(())
+}
+
+fn restore_record(
+    record: &OemTakeoverRecord,
+    tasks: impl FnOnce(&[SavedOemTask]) -> Vec<String>,
+    mut run: impl FnMut(&SavedRunValue) -> Result<(), String>,
+    mut service: impl FnMut(&SavedOemService) -> Result<(), String>,
+    clear: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut failures = tasks(&record.tasks);
+    for rv in &record.run_values {
+        if let Err(e) = run(rv) {
+            failures.push(format!("run {}\\{}\\{}: {e}", rv.root, rv.subkey, rv.name));
+        }
+    }
+    for svc in &record.services {
+        if let Err(e) = service(svc) {
+            failures.push(format!("service {}: {e}", svc.name));
+        }
+    }
+    // Idempotent retries use exactly the original record. Even a successful
+    // subset must never replace the only complete backup.
+    if !failures.is_empty() {
+        return Err(format!(
+            "部分 OEM 组件恢复失败，已保留完整记录：{}",
+            failures.join("；")
+        ));
+    }
+    clear()
+}
+
+// All callers hold the machine-wide control guard through the operation.
+fn set_osd_server_enabled(enabled: bool) -> Result<(), String> {
+    if !enabled {
+        return take_over_components(false);
+    }
+    // Prevent a delayed startup pass from undoing a manual restore or retry.
+    if crate::features::pc_manager_compat::read_mode() == "full" {
+        crate::features::pc_manager_compat::set_mode("auto")?;
+    }
+    let Some(record) = load_takeover_record()? else {
+        return ensure_no_legacy_records();
+    };
+    restore_record(
+        &record,
+        |tasks| set_oem_tasks(tasks, true),
+        |rv| change_run_value(rv, true),
+        |svc| change_service(svc, true),
+        || {
+            ensure_no_legacy_records()?;
+            if load_takeover_record()?.as_ref() != Some(&record) {
+                return Err("OEM 恢复记录已变更，已暂停清理".into());
+            }
+            registry::set_string(HKEY_LOCAL_MACHINE, RECOVERY_KEY, OEM_TAKEOVER_KEY, None)?;
+            if load_takeover_record()?.is_some() {
+                return Err("未能清除已恢复的 OEM 记录".into());
+            }
+            Ok(())
+        },
+    )?;
+    install_log("Restored OEM OSD & PC Manager components");
+    Ok(())
+}
+
+fn persist_before_takeover(
+    record: &OemTakeoverRecord,
+    tasks: &[SavedOemTask],
+    runs: &[SavedRunValue],
+    services: &[SavedOemService],
+    save: impl FnOnce(&OemTakeoverRecord) -> Result<(), String>,
+) -> Result<(), String> {
+    // A rediscovered name is not permission to remove a different value or
+    // disable a replacement task using the first installation's snapshot.
+    for task in tasks {
+        if !record.tasks.contains(task) {
+            return Err(format!("任务 {} 的标识已更改，已取消接管", task.path));
+        }
+    }
+    for rv in runs {
+        if !record.run_values.contains(rv) {
+            return Err(format!("启动项 {} 的内容已更改，已取消接管", rv.name));
+        }
+    }
+    for svc in services {
+        if !record.services.contains(svc) {
+            return Err(format!("服务 {} 缺少完整快照，已取消接管", svc.name));
+        }
+    }
+    if !tasks.is_empty() || !runs.is_empty() || !services.is_empty() {
+        save(record)?;
+    }
+    Ok(())
+}
+
+fn take_over_components(at_startup: bool) -> Result<(), String> {
+    use crate::features::pc_manager_compat::{read_mode, set_mode};
+    let mode = read_mode();
+    ensure_no_legacy_records()?;
+    let mut record = load_takeover_record()?.unwrap_or_default();
+    let tasks = scan_enabled_oem_scheduled_tasks_com();
+    let runs = scan_oem_run_keys_native();
+    let scan = capture_oem_services_snapshot(&record.services)?;
+    merge_takeover_record(
+        &mut record,
+        tasks.clone(),
+        runs.clone(),
+        scan.snapshots.clone(),
+    );
+    if record.run_values.iter().any(|rv| rv.root == "HKCU") {
+        record.user_sid = Some(current_sid()?);
+    }
+    if (at_startup && mode != "full") || read_mode() != mode {
+        return Err("兼容模式已更改，取消接管".into());
+    }
+    persist_before_takeover(
+        &record,
+        &tasks,
+        &runs,
+        &scan.snapshots,
+        save_takeover_record,
+    )?;
+    if read_mode() != mode {
+        return Err("兼容模式已更改，取消接管".into());
+    }
+    if !at_startup {
+        set_mode("full")?;
+    }
+
+    let mut failures = set_oem_tasks(&tasks, false);
+    for svc in &scan.snapshots {
+        if let Err(e) = change_service(svc, false) {
+            failures.push(format!("service {}: {e}", svc.name));
+        }
+    }
+    for rv in &runs {
+        if let Err(e) = change_run_value(rv, false) {
+            failures.push(format!("run {}: {e}", rv.name));
+        }
+    }
+    let mut killed = kill_oem_processes_native(&scan.service_pids);
+    if !scan.snapshots.is_empty() {
         std::thread::sleep(std::time::Duration::from_millis(120));
-        killed.extend(kill_oem_processes_native());
+        killed.extend(kill_oem_processes_native(&scan.service_pids));
     }
     killed.sort();
     killed.dedup();
-
-    // 2) Re-verify stopped, apply SERVICE_DISABLED + clear failure actions via SCM and HKLM,
-    // and verify the final post-state instead of assuming success.
-    let mut disabled = Vec::new();
-    let mut diagnostics = Vec::new();
-    for svc in &matched {
-        let wname = to_wide_null(&svc.name);
-        let mut hsvc = unsafe { OpenServiceW(scm_raw, wname.as_ptr(), SERVICE_ALL_ACCESS) };
-        if hsvc.is_null() {
-            hsvc = unsafe {
-                OpenServiceW(
-                    scm_raw,
-                    wname.as_ptr(),
-                    SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_STOP | SERVICE_QUERY_STATUS,
-                )
-            };
-        }
-        if hsvc.is_null() {
-            let err = unsafe { GetLastError() };
-            diagnostics.push(format!("{}: OpenServiceW err={err}", svc.name));
-            continue;
-        }
-        let _g = ScHandleGuard(hsvc);
-
-        let mut st = unsafe { std::mem::zeroed::<SERVICE_STATUS>() };
-        if unsafe { QueryServiceStatus(hsvc, &mut st) } != 0 && st.dwCurrentState != SERVICE_STOPPED
-        {
-            unsafe {
-                ControlService(hsvc, SERVICE_CONTROL_STOP, &mut st);
-            }
-        }
-
-        let reg_subkey = format!(r"SYSTEM\CurrentControlSet\Services\{}", svc.name);
-        let had_failure_actions = registry::has_hklm_value(&reg_subkey, "FailureActions");
-        let had_failure_flag =
-            registry::has_hklm_value(&reg_subkey, "FailureActionsOnNonCrashFailures");
-        let had_failure_props = had_failure_actions || had_failure_flag;
-
-        let mut scm_err = None;
-        if svc.start_type != SERVICE_DISABLED || svc.running_or_pending {
-            let ok = unsafe {
-                ChangeServiceConfigW(
-                    hsvc,
-                    SERVICE_NO_CHANGE,
-                    SERVICE_DISABLED,
-                    SERVICE_NO_CHANGE,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                )
-            };
-            if ok == 0 {
-                scm_err = Some(unsafe { GetLastError() });
-            }
-        }
-
-        if had_failure_props || svc.start_type != SERVICE_DISABLED {
-            let mut fa = SERVICE_FAILURE_ACTIONSW {
-                dwResetPeriod: 0,
-                lpRebootMsg: std::ptr::null_mut(),
-                lpCommand: std::ptr::null_mut(),
-                cActions: 0,
-                lpsaActions: std::ptr::null_mut(),
-            };
-            unsafe {
-                ChangeServiceConfig2W(
-                    hsvc,
-                    SERVICE_CONFIG_FAILURE_ACTIONS,
-                    (&raw mut fa).cast(),
-                );
-            }
-            let mut flag_zero: u32 = 0;
-            unsafe {
-                ChangeServiceConfig2W(
-                    hsvc,
-                    SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
-                    (&raw mut flag_zero).cast(),
-                );
-            }
-        }
-
-        let mut reg_err = None;
-        if registry::read_hklm_dword(&reg_subkey, "Start") != Some(4) {
-            if let Err(e) = registry::write_hklm_dword(&reg_subkey, "Start", 4) {
-                reg_err = Some(e);
-            }
-        }
-        if had_failure_actions {
-            let _ = registry::delete_hklm_value(&reg_subkey, "FailureActions");
-        }
-        if had_failure_flag {
-            let _ = registry::delete_hklm_value(&reg_subkey, "FailureActionsOnNonCrashFailures");
-        }
-
-        let post_scm = query_service_config_info(hsvc).map(|(s, _)| s);
-        let post_reg = registry::read_hklm_dword(&reg_subkey, "Start");
-        if post_scm == Some(SERVICE_DISABLED) && post_reg == Some(4) {
-            disabled.push(svc.name.clone());
-        } else {
-            diagnostics.push(format!(
-                "{}: post_scm={post_scm:?}, post_reg={post_reg:?}, scm_err={scm_err:?}, reg_err={reg_err:?}",
-                svc.name
-            ));
-        }
+    if !killed.is_empty() {
+        install_log(&format!("Killed OEM processes: {}", killed.join(";")));
     }
-
-    (disabled, killed, diagnostics)
-}
-
-fn set_osd_server_enabled(enabled: bool) {
-    use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::System::Services::{
-        ChangeServiceConfigW, OpenSCManagerW, OpenServiceW, StartServiceW, SC_MANAGER_ALL_ACCESS,
-        SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG, SERVICE_NO_CHANGE, SERVICE_START,
-    };
-
-    if enabled {
-        let saved = registry::read_hkcu_string(registry::H_SUPER_KEY, "Setup.DisabledOemServices")
-            .unwrap_or_else(|| {
-                "OSDServer;MBAMainService;HunterCampService;Huawei OSDMainService;OSDService"
-                    .to_string()
-            });
-        let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS) };
-        if !scm.is_null() {
-            let _scm = ScHandleGuard(scm);
-            for svc in saved.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-                let wname = to_wide_null(svc);
-                let hsvc = unsafe {
-                    OpenServiceW(scm, wname.as_ptr(), SERVICE_CHANGE_CONFIG | SERVICE_START)
-                };
-                if hsvc.is_null() {
-                    let err = unsafe { GetLastError() };
-                    install_log(&format!("Restore OpenServiceW failed for {svc}: err={err}"));
-                    continue;
-                }
-                let _g = ScHandleGuard(hsvc);
-                unsafe {
-                    ChangeServiceConfigW(
-                        hsvc,
-                        SERVICE_NO_CHANGE,
-                        SERVICE_AUTO_START,
-                        SERVICE_NO_CHANGE,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                    );
-                    StartServiceW(hsvc, 0, std::ptr::null());
-                }
-            }
-        }
-        let _ =
-            registry::write_hkcu_string(registry::H_SUPER_KEY, "Setup.DisabledOemServices", None);
-        install_log("Restored OEM OSD & PC Manager services");
-        return;
-    }
-
-    let tasks = disable_oem_scheduled_tasks_com();
-    let (disabled, killed, diagnostics) = disable_oem_services_native();
-    clean_oem_run_keys_native();
-    let extra_killed = kill_oem_processes_native();
-
-    if !disabled.is_empty() {
-        let svcs = disabled.join(";");
-        let _ = registry::write_hkcu_string(
-            registry::H_SUPER_KEY,
-            "Setup.DisabledOemServices",
-            Some(&svcs),
-        );
-        install_log(&format!("Disabled OEM services: {svcs}"));
-    }
-    if !diagnostics.is_empty() {
-        install_log(&format!(
-            "OEM service disable incomplete (external lock or policy): {}",
-            diagnostics.join(" | ")
-        ));
-    }
-    if !tasks.is_empty() {
-        install_log(&format!("Disabled OEM tasks: {}", tasks.join(";")));
-    }
-    let mut all_killed = killed;
-    all_killed.extend(extra_killed);
-    all_killed.sort();
-    all_killed.dedup();
-    if !all_killed.is_empty() {
-        install_log(&format!("Killed OEM processes: {}", all_killed.join(";")));
+    if !failures.is_empty() {
+        let msg = format!("部分 OEM 组件接管失败：{}", failures.join("；"));
+        install_log(&msg);
+        return Err(msg);
     }
     install_log("Finished OEM takeover attempt");
+    Ok(())
 }
 
 fn is_installed_running() -> bool {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
     use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
     let name: Vec<u16> = "Local\\MagicDeckSingleInstance"
         .encode_utf16()
@@ -1089,6 +1781,7 @@ fn is_installed_running() -> bool {
                 let _ = CloseHandle(h);
                 true
             }
+            Err(e) => e.code() == ERROR_ACCESS_DENIED.into(),
             _ => false,
         }
     }
@@ -1152,13 +1845,43 @@ pub fn open_installed_main_window() {
     }
 }
 
+pub(crate) const EXIT_OEM_RESTORE_REQUIRED: u32 = 202;
+
+pub(crate) fn elevated_uninstall_result(code: u32) -> Result<(), String> {
+    match code {
+        0 => Ok(()),
+        EXIT_OEM_RESTORE_REQUIRED => Err(
+            "卸载已中止。未能确认官方组件已恢复，设置与恢复记录已保留。请检查安装日志并使用原接管账户重试。".into(),
+        ),
+        _ => Err(format!("卸载失败（退出码 {code}）")),
+    }
+}
+
 pub fn uninstall_local(keep_settings: bool, reset_charge_limit: bool) -> Result<(), String> {
-    crate::native::win32::signal_show_event("Local\\MagicDeckQuit");
+    let _guard = oem_control_guard()?;
+    uninstall_after_restore(|| set_osd_server_enabled(true), || {
+        uninstall_restored(keep_settings, reset_charge_limit)
+    })
+    .map_err(|e| {
+        install_log(&format!("Uninstall stopped: {e}"));
+        e
+    })
+}
+
+fn uninstall_after_restore(
+    restore: impl FnOnce() -> Result<(), String>,
+    cleanup: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    restore().map_err(|e| format!("卸载已中止，请先恢复官方组件。{e}"))?;
+    cleanup()
+}
+
+fn uninstall_restored(keep_settings: bool, reset_charge_limit: bool) -> Result<(), String> {
+    stop_running_instances(4000);
     if reset_charge_limit {
         let _ = charge_limit::apply_preset("Off");
     }
     let _ = autostart::set_enabled(false);
-    set_osd_server_enabled(true);
     remove_start_menu_shortcut();
     remove_desktop_shortcut();
     remove_uninstall_entry();
@@ -1179,15 +1902,20 @@ pub fn uninstall_local(keep_settings: bool, reset_charge_limit: bool) -> Result<
     }
 
     let dir = install_dir();
+    let mut dir_with_sep = dir.to_string_lossy().into_owned();
+    if !dir_with_sep.ends_with('\\') {
+        dir_with_sep.push('\\');
+    }
     let esc = |p: &PathBuf| p.to_string_lossy().replace('\'', "''");
     let dir_ps = esc(&dir);
+    let dir_prefix_ps = dir_with_sep.replace('\'', "''");
     let local_ps = esc(&local_dir);
     let temp_ps = esc(&temp_drivers);
 
     let mut script = format!(
-        "$dir='{dir_ps}';$local='{local_ps}';$tmp='{temp_ps}';\
+        "$dir='{dir_ps}';$dirPrefix='{dir_prefix_ps}';$local='{local_ps}';$tmp='{temp_ps}';\
          for($i=0;$i -lt 120;$i++){{\
-           $p=Get-Process -Name 'MagicDeck' -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -and $_.Path.StartsWith($dir,[StringComparison]::OrdinalIgnoreCase) }};\
+           $p=Get-Process -Name 'MagicDeck' -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -and $_.Path.StartsWith($dirPrefix,[StringComparison]::OrdinalIgnoreCase) }};\
            if(-not $p){{break}};\
            Start-Sleep -Milliseconds 500\
          }};\
@@ -1288,12 +2016,12 @@ fn create_start_menu_shortcut(exe: &PathBuf) {
         &mui_val,
         None,
     );
-    let lnk = shortcut_path().to_string_lossy().to_string();
-    let target = exe.to_string_lossy().to_string();
+    let lnk = shortcut_path().to_string_lossy().replace('\'', "''");
+    let target = exe.to_string_lossy().replace('\'', "''");
     let ps = format!(
         "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}');$s.TargetPath='{target}';$s.Save()"
     );
-    let _ = std::process::Command::new("powershell")
+    let _ = std::process::Command::new(crate::native::win32::system32_powershell())
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
         .creation_flags(CREATE_NO_WINDOW)
         .status();
@@ -1345,66 +2073,531 @@ fn remove_start_menu_shortcut() {
 mod tests {
     use super::*;
 
+    fn paths() -> OemPaths {
+        OemPaths {
+            program_files: r"c:\program files".into(),
+            program_files_x86: r"c:\program files (x86)".into(),
+            system_dir: r"c:\windows\system32".into(),
+        }
+    }
+
+    fn fixture() -> OemTakeoverRecord {
+        OemTakeoverRecord {
+            version: OEM_TAKEOVER_VERSION,
+            user_sid: None,
+            tasks: vec![SavedOemTask {
+                path: r"\HONOR\HnUpdateCheck".into(),
+                executable: r"C:\Program Files\HONOR\HnUpdateService\HnUpdateClient.exe".into(),
+                arguments: "--check".into(),
+                working_dir: String::new(),
+                user: "SYSTEM".into(),
+                group: String::new(),
+                logon: 5,
+                run_level: 1,
+            }],
+            run_values: vec![SavedRunValue {
+                root: "HKLM".into(),
+                subkey: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run".into(),
+                name: "HonorPCManager".into(),
+                reg_type: 2,
+                value: r"%ProgramFiles%\HONOR\PCManager\PCManager.exe".into(),
+            }],
+            services: vec![SavedOemService {
+                name: "OSDServer".into(),
+                image_path: r"C:\Windows\system32\RPC\OSD\osdservice.exe".into(),
+                orig_start_type: 2,
+                had_failure_actions: true,
+                failure_actions_hex: Some("8051010000000000".into()),
+                failure_actions_flag: Some(1),
+            }],
+        }
+    }
+
+    #[test]
+    fn service_snapshot_requires_complete_data_or_verified_history() {
+        let paths = paths();
+        let old = fixture().services.remove(0);
+        let capture = |start, previous: Option<&SavedOemService>| {
+            snapshot_service(
+                &paths,
+                &old.name,
+                start,
+                &old.image_path,
+                previous,
+                |name| match name {
+                    "FailureActions" => Ok(Some((
+                        REG_BINARY.0,
+                        hex_to_bytes(old.failure_actions_hex.as_ref().unwrap()).unwrap(),
+                    ))),
+                    "FailureActionsOnNonCrashFailures" => {
+                        Ok(Some((REG_DWORD.0, 1u32.to_le_bytes().to_vec())))
+                    }
+                    _ => panic!("unexpected read"),
+                },
+            )
+        };
+        assert_eq!(capture(u32::MAX, None).unwrap(), None);
+        assert_eq!(capture(SERVICE_DISABLED, None).unwrap(), None);
+        assert_eq!(
+            capture(SERVICE_AUTO_START, None).unwrap().as_ref(),
+            Some(&old)
+        );
+        assert_eq!(
+            capture(SERVICE_DISABLED, Some(&old)).unwrap().as_ref(),
+            Some(&old)
+        );
+        assert!(capture(SERVICE_DEMAND_START, Some(&old)).is_err());
+        let mut stale = old.clone();
+        stale.image_path = r"C:\Windows\System32\RPC\OSD\osdserver.exe".into();
+        assert!(capture(SERVICE_DISABLED, Some(&stale)).is_err());
+        for failed in ["FailureActions", "FailureActionsOnNonCrashFailures"] {
+            let result = snapshot_service(&paths, &old.name, 2, &old.image_path, None, |name| {
+                if name == failed {
+                    Err("access denied".into())
+                } else {
+                    Ok(None)
+                }
+            });
+            assert!(result.is_err());
+        }
+        for bytes in [vec![], vec![1], 2u32.to_le_bytes().to_vec()] {
+            assert!(
+                snapshot_service(&paths, &old.name, 2, &old.image_path, None, |name| {
+                    if name == "FailureActions" {
+                        Ok(None)
+                    } else {
+                        Ok(Some((REG_DWORD.0, bytes.clone())))
+                    }
+                })
+                .is_err()
+            );
+        }
+    }
+
     #[test]
     fn oem_service_policy_protects_magicdeck_and_system_critical_services() {
-        assert!(!matches_oem_service_policy("MagicDeck", "MagicDeck", r"C:\Program Files\MagicDeck\MagicDeck.exe"));
-        assert!(!matches_oem_service_policy("hns", "Host Network Service", r"C:\Windows\System32\svchost.exe"));
-        assert!(!matches_oem_service_policy("GuardService", "HONOR Guard Service", ""));
-        assert!(!matches_oem_service_policy("HiSuiteService", "Huawei HiSuite", r"C:\Program Files\HiSuite\HiSuite.exe"));
-        assert!(!matches_oem_service_policy("Spooler", "Print Spooler", r"C:\Windows\System32\spoolsv.exe"));
+        let mut saved = fixture().services.remove(0);
+        for name in [
+            "MagicDeck",
+            "hns",
+            "GuardService",
+            "HiSuiteService",
+            "Spooler",
+            "HONOROther",
+            "OSDServer\0suffix",
+            r"OSDServer\Other",
+        ] {
+            saved.name = name.into();
+            assert!(!saved.valid(&paths()), "{name}");
+        }
+        saved.name = "OSDServer".into();
+        saved.image_path = r"C:\Windows\System32\svchost.exe".into();
+        assert!(!saved.valid(&paths()));
     }
 
     #[test]
     fn oem_service_policy_catches_safe_honor_and_huawei_pc_manager_services() {
-        for svc in [
-            "OSDServer",
-            "osdservice",
-            "MBAMainService",
-            "HwPCCoreService",
-            "HunterCampService",
-            "HonorPCManagerService",
-            "HnRSMService",
-            "HnUpdateService",
+        let mut saved = fixture().services.remove(0);
+        for (name, image) in [
+            ("OSDServer", r"C:\Windows\system32\RPC\OSD\osdservice.exe"),
+            (
+                "MBAMainService",
+                r#""C:\Program Files\HONOR\BasicService\PCManagerMainService.exe" -s"#,
+            ),
+            (
+                "HnUpdateService",
+                r#""C:\Program Files\HONOR\HnUpdateService\HnUpdateService.exe""#,
+            ),
+            (
+                "HwPCCoreService",
+                r#""C:\Program Files\Huawei\PCManager\HwPCCoreService.exe""#,
+            ),
         ] {
-            assert!(
-                matches_oem_service_policy(svc, svc, ""),
-                "Expected safe OEM service {svc} to be matched"
-            );
+            saved.name = name.into();
+            saved.image_path = image.into();
+            assert!(saved.valid(&paths()), "{name}");
         }
-        assert!(matches_oem_service_policy(
-            "CustomSvc",
-            "Custom",
-            r"C:\Windows\system32\RPC\OSD\osdservice.exe"
-        ));
-        assert!(matches_oem_service_policy(
-            "CustomSvc",
-            "Custom",
-            r"C:\Program Files\HONOR\BasicService\PCManagerMainService.exe"
-        ));
-        assert!(matches_oem_service_policy(
-            "CustomSvc",
-            "Custom",
-            r"C:\Program Files\Huawei\PCManager\helper.exe"
-        ));
     }
 
     #[test]
     fn oem_process_and_task_policies_protect_magicdeck_and_catch_oem() {
-        assert!(!matches_oem_process("MagicDeck.exe", r"C:\Program Files\MagicDeck\MagicDeck.exe"));
-        assert!(!matches_oem_process("GuardService.exe", r"C:\Program Files\HONOR\GuardService\GuardService.exe"));
-        assert!(matches_oem_process("HnUpdateService.exe", r"C:\Program Files\HONOR\HnUpdateService\HnUpdateService.exe"));
-        assert!(matches_oem_process("HnServiceMonitor.exe", ""));
-        assert!(matches_oem_process("osdservice.exe", ""));
-        assert!(matches_oem_process("helper.exe", r"C:\Program Files\HONOR\PCManager\helper.exe"));
-
-        assert!(!matches_oem_task(r"\", "MagicDeck", r"C:\Program Files\MagicDeck\MagicDeck.exe"));
-        assert!(matches_oem_task(r"\HONOR", "HnUpdateCheck", ""));
-        assert!(matches_oem_task(r"\", "CustomTask", r"C:\Program Files\HONOR\HnUpdateService\HnUpdateClient.exe"));
+        let roots = paths();
+        assert!(!matches_oem_process(
+            &roots,
+            "MagicDeck.exe",
+            r"C:\Program Files\MagicDeck\MagicDeck.exe"
+        ));
+        assert!(!matches_oem_process(
+            &roots,
+            "GuardService.exe",
+            r"C:\Program Files\HONOR\GuardService\GuardService.exe"
+        ));
+        assert!(matches_oem_process(
+            &roots,
+            "HnUpdateService.exe",
+            r"C:\Program Files\HONOR\HnUpdateService\HnUpdateService.exe"
+        ));
+        assert!(!matches_oem_process(&roots, "HnServiceMonitor.exe", ""));
+        assert!(!matches_oem_process(
+            &roots,
+            "osdservice.exe",
+            r"C:\Temp\osdservice.exe"
+        ));
+        assert!(!matches_oem_process(
+            &roots,
+            "helper.exe",
+            r"C:\Program Files\HONOR\PCManager\helper.exe"
+        ));
+        let mut task = fixture().tasks.remove(0);
+        assert!(task.valid(&paths()));
+        task.executable = r"C:\Windows\System32\cmd.exe".into();
+        assert!(!task.valid(&paths()));
+        let mut task = fixture().tasks.remove(0);
+        for path in [
+            r"\MagicDeck",
+            r"\Microsoft\HnUpdateCheck",
+            r"\HONOR\..\HnUpdateCheck",
+            r"\\HONOR\HnUpdateCheck",
+            "HnUpdateCheck",
+            r"\HONOR\OtherUpdateService",
+            "\\HONOR\\HnUpdateCheck\0",
+        ] {
+            task.path = path.into();
+            assert!(!task.valid(&paths()), "{path}");
+        }
     }
 
     #[test]
     fn install_paths_use_magicdeck_naming() {
         assert!(installed_exe().ends_with("MagicDeck.exe"));
         assert!(shortcut_path().ends_with("MagicDeck.lnk"));
+    }
+
+    #[test]
+    fn hex_roundtrip_and_validation() {
+        let sample = vec![0x00u8, 0x0f, 0x1a, 0x7f, 0x80, 0xde, 0xad, 0xbe, 0xef, 0xff];
+        let hex = bytes_to_hex(&sample);
+        assert_eq!(hex, "000f1a7f80deadbeefff");
+        assert_eq!(hex_to_bytes(&hex).unwrap(), sample);
+        assert_eq!(hex_to_bytes("  000F1A7F  ").unwrap(), vec![0x00, 0x0f, 0x1a, 0x7f]);
+        assert!(hex_to_bytes("").unwrap().is_empty());
+        assert!(hex_to_bytes("abc").is_err());
+        assert!(hex_to_bytes("zz").is_err());
+    }
+
+    #[test]
+    fn oem_takeover_record_json_roundtrip() {
+        let rec = fixture();
+        let json = serde_json::to_string(&rec).unwrap();
+        assert_eq!(decode_record(&json, &paths(), "A").unwrap(), rec);
+        assert!(decode_record("", &paths(), "A").is_err());
+        let mut incomplete = serde_json::to_value(&rec).unwrap();
+        incomplete["services"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("failure_actions_flag");
+        assert!(decode_record(&incomplete.to_string(), &paths(), "A").is_err());
+        assert!(decode_record(&json[..json.len() - 1], &paths(), "A").is_err());
+        let mut wrong = rec.clone();
+        wrong.version += 1;
+        assert!(validate_record(&wrong, &paths(), "A").is_err());
+        let mut duplicate = rec.clone();
+        let mut svc = rec.services[0].clone();
+        svc.name.make_ascii_lowercase();
+        duplicate.services.push(svc);
+        assert!(validate_record(&duplicate, &paths(), "A").is_err());
+        for (had, hex) in [
+            (true, None),
+            (false, Some("00")),
+            (true, Some("")),
+            (true, Some("f")),
+            (true, Some("zz")),
+        ] {
+            let mut rec = fixture();
+            rec.services[0].had_failure_actions = had;
+            rec.services[0].failure_actions_hex = hex.map(str::to_string);
+            assert!(validate_record(&rec, &paths(), "A").is_err());
+        }
+        for start in [0, 1, 4, u32::MAX] {
+            let mut rec = fixture();
+            rec.services[0].orig_start_type = start;
+            assert!(validate_record(&rec, &paths(), "A").is_err());
+        }
+    }
+
+    #[test]
+    fn oem_run_identity_requires_exact_hive_key_name_type_owner_and_executable() {
+        let mut rec = fixture();
+        rec.run_values[0].subkey = WOW_RUN_SUBKEY.into();
+        assert!(validate_record(&rec, &paths(), "A").is_ok());
+        rec.run_values[0].root = "HKCU".into();
+        rec.user_sid = Some("A".into());
+        assert!(validate_record(&rec, &paths(), "A").is_err());
+        rec.run_values[0].subkey = RUN_SUBKEY.into();
+        assert!(validate_record(&rec, &paths(), "A").is_ok());
+        assert!(validate_record(&rec, &paths(), "B").is_err());
+        let mut rv = rec.run_values.remove(0);
+        for cmd in [
+            r"C:\Windows\cmd.exe /c C:\Program Files\HONOR\PCManager\PCManager.exe",
+            r"%ProgramFiles%\HONOR\PCManagerFake\PCManager.exe",
+            r"%ProgramFiles%\HONOR\PCManager\..\PCManager.exe",
+            r"C:\Users\user\HONOR\PCManager\PCManager.exe",
+            r#""C:\Program Files\HONOR\PCManager\PCManager.exe".bad"#,
+            r"%ProgramFiles%\HONOR\PCManager\cmd.exe",
+            "%ProgramFiles%\\HONOR\\PCManager\\PCManager.exe\0evil",
+        ] {
+            rv.value = cmd.into();
+            assert!(!rv.valid(&paths()), "{cmd}");
+        }
+        rv.value = r#""C:\Program Files\HONOR\PCManager\PCManager.exe" --tray"#.into();
+        rv.reg_type = REG_SZ.0;
+        assert!(rv.valid(&paths()));
+        rv.reg_type = REG_DWORD.0;
+        assert!(!rv.valid(&paths()));
+        rv.reg_type = REG_SZ.0;
+        rv.name = "Other".into();
+        assert!(!rv.valid(&paths()));
+        rv.name = "HonorPCManager".into();
+        rv.subkey.push_str("Once");
+        assert!(!rv.valid(&paths()));
+    }
+
+    #[test]
+    fn oem_changed_targets_are_never_overwritten_on_retry() {
+        let task = fixture().tasks.remove(0);
+        let mut replacement = task.clone();
+        replacement.arguments = "--different".into();
+        assert!(task.verify_live(&replacement).is_err());
+        replacement = task.clone();
+        replacement.user = "OtherUser".into();
+        assert!(task.verify_live(&replacement).is_err());
+        assert!(task.verify_live(&task).is_ok());
+
+        let saved = (REG_SZ.0, vec![65, 0, 0, 0]);
+        for restore in [false, true] {
+            let other_type = (REG_EXPAND_SZ.0, saved.1.clone());
+            let other_data = (REG_SZ.0, vec![66, 0, 0, 0]);
+            assert!(run_change_required(&saved, Some(&other_type), restore).is_err());
+            assert!(run_change_required(&saved, Some(&other_data), restore).is_err());
+            assert_eq!(
+                run_change_required(&saved, Some(&saved), restore).unwrap(),
+                !restore
+            );
+            assert_eq!(run_change_required(&saved, None, restore).unwrap(), restore);
+        }
+    }
+
+    #[test]
+    fn untrusted_legacy_and_unreadable_records_block_cleanup() {
+        for (name, raw) in [
+            (OEM_TAKEOVER_KEY, serde_json::to_string(&fixture()).unwrap()),
+            (LEGACY_DISABLED_SERVICES_KEY, "OSDServer;Spooler".into()),
+            (LEGACY_DISABLED_SERVICES_KEY, "OSDServer".into()),
+        ] {
+            let result = uninstall_after_restore(
+                || check_legacy_records(|key| Ok((key == name).then(|| raw.clone()))),
+                || panic!("legacy record must survive"),
+            );
+            assert!(result.unwrap_err().contains(name));
+        }
+        assert!(check_legacy_records(|_| Err("unreadable".into())).is_err());
+        assert!(check_legacy_records(|_| Ok(None)).is_ok());
+        assert!(decode_string(&[65, 0]).is_err());
+        assert!(decode_string(&[65, 0, 0]).is_err());
+        assert!(decode_string(&[65, 0, 0, 0, 66, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn oem_takeover_requires_exact_persisted_snapshots() {
+        let rec = fixture();
+        let mut changed = rec.clone();
+        changed.services[0].orig_start_type = SERVICE_DEMAND_START;
+        changed.run_values[0].reg_type = REG_SZ.0;
+        changed.tasks[0].arguments.clear();
+        for (tasks, runs, services) in [
+            (&changed.tasks, &rec.run_values, &rec.services),
+            (&rec.tasks, &changed.run_values, &rec.services),
+            (&rec.tasks, &rec.run_values, &changed.services),
+        ] {
+            assert!(
+                persist_before_takeover(&rec, tasks, runs, services, |_| panic!(
+                    "mismatched snapshot must not replace the original"
+                ))
+                .is_err()
+            );
+        }
+        let result =
+            persist_before_takeover(&rec, &rec.tasks, &rec.run_values, &rec.services, |saved| {
+                assert_eq!(saved, &rec);
+                Err("write denied".into())
+            });
+        assert_eq!(result.unwrap_err(), "write denied");
+    }
+
+    #[test]
+    fn oem_restore_failure_preserves_record() {
+        assert!(elevated_uninstall_result(EXIT_OEM_RESTORE_REQUIRED)
+            .unwrap_err().contains("恢复记录已保留"));
+        use std::cell::Cell;
+        let original = fixture();
+        let mut persisted = Some(original.clone());
+        let cleaned = Cell::new(false);
+        for retry in [false, true] {
+            let loaded = persisted.clone().unwrap();
+            let mut attempted = Vec::new();
+            let result = uninstall_after_restore(
+                || {
+                    restore_record(
+                        &loaded,
+                        |tasks| {
+                            assert_eq!(tasks, original.tasks.as_slice());
+                            Vec::new()
+                        },
+                        |rv| {
+                            assert_eq!(rv, &original.run_values[0]);
+                            Ok(())
+                        },
+                        |svc| {
+                            attempted.push(svc.name.clone());
+                            if retry {
+                                Ok(())
+                            } else {
+                                Err("injected SCM failure".into())
+                            }
+                        },
+                        || {
+                            persisted = None;
+                            Ok(())
+                        },
+                    )
+                },
+                || {
+                    cleaned.set(true);
+                    Ok(())
+                },
+            );
+            assert_eq!(attempted, ["OSDServer"]);
+            assert_eq!(cleaned.get(), retry);
+            if retry {
+                result.unwrap();
+                assert!(persisted.is_none());
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.contains("OSDServer") && error.contains("injected SCM failure"));
+                assert_eq!(persisted.as_ref(), Some(&original));
+            }
+        }
+    }
+
+    #[test]
+    fn oem_task_run_and_record_clear_failures_abort_uninstall() {
+        let record = fixture();
+        let err = uninstall_after_restore(
+            || {
+                restore_record(
+                    &record,
+                    |_| vec!["task failure".into()],
+                    |_| Err("run failure".into()),
+                    |_| Ok(()),
+                    || panic!("partial restore must not clear the record"),
+                )
+            },
+            || panic!("must not uninstall"),
+        )
+        .unwrap_err();
+        assert!(err.contains("task failure") && err.contains("run failure"));
+        let err = uninstall_after_restore(
+            || {
+                restore_record(
+                    &record,
+                    |_| Vec::new(),
+                    |_| Ok(()),
+                    |_| Ok(()),
+                    || Err("clear failed".into()),
+                )
+            },
+            || panic!("must not uninstall"),
+        )
+        .unwrap_err();
+        assert!(err.contains("clear failed"));
+    }
+
+    #[test]
+    fn merge_takeover_record_preserves_original_state() {
+        let task = |path: &str| {
+            let mut t = fixture().tasks.remove(0);
+            t.path = path.into();
+            t
+        };
+        let mut rec = OemTakeoverRecord {
+            version: OEM_TAKEOVER_VERSION,
+            user_sid: None,
+            tasks: vec![task(r"\HONOR\TaskA")],
+            run_values: vec![SavedRunValue {
+                root: "HKLM".into(),
+                subkey: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run".into(),
+                name: "RunA".into(),
+                reg_type: 1,
+                value: r"C:\Original\a.exe".into(),
+            }],
+            services: vec![SavedOemService {
+                name: "OSDServer".into(),
+                image_path: r"C:\Windows\system32\RPC\OSD\osdservice.exe".into(),
+                orig_start_type: 2, // SERVICE_AUTO_START
+                had_failure_actions: true,
+                failure_actions_hex: Some("01020304".into()),
+                failure_actions_flag: Some(1),
+            }],
+        };
+
+        merge_takeover_record(
+            &mut rec,
+            vec![task(r"\honor\taska"), task(r"\HONOR\TaskB")],
+            vec![
+                SavedRunValue {
+                    root: "hklm".into(),
+                    subkey: r"software\microsoft\windows\currentversion\run".into(),
+                    name: "runa".into(),
+                    reg_type: 2,
+                    value: r"C:\Overwritten\a.exe".into(),
+                },
+                SavedRunValue {
+                    root: "HKCU".into(),
+                    subkey: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run".into(),
+                    name: "RunB".into(),
+                    reg_type: 1,
+                    value: r"C:\Original\b.exe".into(),
+                },
+            ],
+            vec![
+                SavedOemService {
+                    name: "osdserver".into(),
+                    image_path: r"C:\Windows\system32\RPC\OSD\osdservice.exe".into(),
+                    orig_start_type: 4, // Must NOT overwrite original 2
+                    had_failure_actions: false,
+                    failure_actions_hex: None,
+                    failure_actions_flag: None,
+                },
+                SavedOemService {
+                    name: "MBAMainService".into(),
+                    image_path: r"C:\Windows\system32\RPC\OSD\osdserver.exe".into(),
+                    orig_start_type: 3, // SERVICE_DEMAND_START
+                    had_failure_actions: false,
+                    failure_actions_hex: None,
+                    failure_actions_flag: None,
+                },
+            ],
+        );
+
+        assert_eq!(rec.version, OEM_TAKEOVER_VERSION);
+        assert_eq!(rec.tasks.len(), 2);
+        assert_eq!(rec.run_values.len(), 2);
+        assert_eq!(rec.run_values[0].value, r"C:\Original\a.exe");
+        assert_eq!(rec.services.len(), 2);
+        assert_eq!(rec.services[0].orig_start_type, 2);
+        assert_eq!(rec.services[0].failure_actions_hex.as_deref(), Some("01020304"));
+        assert_eq!(rec.services[0].failure_actions_flag, Some(1));
+        assert_eq!(rec.services[1].name, "MBAMainService");
+        assert_eq!(rec.services[1].orig_start_type, 3);
     }
 }

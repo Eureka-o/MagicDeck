@@ -188,7 +188,7 @@ pub fn post_popup_sized(
     level: Option<f32>,
     min_width: Option<f32>,
 ) {
-    *PENDING.lock().unwrap() = Some(PendingOsd {
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingOsd {
         icon,
         title: title.into(),
         subtitle,
@@ -206,7 +206,7 @@ pub fn post_popup_dots(
     dots: (u8, u8),
     min_width: Option<f32>,
 ) {
-    *PENDING.lock().unwrap() = Some(PendingOsd {
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingOsd {
         icon,
         title: title.into(),
         subtitle,
@@ -218,7 +218,7 @@ pub fn post_popup_dots(
 }
 
 pub fn take_pending_json() -> Option<Vec<u8>> {
-    let req = PENDING.lock().unwrap().take()?;
+    let req = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take()?;
     serde_json::to_vec(&req).ok()
 }
 
@@ -226,20 +226,20 @@ pub fn enqueue_pending_json(bytes: &[u8]) -> bool {
     let Ok(req) = serde_json::from_slice::<PendingOsd>(bytes) else {
         return false;
     };
-    *PENDING.lock().unwrap() = Some(req);
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(req);
     true
 }
 
 pub fn restore_pending_json(bytes: &[u8]) {
     if let Ok(req) = serde_json::from_slice::<PendingOsd>(bytes) {
         // A more recent local hotkey wins over a failed forward.
-        PENDING.lock().unwrap().get_or_insert(req);
+        PENDING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(req);
     }
 }
 
 /// Called on the UI thread when `WM_APP_SHOW_OSD` arrives.
 pub fn flush_pending() {
-    let req = PENDING.lock().unwrap().take();
+    let req = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(r) = req {
         show_popup_on_ui_with_dots(
             r.icon,
@@ -1175,16 +1175,36 @@ pub fn invalidate_display_cache() {
     });
 }
 
-pub fn centered_placement(dip_w: f64, dip_h: f64) -> windows_reactor::WindowPlacement {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CenteredPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub maximized: bool,
+}
+
+#[cfg(feature = "ui-winui")]
+impl From<CenteredPlacement> for windows_reactor::WindowPlacement {
+    fn from(value: CenteredPlacement) -> Self {
+        Self { x: value.x, y: value.y, width: value.width, height: value.height, maximized: value.maximized }
+    }
+}
+
+pub fn centered_placement(dip_w: f64, dip_h: f64) -> CenteredPlacement {
     let (wx, wy, ww, wh) = work_area_rect();
     let scale = monitor_dpi_scale(wx + ww / 2, wy + wh / 2) as f64;
+    centered_in_work_area((wx, wy, ww, wh), scale, dip_w, dip_h)
+}
+
+fn centered_in_work_area((wx, wy, ww, wh): (i32, i32, i32, i32), scale: f64, dip_w: f64, dip_h: f64) -> CenteredPlacement {
     let phys_w = ((dip_w * scale).round() as i32)
         .min((ww as f64 * 0.92) as i32)
         .max(200);
     let phys_h = ((dip_h * scale).round() as i32)
         .min((wh as f64 * 0.92) as i32)
         .max(200);
-    windows_reactor::WindowPlacement {
+    CenteredPlacement {
         x: wx + (ww - phys_w) / 2,
         y: wy + (wh - phys_h) / 2,
         width: phys_w,
@@ -1225,7 +1245,7 @@ unsafe extern "system" fn wnd_proc(
                 st.d2d = None;
                 true
             });
-            if idle && !crate::ui::main_window::is_open() {
+            if idle && !crate::runtime::window_state::main_open() {
                 std::thread::spawn(crate::native::win32::trim_idle_memory);
             }
             LRESULT(0)
@@ -1371,5 +1391,23 @@ mod tests {
         let mut tiny = vec![0x40, 0x40, 0x40, 0xFF];
         blur_bgra_3pass(&mut tiny, 1, 1, 2);
         assert_eq!(tiny, vec![0x40, 0x40, 0x40, 0xFF]);
+    }
+}
+
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    #[test] fn centered_geometry_at_100_150_200_percent_dpi() {
+        assert_eq!(centered_in_work_area((0,0,1920,1080),1.0,560.0,400.0),
+            CenteredPlacement{x:680,y:340,width:560,height:400,maximized:false});
+        assert_eq!(centered_in_work_area((-1920,0,1920,1080),1.5,560.0,400.0),
+            CenteredPlacement{x:-1380,y:240,width:840,height:600,maximized:false});
+        assert_eq!(centered_in_work_area((0,0,1920,1080),2.0,560.0,400.0),
+            CenteredPlacement{x:400,y:140,width:1120,height:800,maximized:false});
+    }
+    #[test] fn centered_geometry_clamps_to_existing_work_area_policy() {
+        assert_eq!(centered_in_work_area((100,200,1000,800),2.0,1040.0,740.0),
+            CenteredPlacement{x:140,y:232,width:920,height:736,maximized:false});
     }
 }

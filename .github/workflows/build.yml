@@ -15,7 +15,9 @@ jobs:
       contents: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -27,44 +29,155 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: |
-          $tagVer = "${{ github.ref_name }}".TrimStart('v')
+          $tagName = $env:GITHUB_REF_NAME
           $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
-          if ($tagVer -ne $cargoVer) {
-            throw "Tag version ($tagVer) does not match Cargo.toml ($cargoVer)"
+          if ($tagName -cne "v$cargoVer") {
+            throw "Tag ($tagName) must exactly match v$cargoVer"
           }
 
-      - name: Run unit tests
-        run: cargo test --verbose
+      - name: Run WinUI unit tests
+        run: cargo test --locked --target x86_64-pc-windows-msvc --no-default-features --features ui-winui,auto-theme-p5
 
-      - name: Build release binary
-        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Build release binary (WinUI)
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc --no-default-features --features ui-winui,auto-theme-p5
 
       - name: Smoke test release binary
         shell: cmd
         run: '"target\x86_64-pc-windows-msvc\release\MagicDeck.exe" --version && "target\x86_64-pc-windows-msvc\release\MagicDeck.exe" --self-test'
 
-      - name: Stage release EXE and checksums
+      - name: Stage and validate executable and checksums
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item "target\x86_64-pc-windows-msvc\release\MagicDeck.exe" "dist\MagicDeck.exe" -Force
-
-          $h = (Get-FileHash -Algorithm SHA256 -Path "dist\MagicDeck.exe").Hash.ToLowerInvariant()
-          [System.IO.File]::WriteAllLines("$PWD\dist\SHA256SUMS.txt", @("$h  MagicDeck.exe"), [System.Text.UTF8Encoding]::new($false))
+          $ErrorActionPreference = 'Stop'
+          $source = (Resolve-Path target/x86_64-pc-windows-msvc/release/MagicDeck.exe).Path
+          if (Test-Path dist) {
+            if (@(Get-ChildItem dist -Force).Count -ne 0) { throw 'dist must be empty before staging release artifacts' }
+          } else {
+            New-Item -ItemType Directory dist | Out-Null
+          }
+          $exe = Join-Path (Resolve-Path dist).Path 'MagicDeck.exe'
+          Copy-Item -LiteralPath $source -Destination $exe
+          $sourceHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash.ToLowerInvariant()
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+          if ($hash -ne $sourceHash) { throw 'Staged EXE differs from the built executable' }
+          $sumsPath = Join-Path (Resolve-Path dist).Path 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllLines($sumsPath, @("$hash  MagicDeck.exe"), [System.Text.UTF8Encoding]::new($false))
+          $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $v = (Get-Item -LiteralPath $exe).VersionInfo
+          if ($v.ProductName -ne 'MagicDeck' -or $v.OriginalFilename -ne 'MagicDeck.exe' -or $v.ProductVersion -ne $cargoVer) { throw 'Linked executable identity or version mismatch' }
+          $coreVersion = ($cargoVer -split '-', 2)[0]
+          $expectedNumeric = "$coreVersion.0"
+          $numericFile = "$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart).$($v.FilePrivatePart)"
+          $numericProduct = "$($v.ProductMajorPart).$($v.ProductMinorPart).$($v.ProductBuildPart).$($v.ProductPrivatePart)"
+          if ($v.FileVersion -ne $expectedNumeric -or $numericFile -ne $expectedNumeric -or $numericProduct -ne $expectedNumeric) { throw 'PE numeric/FileVersion must match the Cargo core version; ProductVersion string must match full SemVer' }
+          $sdkRoot = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Windows Kits\10\bin'
+          $mt = Get-ChildItem $sdkRoot -Filter mt.exe -Recurse | Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$mt) { throw 'Windows SDK mt.exe not available' }
+          $manifestPath = Join-Path $env:RUNNER_TEMP 'MagicDeck-release-manifest.xml'
+          & $mt.FullName "-inputresource:$exe;#1" "-out:$manifestPath"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot extract embedded manifest ID 1' }
+          [xml]$manifest = Get-Content -LiteralPath $manifestPath -Raw
+          $identity = $manifest.SelectSingleNode("/*[local-name()='assembly']/*[local-name()='assemblyIdentity']")
+          if (!$identity -or $identity.GetAttribute('version') -cne $expectedNumeric) { throw 'Embedded manifest version mismatch' }
+          $level = $manifest.SelectSingleNode("//*[local-name()='requestedExecutionLevel']")
+          $dpi = $manifest.SelectSingleNode("//*[local-name()='dpiAwareness']")
+          $os = $manifest.SelectSingleNode("//*[local-name()='supportedOS' and @Id='{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}']")
+          if (!$level -or $level.GetAttribute('level') -ne 'asInvoker' -or $level.GetAttribute('uiAccess') -ne 'false') { throw 'Unexpected elevation manifest' }
+          if (!$dpi -or $dpi.InnerText -notmatch 'PerMonitorV2' -or !$os) { throw 'DPI or Windows compatibility manifest missing' }
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class MdReleasePeResources {
+            [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+            private delegate bool ResourceName(IntPtr h, IntPtr type, IntPtr name, IntPtr param);
+            [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+            private delegate bool ResourceLang(IntPtr h, IntPtr type, IntPtr name, ushort language, IntPtr param);
+            [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+            private static extern IntPtr LoadLibraryEx(string file, IntPtr reserved, uint flags);
+            [DllImport("kernel32.dll", SetLastError=true)]
+            private static extern bool FreeLibrary(IntPtr h);
+            [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+            private static extern bool EnumResourceNames(IntPtr h, IntPtr type, ResourceName cb, IntPtr param);
+            [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+            private static extern bool EnumResourceLanguages(IntPtr h, IntPtr type, IntPtr name, ResourceLang cb, IntPtr param);
+            [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+            private static extern IntPtr FindResource(IntPtr h, IntPtr name, IntPtr type);
+            public static void Verify(string file) {
+              IntPtr h=LoadLibraryEx(file,IntPtr.Zero,0x22);
+              if(h==IntPtr.Zero)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+              try {
+                int names=0,langs=0;bool unexpected=false;
+                bool ok=EnumResourceNames(h,(IntPtr)24,(m,t,n,p)=>{names++;if(n!=(IntPtr)1)unexpected=true;return true;},IntPtr.Zero);
+                if(!ok||names!=1||unexpected)throw new Exception("Expected exactly one manifest ID 1");
+                ok=EnumResourceLanguages(h,(IntPtr)24,(IntPtr)1,(m,t,n,l,p)=>{langs++;return true;},IntPtr.Zero);
+                if(!ok||langs!=1)throw new Exception("Expected exactly one manifest language");
+                if(FindResource(h,(IntPtr)1,(IntPtr)14)==IntPtr.Zero)throw new Exception("Missing MagicDeck group icon ID 1");
+              }finally{FreeLibrary(h);}
+            }
+          }
+          '@
+          [MdReleasePeResources]::Verify($exe)
+          # This explicit CLI invocation does NOT install or launch the normal setup route.
+          $process = Start-Process $exe -WorkingDirectory (Split-Path -Parent $exe) -ArgumentList '--version' -PassThru
+          if (!$process.WaitForExit(15000)) {
+            $process.Kill()
+            $process.WaitForExit()
+            throw 'Single-file version probe timed out'
+          }
+          $process.Refresh()
+          if ($process.ExitCode -ne 0) { throw 'Single-file version probe failed' }
+          $names = @(Get-ChildItem dist -Force | ForEach-Object Name | Sort-Object)
+          if (($names -join ',') -ne 'MagicDeck.exe,SHA256SUMS.txt') { throw "Unexpected release payload: $names" }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant() -ne $hash) { throw 'Release checksum changed' }
+          $rawSums = [System.IO.File]::ReadAllBytes($sumsPath)
+          if ($rawSums.Length -ge 3 -and $rawSums[0] -eq 0xEF -and $rawSums[1] -eq 0xBB -and $rawSums[2] -eq 0xBF) { throw 'SHA256SUMS.txt must not contain a UTF-8 BOM' }
+          $sumsLine = ([System.Text.Encoding]::UTF8.GetString($rawSums)).Trim()
+          if ($sumsLine -cne "$hash  MagicDeck.exe") { throw "SHA256SUMS.txt content mismatch: $sumsLine" }
           Get-Item dist\MagicDeck.exe, dist\SHA256SUMS.txt | Select-Object Name, Length
+          Write-Host "SHA256: $hash"
+          Write-Host 'EXE identity, resources, and SHA256SUMS.txt verified.'
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: MagicDeck-win-x64
+          if-no-files-found: error
           path: |
             dist/MagicDeck.exe
             dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
-          generate_release_notes: true
+          name: MagicDeck ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
+          generate_release_notes: false
+          overwrite_files: true
+          append_body: false
+          body: |
+            ## MagicDeck ${{ github.ref_name }}（正式版 · WinUI 单文件）
+
+            提供单个可自安装 `MagicDeck.exe` 与 `SHA256SUMS.txt` 校验文件（自动更新执行严格 SHA-256 fail-closed 校验）：
+
+            - **自动深浅主题切换（SolarSwitch P5）**：支持本机日出/日落计算（结合 WinRT 定位）与固定时间调度、推迟 1 小时 / 跳过本次 / 重置默认、鼠标光标随深浅模式自动切换，支持简体中文 / English / Русский；修复 `Hold` 期间 `manual_pending` 跨周期泄漏、瞬态定位错误误降级权限及长光标方案截断问题。
+            - **Windows 安全中心集成**：按需查询 WSC / Microsoft Defender / 防火墙健康状态并提供快捷入口，不捆绑第三方杀毒引擎或后台轮询守护；修复 `MpCmdRun.exe` 管道死锁、非 UTF-8 输出乱码与排除项边界校验。
+            - **8 区域 NT 内存清理引擎**：参考 Mem Reduct 架构以纯 Rust 重写 8 区域 Windows NT 内核清理管线，补齐关键系统与反作弊进程保护名单，并在游戏期手动整理时自动保护当前游戏进程树。
+            - **游戏模式后端仲裁与悬浮窗增强**：引入 `GameBoost > GameThrottle` 租约仲裁、游戏内手动改动识别与有序退出恢复、仅游戏模式生效的 NVIDIA P0 超频读回校验与 `NvAPI_Unload` 安全卸载、支持加权 CPU 频率与系统统计的增强型悬浮窗（热重绑与 32 位测试帧过滤），以及可逆且崩溃可恢复的 Xbox 按需捕获基线。
+            - **WinUI 3 与稳定性加固**：统一原生动态宽度 `ComboBox`、补全动态 `Accent` 按钮圆角重建；优化托盘菜单响应与开机自启可靠性；修复双显 MUX 切换竞态、离电 HDMI 占用漏检、`list_power_schemes()` 内存对齐 UB、电源策略恢复前误清快照、弹窗拦截通配符防绕过与 30s PID 复用校验、安装覆盖失败自动回滚 `.old` 及配置备份大小写无关过滤。
+
+            ---
+
+            ## MagicDeck ${{ github.ref_name }} (GA · Standalone WinUI Binary)
+
+            Ships a self-installing `MagicDeck.exe` alongside `SHA256SUMS.txt` (required by the fail-closed SHA-256 auto-updater):
+
+            - **Auto Theme (SolarSwitch P5)**: Local sunrise/sunset calculation with WinRT geolocation and fixed schedules, 1-hour postpone / skip-once / reset controls, light/dark cursor scheme switching, and EN/ZH/RU localization. Fixes `manual_pending` carryover across `Hold` cycles, transient geolocation permission downgrades, and long cursor scheme truncation.
+            - **Windows Security Center**: On-demand WSC / Defender / Firewall health view and quick links without any bundled AV engine or background polling daemon. Fixes `MpCmdRun.exe` pipe deadlocks, non-UTF-8 output decoding, and exclusion path validation.
+            - **8-Region NT Memory Cleaner**: Independently implemented Rust 8-region Windows NT kernel purge pipeline (inspired by Mem Reduct) with system/anti-cheat exclusions and automatic game-tree protection during in-game trims.
+            - **Game Mode Backend & Enhanced HUD**: Adds `GameBoost > GameThrottle` lease arbitration, in-game manual override detection, ordered exit recovery, game-mode-only NVIDIA P0 OC with readback verification and safe `NvAPI_Unload`, enhanced HUD with weighted CPU frequency and system stats (plus hot rebind and 32-bit test-frame filtering), and crash-recoverable Xbox capture toggles.
+            - **WinUI 3 & Pre-GA Hardening**: Native dynamic-width `ComboBox` controls, consistent dynamic `Accent` button corner radii, faster tray menus, reliable autostart, and fixes across GPU MUX switching, DC HDMI detection, `list_power_schemes()` alignment, power-policy snapshot restoration, popup wildcard/PID-reuse checks, installer `.old` rollback, and case-insensitive backup filtering.
+          fail_on_unmatched_files: true
           files: |
             dist/MagicDeck.exe
             dist/SHA256SUMS.txt

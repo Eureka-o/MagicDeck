@@ -1,6 +1,6 @@
 [package]
 name = "magicdeck"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 license = "GPL-3.0-only"
 repository = "https://github.com/Eureka-o/MagicDeck"
@@ -10,13 +10,21 @@ description = "MagicDeck - Lightweight native Windows control center for HONOR &
 name = "MagicDeck"
 path = "src/main.rs"
 
+[features]
+default = ["ui-winui", "auto-theme-p5"]
+ui-winui = ["dep:windows-reactor"]
+# Native P5 auto-theme ships with the default WinUI build.
+auto-theme-p5 = ["windows/Foundation", "windows/Devices_Geolocation", "windows/Win32_System_WinRT", "windows-sys/Win32_System_RemoteDesktop", "windows-sys/Win32_System_StationsAndDesktops"]
+
 [dependencies]
+semver = "=1.0.28"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
-windows-reactor = "0.101"
+windows-reactor = { version = "0.101", optional = true }
 
 [build-dependencies]
+semver = "=1.0.28"
 embed-resource = "3"
 
 [target.'cfg(windows)'.dependencies]
@@ -31,6 +39,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Wmi",
     "Win32_System_Registry",
     "Win32_System_Power",
+    "Win32_System_SecurityCenter",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_IO",
@@ -77,6 +86,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Com",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Performance",

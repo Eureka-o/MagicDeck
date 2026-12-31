@@ -8,3 +8,20 @@ config/
 .DS_Store
 Thumbs.db
 dist/
+
+# Private cross-build toolchain (generated)
+.cloud-toolchain/
+
+# Keep Markdown documentation and non-essential extras out of Git
+*.md
+docs/
+profiles/
+resources/
+installer/
+scripts/bootstrap-cloud.sh
+scripts/build-cloud.sh
+scripts/test-gpui-*.ps1
+scripts/test-p8-safe-fixture.ps1
+.github/workflows/beta2-qa.yml
+.github/workflows/beta3-release.yml
+.github/workflows/gpui-validation.yml

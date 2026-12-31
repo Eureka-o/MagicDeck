@@ -19,5 +19,11 @@ pub mod pc_manager_compat;
 pub mod performance_mode;
 pub mod popup_blocker;
 pub mod power_tuning;
+pub mod process_arbiter;
 pub mod schedule;
+pub mod security;
 pub mod touchpad;
+
+pub(crate) mod http_body;
+
+pub mod auto_theme;

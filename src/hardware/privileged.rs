@@ -2,25 +2,87 @@ use crate::features::{charge_limit, devices, drivers, fn_lock, keyboard_light, p
 use crate::native::registry::{self, H_SUPER_KEY};
 use crate::native::win32;
 
+/// Exit code returned by `--set-*` helpers when an action succeeded and requires a reboot.
+pub const EXIT_CODE_OK_REBOOT_NEEDED: u32 = 200;
+/// The elevated process cannot prove whether the device applied its command.
+pub const EXIT_CODE_UNCONFIRMED: u32 = 201;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivilegedOutcome {
+    Applied,
+    AppliedNeedsReboot,
+    Unconfirmed,
+}
+
+impl PrivilegedOutcome {
+    pub(crate) fn confirmed(self) -> Result<(), String> {
+        match self {
+            Self::Applied | Self::AppliedNeedsReboot => Ok(()),
+            Self::Unconfirmed => Err("操作结果未确认，请刷新确认当前状态".into()),
+        }
+    }
+}
+
 /// Runs a privileged hardware action in-process when elevated, or spawns an elevated copy
-/// (`--set-<name> <value>`) through UAC when running in limited mode.
-pub fn run_action(name: &str, value: &str, allow_uac: bool) -> Result<(), String> {
+/// (`--set-<name> <value>`) through UAC when running in limited mode, preserving structured outcomes.
+pub fn run_action_detailed(
+    name: &str,
+    value: &str,
+    allow_uac: bool,
+) -> Result<PrivilegedOutcome, String> {
+    // Recursive for a caller already holding the transaction on this thread.
+    // The helper enters run_local_detailed directly, never this parent lock.
+    let _charge = (name == "charge-limit")
+        .then(charge_limit::charge_transaction)
+        .transpose()?;
     if win32::is_elevated() {
-        // run_local already persists the true resulting hardware state (e.g. fallback to Dim
-        // if BIOS refuses Auto keyboard light). Do not overwrite it with the raw requested value.
-        run_local(name, value)?;
-        return Ok(());
+        // run_local_detailed already persists the true resulting hardware state (e.g. fallback to
+        // Dim if BIOS refuses Auto keyboard light). Do not overwrite it with the raw requested value.
+        return run_local_detailed(name, value);
     }
     if !allow_uac {
         return Err("Administrator rights are required".into());
     }
-    let exit_code = win32::run_elevated_self(&format!("--set-{name} \"{value}\""))?;
-    if exit_code == 0 {
-        // Persist in the interactive user's HKCU even if UAC elevated to a different admin account.
+    let flag = format!("--set-{name}");
+    let cmdline = win32::join_win_args(&[flag.as_str(), value]);
+    let result = win32::run_elevated_self_checked(&cmdline)?;
+    let outcome = helper_outcome(name, result)?;
+    if outcome != PrivilegedOutcome::Unconfirmed {
+        // Persist in the interactive user's HKCU even when UAC used another account.
         persist_user_state(name, value);
-        Ok(())
-    } else {
-        Err(format!("Elevated helper exited with code {exit_code}"))
+    }
+    Ok(outcome)
+}
+
+fn helper_outcome(
+    name: &str,
+    result: win32::ElevatedRunOutcome,
+) -> Result<PrivilegedOutcome, String> {
+    match result {
+        win32::ElevatedRunOutcome::Exited(0) => Ok(PrivilegedOutcome::Applied),
+        win32::ElevatedRunOutcome::Exited(code) if code == EXIT_CODE_OK_REBOOT_NEEDED => {
+            Ok(PrivilegedOutcome::AppliedNeedsReboot)
+        }
+        win32::ElevatedRunOutcome::UnconfirmedNoHandle
+        | win32::ElevatedRunOutcome::Exited(EXIT_CODE_UNCONFIRMED) => Ok(PrivilegedOutcome::Unconfirmed),
+        win32::ElevatedRunOutcome::Exited(_) if name == "charge-limit" => {
+            // A failed or interrupted helper may have executed the first Off command.
+            Ok(PrivilegedOutcome::Unconfirmed)
+        }
+        win32::ElevatedRunOutcome::Exited(exit_code) => {
+            Err(format!("Elevated helper exited with code {exit_code}"))
+        }
+    }
+}
+
+/// Runs a privileged hardware action in-process when elevated, or spawns an elevated copy
+/// (`--set-<name> <value>`) through UAC when running in limited mode.
+pub fn run_action(name: &str, value: &str, allow_uac: bool) -> Result<(), String> {
+    match run_action_detailed(name, value, allow_uac)? {
+        PrivilegedOutcome::Unconfirmed if name != "charge-limit" => {
+            Err(crate::native::wmi::result_unknown("提权操作结果未确认，请刷新确认当前状态"))
+        }
+        outcome => outcome.confirmed(),
     }
 }
 
@@ -29,10 +91,7 @@ fn persist_user_state(name: &str, value: &str) {
         "charge-limit" => {
             if let Some((s, e)) = charge_limit::parse_custom_preset(value) {
                 let label = format!("Custom:{s}-{e}");
-                let _ = registry::write_hkcu_dword(H_SUPER_KEY, "Charge.CustomStart", Some(u32::from(s)));
-                let _ = registry::write_hkcu_dword(H_SUPER_KEY, "Charge.CustomEnd", Some(u32::from(e)));
                 let _ = registry::write_hkcu_string(H_SUPER_KEY, "Charge.Current", Some(&label));
-                let _ = registry::write_hkcu_string(H_SUPER_KEY, "Charge.Chosen", Some(&label));
             } else if let Ok((s, e)) = charge_limit::range(value) {
                 if let Some(canonical) = charge_limit::from_range(s, e) {
                     let _ = registry::write_hkcu_string(
@@ -185,25 +244,55 @@ fn persist_user_state(name: &str, value: &str) {
             let (canonical, _) = crate::features::gpu_oc::canonical_nv_power_mode(value);
             let _ = registry::write_hkcu_string(H_SUPER_KEY, "GpuOc.NvPowerMode", Some(canonical));
         }
+        "startup-enabled" => {
+            crate::maintenance::autostart::invalidate_cache();
+        }
         _ => {}
     }
 }
 
 pub fn run_local(name: &str, value: &str) -> Result<(), String> {
+    run_local_detailed(name, value)?.confirmed()
+}
+
+pub fn run_local_detailed(name: &str, value: &str) -> Result<PrivilegedOutcome, String> {
+    if name == "charge-limit" {
+        return charge_limit::apply_preset_detailed(value);
+    }
+    if name == "gpu-mode" {
+        let needs_reboot = crate::features::gpu_mux::apply_mode(value)?;
+        return Ok(if needs_reboot {
+            PrivilegedOutcome::AppliedNeedsReboot
+        } else {
+            PrivilegedOutcome::Applied
+        });
+    }
+    run_local_inner(name, value)?;
+    Ok(PrivilegedOutcome::Applied)
+}
+
+fn run_local_inner(name: &str, value: &str) -> Result<(), String> {
     match name {
-        "charge-limit" => charge_limit::apply_preset(value),
         "charge-turbo" => charge_limit::set_charge_turbo(parse_bool(value)?),
         "lid-power-on" => devices::set_lid_power_on(parse_bool(value)?),
         "power-unlock" => devices::set_power_unlock(parse_bool(value)?),
         "reboot-uefi" => win32::reboot_to_uefi(),
-        "cpu-turbo" => crate::features::power_tuning::set_turbo_mode(value),
+        "cpu-turbo" => {
+            let res = crate::features::power_tuning::set_turbo_mode(value);
+            crate::features::power_tuning::invalidate_state_cache();
+            res
+        }
         "sleep-hibernate" => {
             let secs: u32 = value.parse().map_err(|_| format!("Invalid seconds: {value}"))?;
-            crate::features::power_tuning::set_sleep_hibernate_dc_secs(secs)
+            let res = crate::features::power_tuning::set_sleep_hibernate_dc_secs(secs);
+            crate::features::power_tuning::invalidate_state_cache();
+            res
         }
         "battery-saver" => {
             let pct: u32 = value.parse().map_err(|_| format!("Invalid percent: {value}"))?;
-            crate::features::power_tuning::set_battery_saver_threshold(pct)
+            let res = crate::features::power_tuning::set_battery_saver_threshold(pct);
+            crate::features::power_tuning::invalidate_state_cache();
+            res
         }
         "keyboard-light" => keyboard_light::apply_mode(value),
         "keyboard-light-timeout" => {
@@ -247,6 +336,14 @@ pub fn run_local(name: &str, value: &str) -> Result<(), String> {
             let mem: i32 = m_s.parse().map_err(|_| format!("Invalid mem MHz: {m_s}"))?;
             crate::features::gpu_oc::apply_clocks(core, mem)
         }
+        "gpu-oc-ephemeral" => {
+            let (c_s, m_s) = value
+                .split_once(',')
+                .ok_or_else(|| format!("Invalid gpu-oc-ephemeral format: {value}"))?;
+            let core: i32 = c_s.parse().map_err(|_| format!("Invalid core MHz: {c_s}"))?;
+            let mem: i32 = m_s.parse().map_err(|_| format!("Invalid mem MHz: {m_s}"))?;
+            crate::features::gpu_oc::apply_clocks_ephemeral(core, mem)
+        }
         "gpu-power" => {
             let parts: Vec<&str> = value.split(',').collect();
             if parts.len() != 3 {
@@ -275,5 +372,28 @@ fn parse_bool(s: &str) -> Result<bool, String> {
         "true" | "1" | "on" => Ok(true),
         "false" | "0" | "off" => Ok(false),
         _ => Err(format!("Invalid boolean value: {s}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use win32::ElevatedRunOutcome::{Exited, UnconfirmedNoHandle};
+
+    #[test]
+    fn charge_helper_cannot_prove_a_failed_write_had_no_effect() {
+        for result in [UnconfirmedNoHandle, Exited(1)] {
+            let outcome = helper_outcome("charge-limit", result).unwrap();
+            assert_eq!(outcome, PrivilegedOutcome::Unconfirmed);
+            assert!(outcome.confirmed().is_err());
+        }
+        assert_eq!(helper_outcome("charge-limit", Exited(0)), Ok(PrivilegedOutcome::Applied));
+        assert!(helper_outcome("gpu-mode", Exited(1)).is_err());
+        assert_eq!(helper_outcome("fan-curve", Exited(EXIT_CODE_UNCONFIRMED)),
+            Ok(PrivilegedOutcome::Unconfirmed));
+        assert_eq!(
+            helper_outcome("gpu-mode", Exited(EXIT_CODE_OK_REBOOT_NEEDED)),
+            Ok(PrivilegedOutcome::AppliedNeedsReboot)
+        );
     }
 }

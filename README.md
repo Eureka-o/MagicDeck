@@ -2,16 +2,16 @@
 
 # MagicDeck
 
-![Version](https://img.shields.io/badge/version-0.8.0-blue)
+![Version](https://img.shields.io/badge/version-0.9.0-blue)
 ![License](https://img.shields.io/badge/license-GPL--3.0-orange)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4)
-![Stack](https://img.shields.io/badge/built%20with-Rust%20%2B%20Win32%20%2F%20Direct2D-DEA584)
+![Stack](https://img.shields.io/badge/built%20with-Rust%20%2B%20WinUI%203%20%2F%20Direct2D-DEA584)
 
 <p align="center">
   <img src="docs/poster.jpg" alt="MagicDeck v0.5.0 Poster" width="100%" />
 </p>
 
-轻量、原生的荣耀（HONOR）与华为（HUAWEI）笔记本 Windows 硬件控制中心，基于纯 Rust + Win32 / Direct2D 构建。
+轻量、原生的荣耀（HONOR）与华为（HUAWEI）笔记本 Windows 硬件控制中心，基于纯 Rust + WinUI 3 / Direct2D 构建。
 
 无需安装庞大的官方电脑管家与后台服务群，通过单个纯 Rust 原生二进制文件（零 .NET、Electron 或 WebView2 运行时依赖）即可接管核心硬件调节与系统维护功能，支持随系统启动并静默驻留托盘（极低内存占用）。
 
@@ -72,15 +72,28 @@
 - 支持 Windows **WinSxS 组件分析与 DISM 修复诊断**、冗余第三方驱动清理、回收站单独确认以及大文件空间占用分析。
 
 ### 10. 内存整理（Memory Trim）
-- 提供轻量、标准、深度三档手动工作集清理（可选在托盘菜单绑定鼠标中键快捷触发），清理前后均在主窗口与胶囊 OSD 中展示精确已用内存、可用量及占用率变化。
+- 采用参考 Mem Reduct 架构以纯 Rust 实现的 **8 区域 Windows NT 内核清理管线**，提供轻量、标准、深度三档手动清理（可选在托盘菜单绑定鼠标中键快捷触发）。
+- 内置关键系统与反作弊进程排除保护，并在游戏期间手动整理时自动保护当前游戏进程树；清理前后在主窗口与胶囊 OSD 中展示精确已用内存、可用量及占用率变化。
 
-### 11. 驱动备份与自检维护（Drivers & Maintenance）
+### 11. 自动深浅主题切换（Auto Theme / SolarSwitch P5）
+- 支持本机日出/日落计算（结合 WinRT 地理定位）与固定时间调度自动切换 Windows 浅色/深色主题。
+- 支持推迟 1 小时、跳过本次、重置默认及随深浅模式自动切换鼠标光标方案；支持简体中文、英文与俄文。
+
+### 12. Windows 安全中心（Security Center）
+- 按需查询 Windows Security Center、Microsoft Defender 与防火墙健康状态，提供常用安全设置快捷入口，不捆绑第三方杀毒引擎，不常驻后台轮询守护。
+
+### 13. 游戏模式与增强监控悬浮窗（Game Mode）
+- 采用 `GameBoost > GameThrottle` 进程租约仲裁，支持游戏内手动改动识别与退出时有序恢复基线，并支持仅在游戏模式期间生效的 NVIDIA P0 超频读回校验与安全卸载。
+- 无注入 ETW + Direct2D 监控悬浮窗支持实时 FPS、1% Low 帧、加权 CPU 频率及系统统计指标，兼容窗口化客户区吸附与热重绑。
+
+### 14. 驱动备份与自检维护（Drivers & Maintenance）
 - 读取本机 BIOS / 机型 / 驱动摘要，提供官方支持页面入口与本机驱动一键备份。
 - 支持配置备份/导入（兼容旧版 `H-Super` 备份格式）、内置只读自检（`--self-test`）与版本构建信息核对（`--version`）。
 
-### 12. 外观主题、多语言与托盘控制（Settings & Tray）
-- 支持 `Mica` / `Acrylic` / `Solid` 窗口材质与跟随系统/浅色/深色主题，核心页面支持简体中文、英文与俄文（`v0.5.0` 新增磁盘清理扩展当前以简体中文为主）。
-- 支持自定义托盘右键菜单展示项，方便单手快速切换性能、显卡、充电限制与刷新率。
+### 15. 外观主题、多语言与托盘控制（Settings & Tray）
+- 基于原生 WinUI 3 控件（含动态宽度 `ComboBox` 与统一圆角反馈），支持 `Mica` / `Acrylic` / `Solid` 窗口材质与跟随系统/浅色/深色主题。
+- 核心设置与自动切换主题页面支持简体中文、英文与俄文；较新的 WinUI 页面（安全中心、磁盘清理、弹窗拦截、游戏模式）当前以简体中文为主。
+- 支持自定义托盘右键菜单展示项并优化打开响应速度与开机自启可靠性。
 
 ---
 
@@ -96,7 +109,7 @@
 | --- | --- |
 | `--version` / `-V` | 输出当前版本号、Git 短提交号与构建日期 |
 | `--tray` | 以托盘后台守护模式启动 |
-| `--window [page]` | 打开主窗口（可指定页面：`home`、`performance`、`gpu`、`cooling`、`game_mode`、`battery_display`、`input`、`cleaner`、`popup_blocker`、`drivers`、`system`） |
+| `--window [page]` | 打开主窗口（可指定页面：`home`、`performance`、`gpu`、`cooling`、`game_mode`、`battery_display`、`auto_theme`、`input`、`cleaner`、`security`、`popup_blocker`、`drivers`、`system`） |
 | `--self-test` | 执行只读硬件与渲染自检（不修改任何系统或硬件配置） |
 | `--takeover-oem` / `--restore-oem` | 接管或恢复官方电脑管家 / OSD 服务 |
 | `--install [opts]` / `--uninstall [opts]` | 执行安装或卸载流程 |
@@ -108,11 +121,11 @@
 环境要求：Windows 10/11 x64、Rust 工具链（`2021` edition）。
 
 ```powershell
-# 运行单元测试
-cargo test
+# 运行单元测试（默认特性包含 ui-winui 与 auto-theme-p5）
+cargo test --locked
 
 # 编译 Release 单文件（target\release\MagicDeck.exe）
-cargo build --release
+cargo build --locked --release
 ```
 
 ---
@@ -134,6 +147,8 @@ MagicDeck 在开发与协议探索过程中借鉴或沿用了以下开源项目�
 - **[H-Super](https://github.com/gregsuper/H-Super)**（`GPL-3.0-only`）—— 本项目基于 H-Super 的纯 Rust Win32 / Direct2D 架构、HONOR/HUAWEI ACPI WMI 与 HID 通信实现、Direct2D 胶囊 OSD、自定义风扇曲线、显示控制、多语言框架与自安装流程演进而来。
 - **[art14-helper](https://github.com/hrach-gevorgyan/art14-helper)**（by `hrach-gevorgyan`，`GPL-3.0`）—— 早期荣耀笔记本 ACPI-WMI 与 Goodix 触控板 HID 协议研究与开源工具灵感来源。
 - **[G-Helper](https://github.com/seerge/g-helper)**（by `seerge`，`GPL-3.0`）—— 轻量化单文件笔电控制中心设计哲学、电池充电区间保护预设与托盘交互参考。
-- **Rust 开源生态**：`windows`、`windows-sys`、`windows-reactor`、`serde`、`serde_json`、`chrono`、`embed-resource`。
+- **[SolarSwitch](https://github.com/Eureka-o/SolarSwitch)**（by `Eureka-o`，`MIT`，commit `0485897df21e01a13334a5274c844890be425dee`）—— 自动深浅主题切换的太阳位置算法、Personalize 切换与鼠标光标方案逻辑，详见 `src/features/auto_theme/SOLARSWITCH-LICENSE.txt`。
+- **[Mem Reduct](https://github.com/henrypp/memreduct)**（by `Henry++`，`GPL-3.0`）—— 8 区域 Windows NT 内核内存清理管线架构参考（由 MagicDeck 以纯 Rust 独立实现）。
+- **Rust 开源生态**：`windows`、`windows-sys`、`windows-reactor`、`semver`、`serde`、`serde_json`、`chrono`、`embed-resource`。
 
 本项目采用 **GNU General Public License v3.0 only (`GPL-3.0-only`)** 开源，完整条款见 [LICENSE](LICENSE)，第三方组件详细声明见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)，代码签名策略见 [SIGNING.md](SIGNING.md)。

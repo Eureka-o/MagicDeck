@@ -90,9 +90,19 @@ pub fn query_system_footprint(target_root: &Path) -> SystemFootprint {
 /// Parallel `dua-cli`-style space analyzer returning Top-15 subdirectories and Top-20 largest files.
 pub fn analyze_disk_space_with_progress(
     target_root: &Path,
-    mut on_progress: impl FnMut(u8, &str),
+    on_progress: impl FnMut(u8, &str),
 ) -> DiskSpaceAnalysisReport {
     clear_cancel();
+    analyze_space_prepared(target_root, on_progress)
+}
+
+pub(crate) fn analyze_space_prepared(
+    target_root: &Path,
+    mut on_progress: impl FnMut(u8, &str),
+) -> DiskSpaceAnalysisReport {
+    if is_cancel_requested() {
+        return DiskSpaceAnalysisReport { target_root:target_root.to_string_lossy().to_string(), ..Default::default() };
+    }
     let start = Instant::now();
     on_progress(5, &format!("正在准备分析 {} ...", target_root.display()));
     let footprint = query_system_footprint(target_root);
@@ -360,3 +370,4 @@ pub fn recycle_analyzed_file(entry: &SpaceHogEntry) -> Result<u64, String> {
     }
     Ok(bytes)
 }
+

@@ -4,7 +4,7 @@ use windows_reactor::*;
 use super::components::{
     grouped_card, hw_cell, info_row, section_title, tile_grid_2col, QuickTileSpec, UiColors,
 };
-use super::main_window::{hotkey_label, is_dgpu_inactive, short_name, MainMsg, MainWindow};
+use super::main_window::{hotkey_label, short_name, MainMsg, MainWindow};
 use crate::features::charge_limit;
 use crate::i18n::{t, tf};
 use crate::state::AppSnapshot;
@@ -13,7 +13,7 @@ pub(super) struct HomeContext<'a> {
     pub(super) snap: &'a AppSnapshot,
     pub(super) ram_trimming: bool,
     pub(super) cleaner_summary: String,
-    pub(super) popup_summary: String,
+    pub(super) security_summary: String,
     pub(super) drivers_summary: String,
 }
 
@@ -23,7 +23,6 @@ pub(super) fn render_home(
     c: UiColors,
 ) -> Vec<View> {
     let s = hc.snap;
-    let pct = s.power.percent.unwrap_or(0);
     let pct_txt = s
         .power
         .percent
@@ -116,6 +115,21 @@ pub(super) fn render_home(
 
     let mut limit_line = if s.charge.once {
         t("Charging to 100% once, then the limit")
+    } else if let Some(ref p) = s.charge.custom_profile {
+        if s.charge.selected_id.as_deref() == Some(p.id.as_str()) {
+            format!("{} · {}–{}%", p.name, p.start, p.end)
+        } else {
+            match s.charge.current.as_deref().or(s.charge.chosen.as_deref()) {
+                Some("Off") => t("No charge limit"),
+                Some("Home") => tf("Charge limit {0}", &["40–70%"]),
+                Some("Office") => tf("Charge limit {0}", &["70–90%"]),
+                Some("Travel") => tf("Charge limit {0}", &["95–100%"]),
+                Some(raw) => charge_limit::parse_custom_preset(raw)
+                    .map(|(cs, ce)| tf("Charge limit {0}", &[&format!("{cs}–{ce}%")]))
+                    .unwrap_or_else(|| t("Charge limit not read yet")),
+                _ => t("Charge limit not read yet"),
+            }
+        }
     } else {
         match s.charge.current.as_deref().or(s.charge.chosen.as_deref()) {
             Some("Off") => t("No charge limit"),
@@ -132,6 +146,11 @@ pub(super) fn render_home(
             _ => t("Charge limit not read yet"),
         }
     };
+    let charge_unconfirmed = !s.charge.once && s.charge.current.is_none() && s.charge.chosen.is_some();
+    if charge_unconfirmed {
+        limit_line.push_str(" · ");
+        limit_line.push_str(&t("Unconfirmed"));
+    }
     if let Some(bh) = &s.battery_health {
         let wear = 100u32.saturating_sub(bh.health_percent);
         let ws = wear.to_string();
@@ -139,76 +158,73 @@ pub(super) fn render_home(
         limit_line.push_str(&tf("wear {0}%", &[&ws]));
     }
 
-    let battery_ring = Grid::new().width(76.0).height(76.0).children((
-        ProgressRing::new()
-            .is_indeterminate(false)
-            .minimum(0.0)
-            .maximum(100.0)
-            .value(pct as f64)
-            .width(76.0)
-            .height(76.0),
-        TextBlock::new()
-            .text(pct_txt)
-            .font_size(17.0)
-            .font_weight(FontWeight::SEMI_BOLD)
-            .horizontal_alignment(HorizontalAlignment::Center)
-            .vertical_alignment(VerticalAlignment::Center),
-    ));
+    let battery_value = TextBlock::new()
+        .text(pct_txt)
+        .font_size(17.0)
+        .font_weight(FontWeight::SEMI_BOLD)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center);
+    // An absent battery reading is not a measured zero-percent charge.
+    let battery_ring = if let Some(pct) = s.power.percent {
+        Grid::new().width(76.0).height(76.0).children((
+            ProgressRing::new()
+                .is_indeterminate(false)
+                .minimum(0.0)
+                .maximum(100.0)
+                .value(pct as f64)
+                .width(76.0)
+                .height(76.0),
+            battery_value,
+        ))
+    } else {
+        Grid::new().width(76.0).height(76.0).children((battery_value,))
+    };
 
+    // Two flexible rows avoid squeezing device names and battery data into
+    // the same line at the minimum window width or high text scaling.
     let device_card: View = Border::new()
         .background(Brush::Theme(ThemeBrush::CardBackground))
         .border_brush(Brush::Theme(ThemeBrush::CardStroke))
         .border_thickness(Thickness::uniform(1.0))
         .corner_radius(8.0)
-        .padding(Thickness::new(24.0, 22.0, 24.0, 22.0))
+        .padding(Thickness::uniform(16.0))
         .content(
-            Grid::new()
-                .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
-                .column_spacing(20.0)
-                .children((
-                    FontIcon::new()
-                        .glyph("\u{E7F8}")
-                        .font_size(44.0)
-                        .foreground(c.accent)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .grid_column(0),
-                    StackPanel::new()
-                        .spacing(4.0)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .grid_column(1)
-                        .children((
-                            TextBlock::new()
-                                .text(s.specs.laptop_name.clone())
-                                .font_size(20.0)
-                                .font_weight(FontWeight::SEMI_BOLD),
-                            TextBlock::new()
-                                .text(s.specs.laptop_details.clone())
-                                .font_size(13.0)
-                                .foreground(c.tertiary),
+            StackPanel::new().spacing(14.0).children((
+                Grid::new()
+                    .columns([GridLength::Auto, GridLength::Star(1.0)])
+                    .column_spacing(12.0)
+                    .children((
+                        FontIcon::new()
+                            .glyph("\u{E7F8}")
+                            .font_size(32.0)
+                            .foreground(c.accent)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(0),
+                        StackPanel::new().spacing(4.0).grid_column(1).children((
+                            TextBlock::new().text(s.specs.laptop_name.clone())
+                                .font_size(20.0).font_weight(FontWeight::SEMI_BOLD)
+                                .text_wrapping(TextWrapping::Wrap),
+                            TextBlock::new().text(s.specs.laptop_details.clone())
+                                .font_size(13.0).foreground(c.secondary)
+                                .text_wrapping(TextWrapping::Wrap),
                         )),
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(22.0)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .grid_column(2)
-                        .children((
-                            StackPanel::new()
-                                .spacing(4.0)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .children((
-                                    TextBlock::new()
-                                        .text(battery_line)
-                                        .font_size(14.0)
-                                        .horizontal_alignment(HorizontalAlignment::Right),
-                                    TextBlock::new()
-                                        .text(limit_line)
-                                        .font_size(13.0)
-                                        .foreground(c.tertiary)
-                                        .horizontal_alignment(HorizontalAlignment::Right),
-                                )),
-                            battery_ring,
-                        )),
-                )),
+                    )),
+                Border::new().height(1.0).background(c.divider),
+                Grid::new()
+                    .columns([GridLength::Star(1.0), GridLength::Auto])
+                    .column_spacing(12.0).children((
+                        StackPanel::new().spacing(4.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(0).children((
+                                TextBlock::new().text(battery_line)
+                                    .font_size(14.0).text_wrapping(TextWrapping::Wrap),
+                                TextBlock::new().text(limit_line)
+                                    .font_size(13.0).foreground(c.secondary)
+                                    .text_wrapping(TextWrapping::Wrap),
+                            )),
+                        Border::new().grid_column(1).content(battery_ring),
+                    )),
+            ))
         )
         .into();
 
@@ -245,15 +261,16 @@ pub(super) fn render_home(
         _ => t("Native"),
     };
     let perf_val = match s.performance.honor_mode.as_str() {
-        "Performance" => "高能模式".to_string(),
+        "Performance" => t("Performance§honor"),
         "Hunter" => {
             if s.performance.hunter_supported {
                 format!("狂战 {} 档", s.performance.hunter_gear.clamp(1, 5))
             } else {
-                "狂战模式".to_string()
+                t("Hunter")
             }
         }
-        _ => "智能模式".to_string(),
+        "Smart" => t("Balanced§honor"),
+        _ => "—".to_string(),
     };
     let fn_is_media = s.hotkeys.fn_mode.as_deref() == Some("Media");
     let fn_val = if fn_is_media {
@@ -268,7 +285,7 @@ pub(super) fn render_home(
         let f10_lbl = hotkey_label(&s.hotkeys.f10_action);
         (t("F10 key"), format!("F10: {f10_lbl}"))
     };
-    let charge_val = if s.charge.once {
+    let mut charge_val = if s.charge.once {
         t("100% once")
     } else {
         match s.charge.current.as_deref().or(s.charge.chosen.as_deref()) {
@@ -282,6 +299,10 @@ pub(super) fn render_home(
             None => "—".to_string(),
         }
     };
+    if charge_unconfirmed {
+        charge_val.push_str(" · ");
+        charge_val.push_str(&t("Unconfirmed"));
+    }
     let game_val = if let Some(exe) = &s.app_profiles.active_exe {
         format!("运行中 · {exe}")
     } else if s.app_profiles.enabled {
@@ -330,11 +351,18 @@ pub(super) fn render_home(
         });
     }
     if s.gpu_mux.supported || s.gpu_oc.nvapi_supported {
-        let g_val = match s.gpu_mux.effective_mode.as_str() {
-            "Smart" => "智能切换".to_string(),
-            "Integrated" => "集显模式".to_string(),
-            "Discrete" => "独显直连".to_string(),
-            _ => "双显卡混合".to_string(),
+        let g_val = if s.gpu_mux.supported {
+            match s.gpu_mux.effective_mode.as_str() {
+                "Smart" => "智能切换".to_string(),
+                "Integrated" => "集显模式".to_string(),
+                "Discrete" => "独显直连".to_string(),
+                "Hybrid" => "双显卡混合".to_string(),
+                _ => "—".into(),
+            }
+        } else {
+            // The GPU page can be available for NVAPI tuning alone.
+            // Do not display Hybrid for a device with no MUX support.
+            "—".into()
         };
         quick_tiles.push(QuickTileSpec {
             glyph: "\u{F211}",
@@ -422,12 +450,13 @@ pub(super) fn render_home(
 
     let quick_grid = tile_grid_2col(quick_tiles, c);
 
-    // ---- Section 2: System Maintenance & Protection (balanced 2x2 grid for Public Edition) ----
+    // ---- Section 2: System Maintenance & Protection (balanced 2x2 grid) ----
     let tier_lbl = crate::features::memory_trim::tier_name(s.app.ram_trim_tier);
     let mem_sub = if s.sensors.mem_total_gb > 0.1 {
-        let pct = s.sensors.mem_load_pct.unwrap_or(0);
+        let pct = s.sensors.mem_load_pct.map(|v| format!("{v}%"))
+            .unwrap_or_else(|| "—".into());
         format!(
-            "{pct}% · {:.1}/{:.0} GiB · {tier_lbl}",
+            "{pct} · {:.1}/{:.0} GiB · {tier_lbl}",
             s.sensors.mem_used_gb, s.sensors.mem_total_gb
         )
     } else {
@@ -453,11 +482,11 @@ pub(super) fn render_home(
             on_click: ctx.message(MainMsg::Navigate(Some("cleaner".into()))),
         },
         QuickTileSpec {
-            glyph: "\u{F140}",
-            label: "弹窗拦截".into(),
-            value: hc.popup_summary,
+            glyph: "\u{EA18}",
+            label: t("Security Center"),
+            value: hc.security_summary,
             is_toggle: false,
-            on_click: ctx.message(MainMsg::Navigate(Some("popup_blocker".into()))),
+            on_click: ctx.message(MainMsg::Navigate(Some("security".into()))),
         },
         QuickTileSpec {
             glyph: "\u{E895}",
@@ -482,25 +511,22 @@ pub(super) fn render_home(
     } else {
         cpu_parts.join(" · ")
     };
-    let fans = match (s.sensors.fan1_rpm, s.sensors.fan2_rpm) {
-        (Some(a), Some(b)) if a > 0 || b > 0 => {
-            let a_s = a.to_string();
-            let b_s = b.to_string();
-            Some(tf("{0} / {1} rpm", &[&a_s, &b_s]))
-        }
-        (Some(0), _) => Some(t("Off")),
-        (Some(a), _) => {
-            let a_s = a.to_string();
-            Some(tf("{0} rpm", &[&a_s]))
-        }
-        _ => None,
+    let fans = fan_rpm_pair(s.sensors.fan1_rpm, s.sensors.fan2_rpm).map(|(a,b)|
+        tf("Fans: {0} / {1} rpm", &[&a, &b])
+    );
+    let gpu_state = s.sensors.dgpu_power_state.as_str();
+    let inactive = matches!(gpu_state, "sleeping" | "not_present" | "notpresent");
+    let gpu_temp = match gpu_state {
+        "sleeping" => Some(t("Sleeping")),
+        "not_present" | "notpresent" => Some(t("Discrete GPU not detected")),
+        _ => s.sensors.gpu_temp_c.map(|g| format!("{g}°C")),
     };
-    let gpu_temp = if is_dgpu_inactive(&s.sensors.dgpu_power_state) {
-        Some(t("Sleeping"))
-    } else {
-        s.sensors.gpu_temp_c.map(|g| format!("{g}°C"))
+    let gpu_load = if inactive { None } else {
+        s.sensors.gpu_load_pct.map(|v| format!("{v}%"))
     };
-    let gpu_parts: Vec<String> = [gpu_temp, fans].into_iter().flatten().collect();
+    // Explicitly label independent system fans, including a known zero RPM.
+    // GPU sleep or absence must never erase a valid fan reading.
+    let gpu_parts: Vec<String> = [gpu_temp, gpu_load, fans].into_iter().flatten().collect();
     let gpu_val = if gpu_parts.is_empty() {
         "—".into()
     } else {
@@ -516,17 +542,19 @@ pub(super) fn render_home(
             format!("{hp}%")
         }
     } else {
-        s.power
-            .percent
-            .map(|p| format!("{p}%"))
-            .unwrap_or_else(|| "—".into())
+        "—".into()
     };
 
     let mut mem_parts = Vec::new();
     if let Some(st) = &s.specs.storage_text {
         mem_parts.push(st.clone());
     }
-    if let Some(ram) = s.specs.ram_gb {
+    if s.sensors.mem_total_gb > 0.1 {
+        let usage = format!("{:.1}/{:.0} GiB", s.sensors.mem_used_gb, s.sensors.mem_total_gb);
+        let load = s.sensors.mem_load_pct.map(|v| format!("{v}%"))
+            .unwrap_or_else(|| "—".into());
+        mem_parts.push(format!("{usage} · {load}"));
+    } else if let Some(ram) = s.specs.ram_gb {
         let rs = ram.to_string();
         mem_parts.push(tf("{0} GB RAM", &[&rs]));
     }
@@ -573,7 +601,7 @@ pub(super) fn render_home(
             ),
             hw_cell(
                 "\u{E83F}",
-                &t("Battery"),
+                &t("Battery health"),
                 &bat_val,
                 0,
                 1,
@@ -615,15 +643,36 @@ pub(super) fn render_home(
     }
     out.extend([
         device_card,
-        section_title(&t("Quick settings")),
-        quick_grid,
-        section_title("系统维护与防护"),
-        tools_grid,
         section_title(&t("Hardware")),
         hw_card,
+        section_title(&t("Quick settings")),
+        quick_grid,
+        section_title(&t("System maintenance & protection")),
+        tools_grid,
         tip_card,
     ]);
     out
+}
+
+fn fan_rpm_pair(fan1: Option<u16>, fan2: Option<u16>) -> Option<(String, String)> {
+    if fan1.is_none() && fan2.is_none() {
+        return None;
+    }
+    let label = |rpm: Option<u16>| rpm.map(|n| n.to_string()).unwrap_or_else(|| "—".into());
+    Some((label(fan1), label(fan2)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fan_rpm_pair;
+
+    #[test]
+    fn known_zero_and_missing_fan_readings_remain_distinct() {
+        assert_eq!(fan_rpm_pair(None, None), None);
+        assert_eq!(fan_rpm_pair(Some(0), None), Some(("0".into(), "—".into())));
+        assert_eq!(fan_rpm_pair(None, Some(2700)), Some(("—".into(), "2700".into())));
+        assert_eq!(fan_rpm_pair(Some(0), Some(1500)), Some(("0".into(), "1500".into())));
+    }
 }
 
 fn home_tip(s: &AppSnapshot) -> String {

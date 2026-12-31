@@ -1,4 +1,7 @@
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
+use std::time::{Duration, Instant};
 use windows::core::{BSTR, PCWSTR, VARIANT};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::Com::{
@@ -13,8 +16,10 @@ use windows::Win32::System::Ole::{
 use windows::Win32::System::Variant::{VT_ARRAY, VT_UI1};
 use windows::Win32::System::Wmi::{
     IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator,
-    WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
+    WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
 };
+
+const WMI_QUERY_TIMEOUT_MS: i32 = 5000;
 
 struct ComGuard(bool);
 
@@ -114,7 +119,7 @@ impl OemWmiSession {
         loop {
             let mut objs = [None];
             let mut returned = 0u32;
-            let hr = unsafe { enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned) };
+            let hr = unsafe { enumerator.Next(5000, &mut objs, &mut returned) };
             if hr.is_err() {
                 return Err(format!(
                     "OemWMIMethod enumeration failed (admin rights required): {hr:?}"
@@ -160,19 +165,23 @@ impl OemWmiSession {
         })
     }
 
-    fn exec(&self, input_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    fn exec(&self, req: &WmiReq, gate: &DispatchGate) -> WmiResult {
+        let input_bytes = &req.input;
         let in_params = unsafe { self.in_sig.SpawnInstance(0) }
             .map_err(|e| format!("SpawnInstance failed: {e}"))?;
 
         if put_bytes_prop(&in_params, "u8Input", input_bytes).is_err() {
             // Newer Huawei MateBook BIOSes expose u64Input (uint64 passed as decimal BSTR in WMI)
-            let mut buf = [0u8; 8];
-            let n = input_bytes.len().min(8);
-            buf[..n].copy_from_slice(&input_bytes[..n]);
-            let val = u64::from_le_bytes(buf);
-            put_u64_prop(&in_params, "u64Input", val)?;
+            put_u64_prop(&in_params, "u64Input", legacy_input(input_bytes)?)?;
         }
 
+        // A caller-side transaction mutex is released on timeout. Keep this
+        // second, worker-owned lock until COM actually returns in that case.
+        let _flight = req.flight_lock.map(|name| NamedMutex::acquire(name, 0)).transpose()?;
+        gate.dispatch(|| self.exec_method(&in_params))
+    }
+
+    fn exec_method(&self, in_params: &IWbemClassObject) -> WmiResult {
         let mut out_params: Option<IWbemClassObject> = None;
         unsafe {
             self.services.ExecMethod(
@@ -180,7 +189,7 @@ impl OemWmiSession {
                 &self.method_name,
                 Default::default(),
                 None,
-                &in_params,
+                in_params,
                 Some(&mut out_params),
                 None,
             )
@@ -188,66 +197,292 @@ impl OemWmiSession {
         .map_err(|e| format!("ExecMethod(OemWMIfun) failed: {e}"))?;
 
         let out_params = out_params.ok_or_else(|| "OemWMIfun returned no output".to_string())?;
-        read_bytes_prop(&out_params, "u8Output").or_else(|e| {
-            read_string_prop(&out_params, "u64Output")
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .map(|v| v.to_le_bytes().to_vec())
-                .ok_or(e)
-        })
+        read_oem_output(&out_params)
     }
 }
 
-type WmiReq = (Vec<u8>, std::sync::mpsc::Sender<Result<Vec<u8>, String>>);
+fn legacy_input(input: &[u8]) -> Result<u64, String> {
+    // Commands are zero-padded to 64 bytes. Never truncate a multi-byte fan table.
+    if input.iter().skip(8).any(|&b| b != 0) {
+        return Err("OEM WMI u64Input cannot carry this command".into());
+    }
+    let mut buf = [0u8; 8];
+    let n = input.len().min(8);
+    buf[..n].copy_from_slice(&input[..n]);
+    Ok(u64::from_le_bytes(buf))
+}
 
-fn oem_wmi_sender() -> &'static std::sync::Mutex<std::sync::mpsc::Sender<WmiReq>> {
-    static WORKER: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<WmiReq>>> =
-        std::sync::OnceLock::new();
+use crate::native::named_mutex::Guard as NamedMutex;
+
+const UNKNOWN_MARKER: &str = "[WMI_RESULT_UNKNOWN]";
+
+/// Survives BiosError::Display and callers adding context to a String error.
+pub fn is_result_unknown(error: &str) -> bool {
+    error.contains(UNKNOWN_MARKER)
+}
+
+pub(crate) fn result_unknown(detail: impl std::fmt::Display) -> String {
+    format!("{UNKNOWN_MARKER} OEM WMI result unknown: {detail}")
+}
+
+type WmiResult = Result<Vec<u8>, String>;
+const OEM_TIMEOUT: Duration = Duration::from_secs(10);
+const PENDING: u8 = 0;
+const DISPATCHED: u8 = 1;
+const CANCELLED: u8 = 2;
+
+// The caller and the worker must agree which side won. A clock check alone
+// leaves a race between recv_timeout and entry into the non-cancellable COM call.
+struct DispatchGate {
+    deadline: Instant,
+    phase: AtomicU8,
+}
+
+impl DispatchGate {
+    fn new(deadline: Instant) -> Self {
+        Self { deadline, phase: AtomicU8::new(PENDING) }
+    }
+
+    fn check_pending(&self) -> Result<(), String> {
+        if self.phase.load(Ordering::Acquire) != PENDING || Instant::now() >= self.deadline {
+            return Err("OEM WMI request expired before dispatch".into());
+        }
+        Ok(())
+    }
+
+    fn dispatch(&self, exec: impl FnOnce() -> WmiResult) -> WmiResult {
+        self.check_pending()?;
+        self.phase
+            .compare_exchange(PENDING, DISPATCHED, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| "OEM WMI request cancelled before dispatch".to_string())?;
+        // Preparation, including a stale-session reconnect, may have consumed
+        // the entire budget even when the waiting thread has not run yet.
+        if Instant::now() >= self.deadline {
+            self.phase.store(CANCELLED, Ordering::Release);
+            return Err("OEM WMI request expired before dispatch".into());
+        }
+        exec().map_err(result_unknown)
+    }
+
+    fn cancel(&self, reason: &str) -> String {
+        match self.phase.compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire) {
+            Err(DISPATCHED) => result_unknown(reason),
+            _ => format!("{reason} before dispatch"),
+        }
+    }
+}
+
+struct WmiReq {
+    input: Vec<u8>,
+    flight_lock: Option<&'static str>,
+    gate: Arc<DispatchGate>,
+    reply: mpsc::Sender<WmiResult>,
+}
+
+fn execute_request<S>(
+    session: &mut Option<S>,
+    gate: &DispatchGate,
+    mut open: impl FnMut() -> Result<S, String>,
+    mut exec: impl FnMut(&S, &DispatchGate) -> WmiResult,
+) -> WmiResult {
+    let mut retried = false;
+    loop {
+        gate.check_pending()?;
+        if session.is_none() {
+            *session = Some(open()?);
+        }
+        gate.check_pending()?;
+        let result = exec(session.as_ref().unwrap(), gate);
+        if result.is_ok() {
+            return result;
+        }
+        *session = None;
+        // Only preparation can be retried. ExecMethod may have applied a write
+        // even when the transport or the output decoder returned an error.
+        if retried || gate.phase.load(Ordering::Acquire) != PENDING {
+            return result;
+        }
+        retried = true;
+    }
+}
+
+fn oem_wmi_sender() -> &'static mpsc::Sender<WmiReq> {
+    static WORKER: OnceLock<mpsc::Sender<WmiReq>> = OnceLock::new();
     WORKER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<WmiReq>();
-        std::thread::spawn(move || {
-            crate::native::win32::opt_out_thread_efficiency_mode(true);
-            let _com = ComGuard::init_mta();
-            let mut session: Option<OemWmiSession> = None;
-            while let Ok((input, reply_tx)) = rx.recv() {
-                if session.is_none() {
-                    match OemWmiSession::open() {
-                        Ok(s) => session = Some(s),
-                        Err(e) => {
-                            let _ = reply_tx.send(Err(e));
-                            continue;
-                        }
-                    }
+        let (tx, rx) = mpsc::channel::<WmiReq>();
+        let _ = std::thread::Builder::new()
+            .name("md-oem-wmi".into())
+            .spawn(move || {
+                crate::native::win32::opt_out_thread_efficiency_mode(true);
+                let com = ComGuard::init_mta();
+                let mut session: Option<OemWmiSession> = None;
+                while let Ok(req) = rx.recv() {
+                    let res = match &com {
+                        Ok(_) => execute_request(
+                            &mut session,
+                            &req.gate,
+                            OemWmiSession::open,
+                            |s, gate| s.exec(&req, gate),
+                        ),
+                        Err(e) => Err(e.clone()),
+                    };
+                    let _ = req.reply.send(res);
                 }
-                let res = match session.as_ref().unwrap().exec(&input) {
-                    Ok(v) => Ok(v),
-                    Err(_) => {
-                        // Session may have gone stale after sleep/WMI restart — reconnect once
-                        session = OemWmiSession::open().ok();
-                        match session.as_ref() {
-                            Some(s) => s.exec(&input),
-                            None => Err("OemWMIMethod reconnect failed".into()),
-                        }
-                    }
-                };
-                let _ = reply_tx.send(res);
-            }
-        });
-        std::sync::Mutex::new(tx)
+            });
+        tx
     })
 }
 
 pub fn invoke_oem_wmi_fun(input_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-    {
-        let tx = oem_wmi_sender()
-            .lock()
-            .map_err(|_| "WMI worker lock poisoned".to_string())?;
-        tx.send((input_bytes.to_vec(), reply_tx))
-            .map_err(|_| "WMI worker channel closed".to_string())?;
+    invoke_oem_wmi_fun_with_lock(input_bytes, None)
+}
+
+pub(crate) fn invoke_oem_wmi_fun_with_lock(
+    input_bytes: &[u8],
+    flight_lock: Option<&'static str>,
+) -> Result<Vec<u8>, String> {
+    let gate = Arc::new(DispatchGate::new(Instant::now() + OEM_TIMEOUT));
+    let (reply, rx) = mpsc::channel();
+    let req = WmiReq {
+        input: input_bytes.to_vec(),
+        flight_lock,
+        gate: Arc::clone(&gate),
+        reply,
+    };
+    oem_wmi_sender()
+        .send(req)
+        .map_err(|_| "WMI worker channel closed".to_string())?;
+    wait_for_reply(&gate, rx)
+}
+
+fn wait_for_reply(gate: &DispatchGate, rx: mpsc::Receiver<WmiResult>) -> WmiResult {
+    match rx.recv_timeout(gate.deadline.saturating_duration_since(Instant::now())) {
+        Ok(res) => res,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(gate.cancel("WMI call timed out (10s)")),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(gate.cancel("WMI worker dropped reply")),
     }
-    reply_rx
-        .recv()
-        .map_err(|_| "WMI worker dropped reply".to_string())?
+}
+
+#[cfg(test)]
+mod oem_tests {
+    use super::*;
+
+    #[test]
+    fn expired_queue_entry_never_opens_a_session_or_executes() {
+        let gate = DispatchGate::new(Instant::now());
+        let (_tx, rx) = mpsc::channel();
+        assert!(!is_result_unknown(&wait_for_reply(&gate, rx).unwrap_err()));
+        let result = execute_request::<()>(
+            &mut None,
+            &gate,
+            || panic!("opened expired request"),
+            |_, _| panic!("executed expired request"),
+        );
+        assert!(result.is_err());
+        let expired = DispatchGate::new(Instant::now());
+        assert!(expired.dispatch(|| panic!("deadline ignored")).is_err());
+    }
+
+    #[test]
+    fn cancellation_during_preparation_or_reconnect_prevents_dispatch() {
+        let gate = DispatchGate::new(Instant::now() + OEM_TIMEOUT);
+        let result = execute_request(&mut Some(()), &gate, || Ok(()), |_, gate| {
+            assert!(!is_result_unknown(&gate.cancel("timeout")));
+            gate.dispatch(|| panic!("cancelled write"))
+        });
+        assert!(result.is_err());
+
+        let gate = DispatchGate::new(Instant::now() + OEM_TIMEOUT);
+        let mut attempts = 0;
+        let result = execute_request(
+            &mut Some(()),
+            &gate,
+            || {
+                gate.cancel("timeout");
+                Ok(())
+            },
+            |_, _| {
+                attempts += 1;
+                Err("stale input signature".into())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn only_pre_dispatch_failure_can_reconnect() {
+        let gate = DispatchGate::new(Instant::now() + OEM_TIMEOUT);
+        let mut session = Some(false);
+        let mut calls = 0;
+        let result = execute_request(&mut session, &gate, || Ok(true), |fresh, gate| {
+            if !*fresh {
+                return Err("stale input signature".into());
+            }
+            gate.dispatch(|| {
+                calls += 1;
+                Err("lost output after ExecMethod".into())
+            })
+        });
+        assert!(is_result_unknown(&result.unwrap_err()));
+        assert_eq!(calls, 1);
+        assert!(session.is_none());
+    }
+
+    #[test]
+    fn missing_reply_after_dispatch_is_unknown_and_never_replayed() {
+        let gate = DispatchGate::new(Instant::now() + OEM_TIMEOUT);
+        let mut calls = 0;
+        let err = execute_request(
+            &mut Some(()),
+            &gate,
+            || panic!("reconnected after dispatch"),
+            |_, gate| gate.dispatch(|| {
+                calls += 1;
+                assert!(is_result_unknown(&gate.cancel("timeout")));
+                let (tx, rx) = mpsc::channel();
+                drop(tx);
+                assert!(is_result_unknown(&wait_for_reply(gate, rx).unwrap_err()));
+                Err("COM failure".into())
+            }),
+        ).unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(is_result_unknown(&format!("other context: {err}")));
+        assert!(!is_result_unknown("WMI call timed out before dispatch"));
+    }
+
+    #[test]
+    fn expired_wait_with_an_outstanding_reply_preserves_unknown_status() {
+        let mut gate = DispatchGate::new(Instant::now() + OEM_TIMEOUT);
+        gate.dispatch(|| Ok(vec![0])).unwrap();
+        gate.deadline = Instant::now();
+        let (late_reply, rx) = mpsc::channel();
+        let error = wait_for_reply(&gate, rx).unwrap_err();
+        assert!(is_result_unknown(&error));
+        assert!(late_reply.send(Ok(vec![0])).is_err());
+    }
+
+    #[test]
+    fn legacy_input_only_accepts_lossless_commands() {
+        let mut input = [0; 64];
+        input[..3].copy_from_slice(&[0x02, 0x08, 0x01]);
+        assert_eq!(legacy_input(&input), Ok(0x010802));
+        input[..3].copy_from_slice(&[0x04, 0x11, 0x01]);
+        input[12] = 100;
+        assert!(legacy_input(&input).is_err());
+    }
+
+    #[test]
+    fn named_mutex_excludes_another_owner_until_drop() {
+        let name = format!(r"Local\MagicDeck_test_mutex_{}", std::process::id());
+        let contender = || std::thread::scope(|scope| {
+            scope.spawn(|| NamedMutex::acquire(&name, 0).map(drop)).join().unwrap()
+        });
+        let guard = NamedMutex::acquire(&name, 0).unwrap();
+        assert!(contender().is_err());
+        drop(guard);
+        assert!(contender().is_ok());
+    }
 }
 
 struct EventHandleGuard(isize);
@@ -431,7 +666,7 @@ pub fn query_first_string(scope: &str, wql: &str, prop: &str) -> Result<String, 
 
     let mut objs: [Option<IWbemClassObject>; 1] = [None];
     let mut returned = 0u32;
-    let hr = unsafe { enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned) };
+    let hr = unsafe { enumerator.Next(WMI_QUERY_TIMEOUT_MS, &mut objs, &mut returned) };
     if hr.is_err() || returned == 0 {
         return Err("WMI query returned no rows".into());
     }
@@ -569,32 +804,43 @@ fn put_bytes_prop(obj: &IWbemClassObject, name: &str, bytes: &[u8]) -> Result<()
     Ok(())
 }
 
-fn read_bytes_prop(obj: &IWbemClassObject, name: &str) -> Result<Vec<u8>, String> {
+fn read_oem_output(obj: &IWbemClassObject) -> WmiResult {
+    let name = "u8Output";
     let wname: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     let mut var = VARIANT::new();
     let hr = unsafe { obj.Get(PCWSTR(wname.as_ptr()), 0, &mut var, None, None) };
     if hr.is_err() {
-        return Err(format!("WMI Get({name}) failed: {hr:?}"));
+        // Fall back only for a missing byte property. A malformed byte array
+        // must never be interpreted as a successful legacy command.
+        return read_string_prop(obj, "u64Output")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|v| v.to_le_bytes().to_vec())
+            .ok_or_else(|| format!("WMI Get({name}) failed: {hr:?}"));
     }
     unsafe {
         let raw = &*(var.as_raw() as *const _ as *const RawSafeArrayVariant);
         let sa = raw.parray;
-        if raw.vt != (VT_ARRAY.0 | VT_UI1.0) || sa.is_null() {
-            Ok(Vec::new())
-        } else {
-            let lb = SafeArrayGetLBound(sa, 1).unwrap_or(0);
-            let ub = SafeArrayGetUBound(sa, 1).unwrap_or(-1);
-            let count = (ub - lb + 1).max(0) as usize;
-            let mut vec = vec![0u8; count];
-            if count > 0 {
-                let mut raw_ptr: *mut std::ffi::c_void = null_mut();
-                if SafeArrayAccessData(sa, &mut raw_ptr).is_ok() && !raw_ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(raw_ptr as *const u8, vec.as_mut_ptr(), count);
-                    let _ = SafeArrayUnaccessData(sa);
-                }
-            }
-            Ok(vec)
+        if raw.vt != (VT_ARRAY.0 | VT_UI1.0) || sa.is_null()
+            || (*sa).cDims != 1 || (*sa).cbElements != 1
+        {
+            return Err(format!("WMI Get({name}) expected a byte array"));
         }
+        let lb = SafeArrayGetLBound(sa, 1).map_err(|e| e.to_string())?;
+        let ub = SafeArrayGetUBound(sa, 1).map_err(|e| e.to_string())?;
+        let count = i64::from(ub) - i64::from(lb) + 1;
+        if count <= 0 || count > isize::MAX as i64 {
+            return Err(format!("WMI Get({name}) returned an invalid array length"));
+        }
+        // Never turn a failed SAFEARRAY access into a synthetic BIOS status 0.
+        let mut raw_ptr: *mut std::ffi::c_void = null_mut();
+        SafeArrayAccessData(sa, &mut raw_ptr).map_err(|e| e.to_string())?;
+        let bytes = if raw_ptr.is_null() {
+            Err(format!("WMI Get({name}) returned a null array"))
+        } else {
+            Ok(std::slice::from_raw_parts(raw_ptr.cast::<u8>(), count as usize).to_vec())
+        };
+        SafeArrayUnaccessData(sa).map_err(|e| e.to_string())?;
+        bytes
     }
 }
 
@@ -614,7 +860,7 @@ pub fn read_display_brightness() -> Option<u8> {
     };
     let mut objects = [None; 1];
     let mut returned = 0u32;
-    let hr = unsafe { enum_obj.Next(WBEM_INFINITE, &mut objects, &mut returned) };
+    let hr = unsafe { enum_obj.Next(WMI_QUERY_TIMEOUT_MS, &mut objects, &mut returned) };
     if hr.is_err() || returned == 0 {
         return None;
     }
@@ -654,7 +900,7 @@ pub fn set_display_brightness(percent: u8) -> Result<(), String> {
     };
     let mut objects = [None; 1];
     let mut returned = 0u32;
-    let hr = unsafe { enum_obj.Next(WBEM_INFINITE, &mut objects, &mut returned) };
+    let hr = unsafe { enum_obj.Next(WMI_QUERY_TIMEOUT_MS, &mut objects, &mut returned) };
     if hr.is_err() || returned == 0 {
         return Err("No WmiMonitorBrightnessMethods instance found".into());
     }
@@ -724,4 +970,282 @@ pub fn step_display_brightness(delta: i32) -> Result<u8, String> {
     let next = (cur as i32 + delta).clamp(0, 100) as u8;
     set_display_brightness(next)?;
     Ok(next)
+}
+
+/// Generic read/write helpers for native WMI COM consumers (Security Center, Defender, Firewall).
+/// Avoids spawning PowerShell for routine status queries and preference writes.
+pub struct WmiRow {
+    obj: IWbemClassObject,
+    // Keep the COM apartment alive until every IWbemClassObject drops (fields drop in declaration order).
+    _com: std::rc::Rc<ComGuard>,
+}
+
+impl WmiRow {
+    pub fn string(&self, name: &str) -> Option<String> {
+        read_string_prop(&self.obj, name)
+    }
+
+    pub fn u32(&self, name: &str) -> Option<u32> {
+        read_u32_prop(&self.obj, name)
+    }
+
+    pub fn bool(&self, name: &str) -> Option<bool> {
+        read_bool_prop(&self.obj, name)
+    }
+
+    pub fn u32_array(&self, name: &str) -> Option<Vec<u32>> {
+        let wname: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut var = VARIANT::new();
+        if unsafe { self.obj.Get(PCWSTR(wname.as_ptr()), 0, &mut var, None, None) }.is_err() {
+            return None;
+        }
+        unsafe {
+            let raw = &*(var.as_raw() as *const _ as *const RawSafeArrayVariant);
+            let sa = raw.parray;
+            let elem_vt = raw.vt & !VT_ARRAY.0;
+            if (raw.vt & VT_ARRAY.0) == 0 || sa.is_null() {
+                return None;
+            }
+            let lb = SafeArrayGetLBound(sa, 1).ok()?;
+            let ub = SafeArrayGetUBound(sa, 1).ok()?;
+            if ub < lb {
+                return Some(Vec::new());
+            }
+            let count = i64::from(ub) - i64::from(lb) + 1;
+            if count <= 0 || count > isize::MAX as i64 {
+                return None;
+            }
+            let count = count as usize;
+            let mut ptr: *mut std::ffi::c_void = null_mut();
+            if SafeArrayAccessData(sa, &mut ptr).is_err() || ptr.is_null() {
+                return None;
+            }
+            let out = match elem_vt {
+                19 => Some(std::slice::from_raw_parts(ptr as *const u32, count).to_vec()), // VT_UI4
+                3 => Some(
+                    std::slice::from_raw_parts(ptr as *const i32, count)
+                        .iter()
+                        .map(|&v| v as u32)
+                        .collect(),
+                ), // VT_I4
+                17 => Some(
+                    std::slice::from_raw_parts(ptr as *const u8, count)
+                        .iter()
+                        .map(|&v| v as u32)
+                        .collect(),
+                ), // VT_UI1
+                _ => None,
+            };
+            let _ = SafeArrayUnaccessData(sa);
+            out
+        }
+    }
+
+    pub fn string_array(&self, name: &str) -> Option<Vec<String>> {
+        let wname: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut var = VARIANT::new();
+        if unsafe { self.obj.Get(PCWSTR(wname.as_ptr()), 0, &mut var, None, None) }.is_err() {
+            return None;
+        }
+        unsafe {
+            let raw = &*(var.as_raw() as *const _ as *const RawSafeArrayVariant);
+            let sa = raw.parray;
+            let vt_bstr = windows::Win32::System::Variant::VT_BSTR.0;
+            if raw.vt != (VT_ARRAY.0 | vt_bstr) || sa.is_null() {
+                return None;
+            }
+            let lb = SafeArrayGetLBound(sa, 1).ok()?;
+            let ub = SafeArrayGetUBound(sa, 1).ok()?;
+            if ub < lb {
+                return Some(Vec::new());
+            }
+            let count = i64::from(ub) - i64::from(lb) + 1;
+            if count <= 0 || count > isize::MAX as i64 {
+                return None;
+            }
+            let count = count as usize;
+            let mut ptr: *mut std::ffi::c_void = null_mut();
+            if SafeArrayAccessData(sa, &mut ptr).is_err() || ptr.is_null() {
+                return None;
+            }
+            let slots = std::slice::from_raw_parts(ptr as *const *const u16, count);
+            let mut out = Vec::with_capacity(count);
+            for &raw_bstr in slots {
+                if !raw_bstr.is_null() {
+                    let borrowed = std::mem::ManuallyDrop::new(BSTR::from_raw(raw_bstr));
+                    out.push(borrowed.to_string());
+                }
+            }
+            let _ = SafeArrayUnaccessData(sa);
+            Some(out)
+        }
+    }
+
+    /// Parses a CIM datetime string (`YYYYMMDDHHMMSS.ffffff±OOO`) to Unix epoch seconds.
+    pub fn cim_datetime_unix(&self, name: &str) -> Option<i64> {
+        let raw = self.string(name)?;
+        parse_cim_datetime_unix(&raw)
+    }
+}
+
+pub fn parse_cim_datetime_unix(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 25 || s.starts_with("****") || s.starts_with("16010101") {
+        return None;
+    }
+    let year: i32 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(4..6)?.parse().ok()?;
+    let day: u32 = s.get(6..8)?.parse().ok()?;
+    let hour: u32 = s.get(8..10)?.parse().ok()?;
+    let min: u32 = s.get(10..12)?.parse().ok()?;
+    let sec: u32 = s.get(12..14)?.parse().ok()?;
+    let sign = match s.as_bytes().get(21)? {
+        b'+' => 1i64,
+        b'-' => -1i64,
+        _ => return None,
+    };
+    let tz_mins: i64 = s.get(22..25)?.parse().ok()?;
+    let date = chrono::NaiveDate::from_ymd_opt(year, month, day)?;
+    let dt = date.and_hms_opt(hour, min, sec)?;
+    let local_ts = dt.and_utc().timestamp();
+    Some(local_ts - sign * tz_mins * 60)
+}
+
+/// Executes a read-only WQL query and returns up to `max_rows` rows (bounded to avoid runaway memory).
+pub fn query_rows(scope: &str, wql: &str, timeout_ms: i32, max_rows: usize) -> Result<Vec<WmiRow>, String> {
+    let com = std::rc::Rc::new(ComGuard::init_mta()?);
+    let services = connect(scope)?;
+    let lang = BSTR::from("WQL");
+    let query = BSTR::from(wql);
+    let enumerator: IEnumWbemClassObject = unsafe {
+        services.ExecQuery(
+            &lang,
+            &query,
+            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+            None,
+        )
+    }
+    .map_err(|e| format!("WMI ExecQuery({scope}) failed: {e}"))?;
+
+    let mut rows = Vec::new();
+    while rows.len() < max_rows {
+        let mut objs: [Option<IWbemClassObject>; 1] = [None];
+        let mut returned = 0u32;
+        let hr = unsafe { enumerator.Next(timeout_ms, &mut objs, &mut returned) };
+        if hr.is_err() || returned == 0 {
+            break;
+        }
+        if let Some(obj) = objs[0].take() {
+            rows.push(WmiRow {
+                obj,
+                _com: std::rc::Rc::clone(&com),
+            });
+        }
+    }
+    drop(enumerator);
+    drop(services);
+    Ok(rows)
+}
+
+pub enum WmiArg {
+    Bool(bool),
+    U32(u32),
+    StringArray(Vec<String>),
+}
+
+/// Executes a static WMI class method (`class_name.method_name`) with typed input arguments.
+/// Returns the raw HRESULT on failure so callers can classify access-denied / tamper-protected errors.
+pub fn exec_static_method(
+    scope: &str,
+    class_name: &str,
+    method_name: &str,
+    args: &[(&str, WmiArg)],
+) -> Result<(), (i32, String)> {
+    let _com = ComGuard::init_mta().map_err(|e| (-1, e))?;
+    let services = connect(scope).map_err(|e| (-1, e))?;
+    let mut class_obj: Option<IWbemClassObject> = None;
+    unsafe {
+        services.GetObject(
+            &BSTR::from(class_name),
+            Default::default(),
+            None,
+            Some(&mut class_obj),
+            None,
+        )
+    }
+    .map_err(|e| (e.code().0, format!("GetObject({class_name}) failed: {e}")))?;
+    let class_obj = class_obj.ok_or_else(|| (-1, format!("{class_name} class object was null")))?;
+
+    let wmethod: Vec<u16> = method_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut in_sig: Option<IWbemClassObject> = None;
+    unsafe { class_obj.GetMethod(PCWSTR(wmethod.as_ptr()), 0, &mut in_sig, null_mut()) }
+        .map_err(|e| (e.code().0, format!("GetMethod({method_name}) failed: {e}")))?;
+    let in_sig = in_sig.ok_or_else(|| (-1, format!("{method_name} input signature was null")))?;
+    let in_inst = unsafe { in_sig.SpawnInstance(0) }
+        .map_err(|e| (e.code().0, format!("SpawnInstance({method_name}) failed: {e}")))?;
+
+    for (name, val) in args {
+        let wname: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let var = match val {
+            WmiArg::Bool(b) => VARIANT::from(*b),
+            WmiArg::U32(u) => VARIANT::from(*u as i32),
+            WmiArg::StringArray(items) => build_bstr_safearray_variant(items)
+                .map_err(|e| (-1, format!("Build SAFEARRAY({name}) failed: {e}")))?,
+        };
+        unsafe { in_inst.Put(PCWSTR(wname.as_ptr()), 0, &var, 0) }
+            .map_err(|e| (e.code().0, format!("WMI Put({name}) failed: {e}")))?;
+    }
+
+    let mut out_params: Option<IWbemClassObject> = None;
+    unsafe {
+        services.ExecMethod(
+            &BSTR::from(class_name),
+            &BSTR::from(method_name),
+            Default::default(),
+            None,
+            &in_inst,
+            Some(&mut out_params),
+            None,
+        )
+    }
+    .map_err(|e| (e.code().0, format!("ExecMethod({class_name}.{method_name}) failed: {e}")))?;
+
+    if let Some(out) = out_params {
+        if let Some(rv) = read_u32_prop(&out, "ReturnValue") {
+            if rv != 0 {
+                return Err((rv as i32, format!("{class_name}.{method_name} returned {rv}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_bstr_safearray_variant(items: &[String]) -> Result<VARIANT, String> {
+    let vt_bstr = windows::Win32::System::Variant::VT_BSTR;
+    let sa = unsafe { SafeArrayCreateVector(vt_bstr, 0, items.len() as u32) };
+    if sa.is_null() {
+        return Err("SafeArrayCreateVector(VT_BSTR) failed".into());
+    }
+    let mut ptr: *mut std::ffi::c_void = null_mut();
+    let hr = unsafe { SafeArrayAccessData(sa, &mut ptr) };
+    if hr.is_err() || ptr.is_null() {
+        unsafe {
+            let _ = SafeArrayDestroy(sa);
+        }
+        return Err(format!("SafeArrayAccessData failed: {hr:?}"));
+    }
+    unsafe {
+        let slots = std::slice::from_raw_parts_mut(ptr as *mut *const u16, items.len());
+        for (slot, s) in slots.iter_mut().zip(items.iter()) {
+            *slot = BSTR::from(s.as_str()).into_raw();
+        }
+        let _ = SafeArrayUnaccessData(sa);
+    }
+    let mut var = VARIANT::new();
+    unsafe {
+        let raw = &mut *(&mut var as *mut VARIANT as *mut RawSafeArrayVariant);
+        raw.vt = VT_ARRAY.0 | vt_bstr.0;
+        raw.parray = sa;
+    }
+    Ok(var)
 }

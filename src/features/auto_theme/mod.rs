@@ -1,0 +1,11 @@
+pub mod config;
+pub mod cursor;
+pub mod notify;
+#[cfg(windows)] pub(crate) mod settings;
+#[cfg(feature="auto-theme-p5")] pub mod coordinator;
+#[cfg(feature="auto-theme-p5")] pub mod schedule;
+#[cfg(feature="auto-theme-p5")] pub mod provider;
+#[cfg(feature="auto-theme-p5")] pub mod location_policy;
+#[cfg(all(windows,feature="auto-theme-p5"))] pub mod windows_clock;
+#[cfg(all(windows,feature="auto-theme-p5"))] pub mod location;
+#[cfg(all(windows,feature="auto-theme-p5"))] pub mod tray;

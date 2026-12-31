@@ -7,13 +7,16 @@
 
 use crate::maintenance::logger;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_RECORDS: usize = 500;
@@ -234,9 +237,62 @@ pub struct PopupRule {
     #[serde(default)]
     pub hit_count: u64,
     #[serde(default)]
+    pub matched_count: u64,
+    #[serde(default)]
+    pub log_only_count: u64,
+    #[serde(default)]
+    pub confirmed_count: u64,
+    #[serde(default)]
+    pub unconfirmed_count: u64,
+    #[serde(default)]
     pub last_hit_ts: Option<i64>,
     #[serde(default)]
     pub source: RuleSource,
+}
+
+pub fn is_generic_window_class(window_class: &str) -> bool {
+    let cls = window_class.trim().to_ascii_lowercase();
+    matches!(
+        cls.as_str(),
+        "" | "#32770" | "window" | "dialog" | "directuihwnd" | "cabinetwclass"
+            | "applicationframewindow" | "chrome_widgetwin_0" | "chrome_widgetwin_1"
+            | "qt5qwindowicon" | "qt6qwindowicon" | "hwndwrapper"
+    ) || cls.starts_with("hwndwrapper[")
+}
+
+pub fn is_auxiliary_window_class(window_class: &str, title: &str) -> bool {
+    let cls = window_class.trim().to_ascii_lowercase();
+    if matches!(
+        cls.as_str(),
+        "#32768" | "tooltips_class32" | "sysshadow" | "dropdown" | "combolbox" | "popuphost"
+            | "dragdropwindow" | "ghost" | "ime" | "msctfime ui"
+    ) {
+        return true;
+    }
+    cls.contains("tooltip") || cls.contains("shadow") || (cls.contains("menu") && title.trim().is_empty())
+}
+
+pub fn is_protected_window_content(title: &str, window_class: &str) -> bool {
+    let t = title.trim().to_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    const GUARD_WORDS: &[&str] = &[
+        "登录", "登陆", "sign in", "log in", "密码", "password",
+        "保存", "另存为", "save as", "是否保存",
+        "用户账户控制", "uac", "权限", "管理员", "authorization",
+        "病毒", "木马", "隔离", "安全中心", "威胁", "火绒", "defender", "bitlocker",
+    ];
+    let cls = window_class.trim().to_ascii_lowercase();
+    if cls == "credential dialog xaml host" {
+        return true;
+    }
+    GUARD_WORDS.iter().any(|w| t.contains(w))
+}
+
+fn has_meaningful_matcher(raw: &str) -> bool {
+    raw.chars()
+        .any(|c| !c.is_whitespace() && !matches!(c, '*' | '?' | '\\' | '/'))
 }
 
 impl PopupRule {
@@ -322,6 +378,27 @@ impl PopupRule {
         }
         true
     }
+
+    /// Prevents closing/hiding when the rule relies solely on a generic window class without
+    /// a real title pattern or path constraint.
+    pub fn is_safe_to_enforce(&self) -> bool {
+        if self.action == RuleAction::LogOnly {
+            return true;
+        }
+        let has_title = self
+            .title_match
+            .as_ref()
+            .is_some_and(|t| has_meaningful_matcher(&t.pattern));
+        let has_path = self
+            .path_contains
+            .as_deref()
+            .is_some_and(has_meaningful_matcher);
+        let specific_class = self
+            .window_class
+            .as_deref()
+            .is_some_and(|c| has_meaningful_matcher(c) && !is_generic_window_class(c));
+        has_title || has_path || specific_class
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -374,13 +451,13 @@ impl WindowRecord {
     }
 
     pub fn to_rule(&self) -> PopupRule {
-        let title_trimmed = self.title.trim();
+        let title_trimmed = self.title.trim().trim_end_matches('…').trim();
         let title_match = if title_trimmed.is_empty() {
             None
         } else {
             Some(TitleMatch {
                 mode: TitleMatchMode::Contains,
-                pattern: truncate_chars(title_trimmed, 48),
+                pattern: truncate_chars_plain(title_trimmed, 48),
             })
         };
         let display_name = if !title_trimmed.is_empty() {
@@ -406,8 +483,13 @@ impl WindowRecord {
             position: self.position,
             max_size: safe_max_size(self.width, self.height),
             require_popup_or_topmost: self.has_popup_trait,
-            action: RuleAction::Close,
+            // Default to Hide for safety; Close requires explicit user selection.
+            action: RuleAction::Hide,
             hit_count: 0,
+            matched_count: 0,
+            log_only_count: 0,
+            confirmed_count: 0,
+            unconfirmed_count: 0,
             last_hit_ts: None,
             source: RuleSource::FromRecord,
         }
@@ -495,7 +577,7 @@ pub struct PickedWindowInfo {
 
 impl PickedWindowInfo {
     pub fn to_rule(&self) -> PopupRule {
-        let title_trimmed = self.title.trim();
+        let title_trimmed = self.title.trim().trim_end_matches('…').trim();
         let display_name = if !title_trimmed.is_empty() {
             truncate_chars(title_trimmed, 24)
         } else if !self.window_class.is_empty() {
@@ -520,18 +602,135 @@ impl PickedWindowInfo {
             } else {
                 Some(TitleMatch {
                     mode: TitleMatchMode::Contains,
-                    pattern: truncate_chars(title_trimmed, 48),
+                    pattern: truncate_chars_plain(title_trimmed, 48),
                 })
             },
             position: self.position,
             max_size: safe_max_size(self.width, self.height),
             require_popup_or_topmost: self.has_popup_trait,
-            action: RuleAction::Close,
+            action: RuleAction::Hide,
             hit_count: 0,
+            matched_count: 0,
+            log_only_count: 0,
+            confirmed_count: 0,
+            unconfirmed_count: 0,
             last_hit_ts: None,
             source: RuleSource::Picked,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PopupBehaviorStatus {
+    pub enabled: bool,
+    pub record_enabled: bool,
+    pub paused: bool,
+    pub pause_until_ts: Option<i64>,
+    pub watcher_healthy: bool,
+    pub actionable_rule_count: usize,
+    pub log_only_rule_count: usize,
+    pub total_rule_count: usize,
+}
+
+impl PopupBehaviorStatus {
+    pub fn from_parts(
+        cfg: &PopupConfig,
+        rules: &[PopupRule],
+        now_ts: i64,
+        watcher_healthy: bool,
+    ) -> Self {
+        let paused = cfg.is_paused(now_ts);
+        let actionable_rule_count = rules
+            .iter()
+            .filter(|r| r.enabled && matches!(r.action, RuleAction::Close | RuleAction::Hide))
+            .count();
+        let log_only_rule_count = rules
+            .iter()
+            .filter(|r| r.enabled && r.action == RuleAction::LogOnly)
+            .count();
+        Self {
+            enabled: cfg.enabled,
+            record_enabled: cfg.record_enabled,
+            paused,
+            pause_until_ts: cfg.pause_until_ts.filter(|&t| t > now_ts),
+            watcher_healthy,
+            actionable_rule_count,
+            log_only_rule_count,
+            total_rule_count: rules.len(),
+        }
+    }
+
+    pub fn status_label(&self) -> String {
+        let active_need = self.record_enabled
+            || (self.enabled && !self.paused && self.actionable_rule_count > 0);
+        if active_need && !self.watcher_healthy {
+            return "监听异常".into();
+        }
+        if self.paused {
+            let until = self
+                .pause_until_ts
+                .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                .map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string())
+                .unwrap_or_else(|| "稍后".into());
+            return if self.record_enabled {
+                format!("暂停至 {until}（仍在记录）")
+            } else {
+                format!("暂停至 {until}")
+            };
+        }
+        if !self.enabled {
+            return if self.record_enabled {
+                "已关闭（仅记录）".into()
+            } else {
+                "已关闭".into()
+            };
+        }
+        if self.actionable_rule_count > 0 {
+            "拦截中".into()
+        } else if self.log_only_rule_count > 0 || self.record_enabled {
+            "仅记录".into()
+        } else {
+            "暂无规则".into()
+        }
+    }
+}
+
+/// Previews which historical records a draft rule would match before enabling it.
+pub fn preview_rule_matches(rule: &PopupRule, records: &[WindowRecord]) -> (usize, u64, Vec<String>) {
+    let mut matched = 0usize;
+    let mut appearances = 0u64;
+    let mut skips = Vec::new();
+    if is_hard_protected_exe(&rule.exe_name) {
+        skips.push("属于系统受保护进程".into());
+        return (0, 0, skips);
+    }
+    if !rule.is_safe_to_enforce() {
+        skips.push("仅匹配通用窗口类，确认后建议仅记录或补充标题".into());
+    }
+    for rec in records {
+        let cand = WindowCandidate {
+            hwnd: 0,
+            pid: 0,
+            exe_name: rec.exe_name.clone(),
+            full_path: rec.full_path.clone(),
+            app_name: rec.app_name.clone(),
+            window_class: rec.window_class.clone(),
+            title: rec.title.clone(),
+            width: rec.width,
+            height: rec.height,
+            work_width: 1920,
+            work_height: 1080,
+            position: rec.position,
+            has_popup_trait: rec.has_popup_trait,
+            is_fullscreen_like: false,
+            is_protected: false,
+        };
+        if rule.matches_candidate(&cand) {
+            matched += 1;
+            appearances = appearances.saturating_add(rec.count);
+        }
+    }
+    (matched, appearances, skips)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -553,6 +752,55 @@ pub struct PopupStatus {
     pub record_enabled: bool,
     pub record_count: usize,
 }
+
+/// Lightweight, read-only state for the security overview. The timestamp is
+/// retained even after expiration so callers can recompute pause state
+/// without rereading disk. No watcher or history data is loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PopupSummary {
+    pub configured: bool,
+    pub enabled: bool,
+    pub pause_until_ts: Option<i64>,
+    pub active_rule_count: usize,
+    pub total_rule_count: usize,
+}
+
+impl PopupSummary {
+    /// Derive the summary after a successful settings/rules save. Counts use
+    /// the same enabled-rule semantics as the original status snapshot.
+    pub fn from_config_rules(cfg: &PopupConfig, rules: &[PopupRule]) -> Self {
+        Self {
+            configured: true,
+            enabled: cfg.enabled,
+            pause_until_ts: cfg.pause_until_ts,
+            active_rule_count: rules.iter().filter(|rule| rule.enabled).count(),
+            total_rule_count: rules.len(),
+        }
+    }
+
+    pub fn is_paused(&self, now_ts: i64) -> bool {
+        self.pause_until_ts.is_some_and(|until| until > now_ts)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupSummaryError {
+    AccessDenied,
+    InvalidData,
+    Io,
+}
+
+impl std::fmt::Display for PopupSummaryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::AccessDenied => "Access denied while reading popup settings",
+            Self::InvalidData => "Invalid popup settings or rules",
+            Self::Io => "Unable to read popup settings or rules",
+        })
+    }
+}
+
+impl std::error::Error for PopupSummaryError {}
 
 fn default_true() -> bool {
     true
@@ -598,6 +846,11 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     } else {
         out
     }
+}
+
+/// Truncates without adding a display ellipsis, safe for rule match patterns.
+fn truncate_chars_plain(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
 }
 
 fn normalize_title_for_dedup(title: &str) -> String {
@@ -933,6 +1186,62 @@ pub fn import_rules_from_file(path: &Path) -> Result<Vec<PopupRule>, String> {
     Ok(rules)
 }
 
+/// Unlike the legacy defaulting readers, distinguish an absent first-run
+/// file from a malformed or unreadable file. Keep the read bounded even if
+/// an unexpected local file is substituted; normal 2,000-rule stores fit
+/// comfortably below this limit. Do not change or create files here.
+const MAX_SUMMARY_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+fn summary_io_error(error: &std::io::Error) -> PopupSummaryError {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => PopupSummaryError::AccessDenied,
+        std::io::ErrorKind::InvalidData => PopupSummaryError::InvalidData,
+        _ => PopupSummaryError::Io,
+    }
+}
+
+fn read_summary_json<T: for<'de> Deserialize<'de>>(
+    path: &Path,
+) -> Result<Option<T>, PopupSummaryError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(summary_io_error(&error)),
+    };
+    let metadata = file.metadata().map_err(|error| summary_io_error(&error))?;
+    if !metadata.is_file() || metadata.len() > MAX_SUMMARY_JSON_BYTES {
+        return Err(PopupSummaryError::InvalidData);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SUMMARY_JSON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| summary_io_error(&error))?;
+    if bytes.len() as u64 > MAX_SUMMARY_JSON_BYTES {
+        return Err(PopupSummaryError::InvalidData);
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| PopupSummaryError::InvalidData)
+}
+
+fn read_summary_at(dir: &Path) -> Result<PopupSummary, PopupSummaryError> {
+    let cfg: Option<PopupConfig> = read_summary_json(&dir.join("config.json"))?;
+    let rules: Option<Vec<PopupRule>> = read_summary_json(&dir.join("rules.json"))?;
+    let configured = cfg.is_some() || rules.is_some();
+    let mut summary = PopupSummary::from_config_rules(
+        &cfg.unwrap_or_default(),
+        &rules.unwrap_or_default(),
+    );
+    summary.configured = configured;
+    Ok(summary)
+}
+
+/// On-demand summary of only config and rules. Does not read records, start
+/// the watcher, or write defaults on absent/corrupt settings.
+pub fn read_summary() -> Result<PopupSummary, PopupSummaryError> {
+    read_summary_at(&data_dir())
+}
+
 pub fn status_snapshot() -> PopupStatus {
     let cfg = read_config();
     let rules = read_rules();
@@ -980,32 +1289,291 @@ pub fn toggle_pause_one_hour() -> Result<bool, String> {
 // Watcher runtime state (dedicated threads: md-popup-blocker & md-popup-worker)
 // ---------------------------------------------------------------------------
 
-static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
-static WATCHER_STOP: AtomicBool = AtomicBool::new(false);
-static WATCHER_TID: AtomicU32 = AtomicU32::new(0);
+static WATCHER_HEALTHY: AtomicBool = AtomicBool::new(true);
 static PICKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PAUSE_TIMER_GEN: AtomicU64 = AtomicU64::new(0);
+static CACHE_LOADED: AtomicBool = AtomicBool::new(false);
+
+struct WatcherRun {
+    stopping: Arc<AtomicBool>,
+    wake_hook: Box<dyn Fn() + Send>,
+    hook: JoinHandle<()>,
+    worker: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct WatcherLifecycle {
+    run: Option<WatcherRun>,
+    shutdown: bool,
+}
+
+impl WatcherLifecycle {
+    fn sync(
+        &mut self,
+        enabled: bool,
+        reload: impl FnOnce(),
+        start: impl FnOnce() -> Option<WatcherRun>,
+    ) {
+        if self.shutdown || !enabled {
+            self.stop();
+            return;
+        }
+        if self.run.as_ref().is_some_and(|run| {
+            run.stopping.load(Ordering::Acquire) || run.hook.is_finished() || run.worker.is_finished()
+        }) {
+            self.stop();
+        }
+        reload();
+        if self.run.is_none() {
+            self.run = start();
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(run) = self.run.take() {
+            run.stopping.store(true, Ordering::Release);
+            (run.wake_hook)();
+            // The hook owns the sender. Its exit also wakes an idle worker.
+            let _ = run.hook.join();
+            let _ = run.worker.join();
+        }
+    }
+}
+
+fn watcher_lifecycle() -> &'static Mutex<WatcherLifecycle> {
+    static WATCHER: OnceLock<Mutex<WatcherLifecycle>> = OnceLock::new();
+    WATCHER.get_or_init(|| Mutex::new(WatcherLifecycle::default()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PauseTimerAction {
+    None,
+    ClearExpired,
+    WaitSecs(u64),
+}
+
+fn pause_timer_action(pause_until_ts: Option<i64>, now_ts: i64) -> PauseTimerAction {
+    match pause_until_ts {
+        None => PauseTimerAction::None,
+        Some(until) if until <= now_ts => PauseTimerAction::ClearExpired,
+        Some(until) => PauseTimerAction::WaitSecs((until - now_ts) as u64),
+    }
+}
+
+fn has_dirty_state_from_flags(rules_dirty: bool, records_dirty: bool) -> bool {
+    rules_dirty || records_dirty
+}
+
+fn has_dirty_state() -> bool {
+    let cache = runtime_cache().lock().unwrap_or_else(|e| e.into_inner());
+    has_dirty_state_from_flags(cache.rules_dirty, cache.records_dirty)
+}
+
+/// Reads the popup blocker behavior summary from memory without loading `records.json`.
+pub fn cached_behavior_status() -> PopupBehaviorStatus {
+    let now = now_unix_secs();
+    let healthy = WATCHER_HEALTHY.load(Ordering::Acquire);
+    if CACHE_LOADED.load(Ordering::Acquire) {
+        let cache = runtime_cache().lock().unwrap_or_else(|e| e.into_inner());
+        return PopupBehaviorStatus::from_parts(&cache.cfg, &cache.rules, now, healthy);
+    }
+    let cfg = read_config();
+    let rules = read_rules();
+    PopupBehaviorStatus::from_parts(&cfg, &rules, now, healthy)
+}
 
 #[derive(Default)]
 struct RuntimeCache {
     cfg: PopupConfig,
     rules: Vec<PopupRule>,
+    rule_index: HashMap<String, Vec<usize>>,
+    wildcard_rules: Vec<usize>,
     records: Vec<WindowRecord>,
+    record_index: HashMap<String, usize>,
+    new_record_keys: HashSet<String>,
+    records_generation: u64,
     rules_dirty: bool,
     records_dirty: bool,
     last_flush: Option<Instant>,
     /// Tracks recent hwnd events to avoid spamming record/hit counts for the same flash.
     recent_hwnds: VecDeque<(isize, Instant)>,
-    pid_cache: HashMap<u32, (String, String, String, bool, Instant)>,
+    hidden_windows: Vec<(isize, u32, String)>,
+    pid_cache: HashMap<u32, (String, String, String, bool, Option<u64>, Instant)>,
+}
+
+impl RuntimeCache {
+    fn rebuild_indexes(&mut self) {
+        self.rule_index.clear();
+        self.wildcard_rules.clear();
+        for (idx, r) in self.rules.iter().enumerate() {
+            let exe = r.exe_name.trim().to_lowercase();
+            if exe.is_empty() || exe.contains('*') || exe.contains('?') {
+                self.wildcard_rules.push(idx);
+            } else {
+                self.rule_index.entry(exe).or_default().push(idx);
+            }
+        }
+        self.record_index.clear();
+        for (idx, rec) in self.records.iter().enumerate() {
+            let key = WindowRecord::dedup_key(&rec.exe_name, &rec.window_class, &rec.title, rec.position);
+            self.record_index.insert(key, idx);
+        }
+    }
+
+    fn candidate_rule_indices(&self, exe_lower: &str) -> Vec<usize> {
+        let mut indices = self.rule_index.get(exe_lower).cloned().unwrap_or_default();
+        if !self.wildcard_rules.is_empty() {
+            indices.extend_from_slice(&self.wildcard_rules);
+            indices.sort_unstable();
+            indices.dedup();
+        }
+        indices
+    }
+}
+
+/// Clears records atomically and bumps generation so an older in-flight flush cannot restore them.
+pub fn clear_records_now() -> Result<(), String> {
+    {
+        let mut cache = runtime_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.records.clear();
+        cache.record_index.clear();
+        cache.new_record_keys.clear();
+        cache.records_dirty = false;
+        cache.records_generation = cache.records_generation.wrapping_add(1);
+    }
+    save_records(&[])
+}
+
+/// Restores still-live windows previously hidden by `rule_id`, verifying hwnd & PID ownership.
+pub fn restore_hidden_windows_for_rule(rule_id: &str) -> usize {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, IsWindow, ShowWindowAsync, SW_SHOWNOACTIVATE,
+    };
+    let targets: Vec<(isize, u32)> = {
+        let mut cache = runtime_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let mut matched = Vec::new();
+        cache.hidden_windows.retain(|(h, pid, rid)| {
+            if rid == rule_id {
+                matched.push((*h, *pid));
+                false
+            } else {
+                true
+            }
+        });
+        matched
+    };
+    let mut restored = 0usize;
+    for (hwnd_raw, expected_pid) in targets {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
+                continue;
+            }
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == expected_pid && ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE).as_bool() {
+                restored += 1;
+            }
+        }
+    }
+    restored
+}
+
+/// Schedules a one-shot wake timer for pause expiry so resuming does not require new window events.
+fn schedule_pause_expiry_timer(pause_until_ts: Option<i64>) {
+    let gen = PAUSE_TIMER_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let now = now_unix_secs();
+    let wait_secs = match pause_timer_action(pause_until_ts, now) {
+        PauseTimerAction::None => return,
+        PauseTimerAction::ClearExpired => {
+            let mut cfg = read_config();
+            if matches!(pause_timer_action(cfg.pause_until_ts, now_unix_secs()), PauseTimerAction::ClearExpired) {
+                cfg.pause_until_ts = None;
+                let _ = save_config(&cfg);
+                crate::ui::tray_menu::mark_dirty();
+                crate::native::win32::signal_show_event("Local\\MagicDeckPopupRefresh");
+            }
+            return;
+        }
+        PauseTimerAction::WaitSecs(secs) => secs,
+    };
+    let Some(until) = pause_until_ts else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("md-popup-pause-wake".into())
+        .spawn(move || {
+            let mut remaining = wait_secs;
+            while remaining > 0 {
+                let step = remaining.min(10);
+                std::thread::sleep(Duration::from_secs(step));
+                if PAUSE_TIMER_GEN.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+                if now_unix_secs() >= until {
+                    break;
+                }
+                remaining = remaining.saturating_sub(step);
+            }
+            if PAUSE_TIMER_GEN.load(Ordering::SeqCst) == gen {
+                reconcile_pause_expiry();
+            }
+        });
+}
+
+fn normalize_expired_pause_in_config() -> Option<i64> {
+    let mut cfg = read_config();
+    let now = now_unix_secs();
+    match pause_timer_action(cfg.pause_until_ts, now) {
+        PauseTimerAction::None => None,
+        PauseTimerAction::ClearExpired => {
+            cfg.pause_until_ts = None;
+            let _ = save_config(&cfg);
+            crate::ui::tray_menu::mark_dirty();
+            None
+        }
+        PauseTimerAction::WaitSecs(_) => cfg.pause_until_ts,
+    }
+}
+
+/// Reconciles expired pause timestamps after sleep/unlock or timer expiry.
+pub fn reconcile_pause_expiry() {
+    let lifecycle = watcher_lifecycle().lock().unwrap_or_else(|e| e.into_inner());
+    if lifecycle.shutdown {
+        return;
+    }
+    reconcile_pause_expiry_locked();
+}
+
+fn reconcile_pause_expiry_locked() {
+    let mut cfg = read_config();
+    let now = now_unix_secs();
+    match pause_timer_action(cfg.pause_until_ts, now) {
+        PauseTimerAction::None => {}
+        PauseTimerAction::ClearExpired => {
+            cfg.pause_until_ts = None;
+            let _ = save_config(&cfg);
+            crate::ui::tray_menu::mark_dirty();
+            crate::native::win32::signal_show_event("Local\\MagicDeckPopupRefresh");
+        }
+        PauseTimerAction::WaitSecs(_) => {
+            schedule_pause_expiry_timer(cfg.pause_until_ts);
+        }
+    }
+}
+
+/// Reconciles pause state during startup: clears expired timestamps or arms the wake timer.
+pub fn reconcile_pause_on_startup() {
+    let mut lifecycle = watcher_lifecycle().lock().unwrap_or_else(|e| e.into_inner());
+    // The classic tray can start in the same process after a WinUI failure.
+    lifecycle.shutdown = false;
+    reconcile_pause_expiry_locked();
 }
 
 fn runtime_cache() -> &'static Mutex<RuntimeCache> {
     static CACHE: OnceLock<Mutex<RuntimeCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(RuntimeCache::default()))
-}
-
-fn worker_tx() -> &'static Mutex<Option<SyncSender<isize>>> {
-    static TX: OnceLock<Mutex<Option<SyncSender<isize>>>> = OnceLock::new();
-    TX.get_or_init(|| Mutex::new(None))
 }
 
 fn reload_runtime_from_disk() {
@@ -1015,42 +1583,92 @@ fn reload_runtime_from_disk() {
     let mut cache = runtime_cache().lock().unwrap_or_else(|e| e.into_inner());
     // Preserve in-memory dirty hit counts if UI didn't reset them
     if cache.rules_dirty {
-        let old_hits: HashMap<String, (u64, Option<i64>)> = cache
+        let old_stats: HashMap<String, (u64, u64, u64, u64, u64, Option<i64>)> = cache
             .rules
             .iter()
-            .map(|r| (r.id.clone(), (r.hit_count, r.last_hit_ts)))
+            .map(|r| {
+                (
+                    r.id.clone(),
+                    (
+                        r.hit_count,
+                        r.matched_count,
+                        r.log_only_count,
+                        r.confirmed_count,
+                        r.unconfirmed_count,
+                        r.last_hit_ts,
+                    ),
+                )
+            })
             .collect();
         for r in &mut rules {
-            if let Some(&(h, ts)) = old_hits.get(&r.id) {
-                if h > r.hit_count {
-                    r.hit_count = h;
-                    r.last_hit_ts = ts;
+            if let Some(&(h, m, l, c, u, ts)) = old_stats.get(&r.id) {
+                let any_newer = h > r.hit_count
+                    || m > r.matched_count
+                    || l > r.log_only_count
+                    || c > r.confirmed_count
+                    || u > r.unconfirmed_count;
+                r.hit_count = r.hit_count.max(h);
+                r.matched_count = r.matched_count.max(m);
+                r.log_only_count = r.log_only_count.max(l);
+                r.confirmed_count = r.confirmed_count.max(c);
+                r.unconfirmed_count = r.unconfirmed_count.max(u);
+                if any_newer {
+                    r.last_hit_ts = r.last_hit_ts.max(ts);
                 }
             }
         }
     }
     if cache.records_dirty {
         let now = now_unix_secs();
-        let existing_keys: std::collections::HashSet<String> = records
+        let mut disk_index: HashMap<String, usize> = records
             .iter()
-            .map(|r| WindowRecord::dedup_key(&r.exe_name, &r.window_class, &r.title, r.position))
+            .enumerate()
+            .map(|(i, r)| {
+                (
+                    WindowRecord::dedup_key(&r.exe_name, &r.window_class, &r.title, r.position),
+                    i,
+                )
+            })
             .collect();
-        for r in cache.records.drain(..) {
+        let mut retained_new_keys = HashSet::new();
+        let prev_records = std::mem::take(&mut cache.records);
+        for r in prev_records {
             let k = WindowRecord::dedup_key(&r.exe_name, &r.window_class, &r.title, r.position);
-            if !existing_keys.contains(&k) {
+            if let Some(&idx) = disk_index.get(&k) {
+                let target = &mut records[idx];
+                if r.count > target.count {
+                    target.count = r.count;
+                }
+                if r.last_seen_ts > target.last_seen_ts {
+                    target.last_seen_ts = r.last_seen_ts;
+                    target.width = r.width;
+                    target.height = r.height;
+                }
+            } else if cache.new_record_keys.contains(&k) {
+                // Keep only records captured after the last disk load/flush; never resurrect UI-deleted records.
+                disk_index.insert(k.clone(), records.len());
+                retained_new_keys.insert(k);
                 records.push(r);
             }
         }
+        cache.new_record_keys = retained_new_keys;
         prune_records(&mut records, cfg.retention_days, now);
+    } else {
+        cache.new_record_keys.clear();
     }
     cache.cfg = cfg;
     cache.rules = rules;
     cache.records = records;
     cache.pid_cache.clear();
+    cache.rebuild_indexes();
+    let pause_until = cache.cfg.pause_until_ts;
+    CACHE_LOADED.store(true, Ordering::Release);
+    drop(cache);
+    schedule_pause_expiry_timer(pause_until);
 }
 
 fn flush_dirty_if_needed(force: bool) {
-    let (rules_to_save, records_to_save) = {
+    let (rules_to_save, records_to_save, saved_new_keys, records_gen) = {
         let mut cache = runtime_cache().lock().unwrap_or_else(|e| e.into_inner());
         let elapsed_ok = cache
             .last_flush
@@ -1068,23 +1686,41 @@ fn flush_dirty_if_needed(force: bool) {
         } else {
             None
         };
-        let records = if cache.records_dirty {
+        let (records, saved_new_keys) = if cache.records_dirty {
             cache.records_dirty = false;
-            Some(cache.records.clone())
+            let new_keys = std::mem::take(&mut cache.new_record_keys);
+            let mut copy = cache.records.clone();
+            let retention = cache.cfg.retention_days;
+            prune_records(&mut copy, retention, now_unix_secs());
+            (Some(copy), new_keys)
         } else {
-            None
+            (None, HashSet::new())
         };
         cache.last_flush = Some(Instant::now());
-        (rules, records)
+        (rules, records, saved_new_keys, cache.records_generation)
     };
     if let Some(rules) = rules_to_save {
         if let Err(e) = save_rules(&rules) {
             logger::info(&format!("popup_blocker save_rules failed: {e}"));
+            let mut cache = runtime_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.rules_dirty = true;
         }
     }
     if let Some(records) = records_to_save {
-        if let Err(e) = save_records(&records) {
-            logger::info(&format!("popup_blocker save_records failed: {e}"));
+        // Never overwrite cleared records with an older snapshot.
+        let still_current = {
+            let cache = runtime_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.records_generation == records_gen
+        };
+        if still_current {
+            if let Err(e) = save_records(&records) {
+                logger::info(&format!("popup_blocker save_records failed: {e}"));
+                let mut cache = runtime_cache().lock().unwrap_or_else(|e| e.into_inner());
+                if cache.records_generation == records_gen {
+                    cache.records_dirty = true;
+                    cache.new_record_keys.extend(saved_new_keys);
+                }
+            }
         }
     }
 }
@@ -1099,174 +1735,304 @@ pub fn should_run_watcher() -> bool {
         return false;
     }
     let rules = read_rules();
-    rules.iter().any(|r| r.enabled)
+    rules
+        .iter()
+        .any(|r| r.enabled && matches!(r.action, RuleAction::Close | RuleAction::Hide))
+}
+
+fn clear_runtime_cache_if_stopped() {
+    flush_dirty_if_needed(true);
+    let mut cache = runtime_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.rules.clear();
+    cache.rules.shrink_to_fit();
+    cache.rule_index.clear();
+    cache.rule_index.shrink_to_fit();
+    cache.wildcard_rules.clear();
+    cache.wildcard_rules.shrink_to_fit();
+    cache.records.clear();
+    cache.records.shrink_to_fit();
+    cache.record_index.clear();
+    cache.record_index.shrink_to_fit();
+    cache.new_record_keys.clear();
+    cache.new_record_keys.shrink_to_fit();
+    cache.recent_hwnds.clear();
+    cache.recent_hwnds.shrink_to_fit();
+    cache.pid_cache.clear();
+    cache.pid_cache.shrink_to_fit();
+    CACHE_LOADED.store(false, Ordering::Release);
 }
 
 pub fn sync_watcher() {
-    reload_runtime_from_disk();
-    if should_run_watcher() {
-        start_watcher();
-    } else {
-        stop_watcher();
+    let mut lifecycle = watcher_lifecycle().lock().unwrap_or_else(|e| e.into_inner());
+    if lifecycle.shutdown {
+        return;
+    }
+    let pause_until = normalize_expired_pause_in_config();
+    let enabled = should_run_watcher();
+    lifecycle.sync(enabled, reload_runtime_from_disk, spawn_watcher);
+    if !enabled {
+        clear_runtime_cache_if_stopped();
+        schedule_pause_expiry_timer(pause_until);
     }
 }
 
 pub fn start_watcher() {
-    if WATCHER_STARTED.swap(true, Ordering::SeqCst) {
+    sync_watcher();
+}
+
+/// Stops the tray host's watcher until explicit tray initialization.
+pub fn stop_watcher() {
+    let mut lifecycle = watcher_lifecycle().lock().unwrap_or_else(|e| e.into_inner());
+    lifecycle.shutdown = true;
+    PAUSE_TIMER_GEN.fetch_add(1, Ordering::SeqCst);
+    lifecycle.stop();
+    flush_dirty_if_needed(true);
+}
+
+thread_local! {
+    // WINEVENT_OUTOFCONTEXT delivers callbacks on the hook's own thread.
+    static HOOK_TX: RefCell<Option<SyncSender<isize>>> = const { RefCell::new(None) };
+}
+
+fn spawn_watcher() -> Option<WatcherRun> {
+    use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+
+    let wake = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if wake.is_null() {
+        WATCHER_HEALTHY.store(false, Ordering::Release);
+        logger::info("popup_blocker stop event creation failed");
+        return None;
+    }
+    let wake = Arc::new(unsafe { OwnedHandle::from_raw_handle(wake) });
+    let stopping = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::sync_channel(256);
+    let worker_stopping = Arc::clone(&stopping);
+    let worker = match thread::Builder::new()
+        .name("md-popup-worker".into())
+        .spawn(move || run_popup_worker(rx, &worker_stopping))
+    {
+        Ok(worker) => worker,
+        Err(err) => {
+            WATCHER_HEALTHY.store(false, Ordering::Release);
+            logger::info(&format!("popup_blocker worker spawn failed: {err}"));
+            return None;
+        }
+    };
+
+    let hook_stopping = Arc::clone(&stopping);
+    let hook_wake = Arc::clone(&wake);
+    let hook = match thread::Builder::new()
+        .name("md-popup-blocker".into())
+        .spawn(move || {
+            HOOK_TX.with(|slot| *slot.borrow_mut() = Some(tx));
+            run_popup_hook(&hook_wake, &hook_stopping);
+            hook_stopping.store(true, Ordering::Release);
+            HOOK_TX.with(|slot| *slot.borrow_mut() = None);
+        })
+    {
+        Ok(hook) => hook,
+        Err(err) => {
+            // Dropping the failed hook closure disconnects its sender.
+            stopping.store(true, Ordering::Release);
+            let _ = worker.join();
+            WATCHER_HEALTHY.store(false, Ordering::Release);
+            logger::info(&format!("popup_blocker hook spawn failed: {err}"));
+            return None;
+        }
+    };
+
+    Some(WatcherRun {
+        stopping,
+        wake_hook: Box::new(move || {
+            unsafe { SetEvent(wake.as_raw_handle()) };
+        }),
+        hook,
+        worker,
+    })
+}
+
+fn run_popup_hook(wake: &OwnedHandle, stopping: &AtomicBool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetAncestor, GetWindowRect, IsWindowVisible, PeekMessageW,
+        TranslateMessage, CHILDID_SELF, EVENT_OBJECT_SHOW, GA_ROOT, MSG, OBJID_WINDOW,
+        PM_NOREMOVE, PM_REMOVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
+    };
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        System::Threading::INFINITE,
+        UI::WindowsAndMessaging::{MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE, QS_ALLINPUT},
+    };
+
+    unsafe extern "system" fn hook_proc(
+        _hook: HWINEVENTHOOK,
+        event: u32,
+        hwnd: HWND,
+        id_object: i32,
+        id_child: i32,
+        _event_thread: u32,
+        _event_time: u32,
+    ) {
+        if event != EVENT_OBJECT_SHOW
+            || id_object != OBJID_WINDOW.0
+            || id_child != CHILDID_SELF as i32
+            || hwnd.0.is_null()
+        {
+            return;
+        }
+        if !IsWindowVisible(hwnd).as_bool() || GetAncestor(hwnd, GA_ROOT) != hwnd {
+            return;
+        }
+        let mut rc = windows::Win32::Foundation::RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return;
+        }
+        if rc.right - rc.left < MIN_POPUP_W || rc.bottom - rc.top < MIN_POPUP_H {
+            return;
+        }
+        HOOK_TX.with(|slot| {
+            if let Some(tx) = slot.borrow().as_ref() {
+                let _ = tx.try_send(hwnd.0 as isize);
+            }
+        });
+    }
+
+    if stopping.load(Ordering::Acquire) {
         return;
     }
-    WATCHER_STOP.store(false, Ordering::SeqCst);
-    reload_runtime_from_disk();
-
-    let (tx, rx) = mpsc::sync_channel::<isize>(256);
-    if let Ok(mut slot) = worker_tx().lock() {
-        *slot = Some(tx);
-    }
-
-    let _worker = std::thread::Builder::new()
-        .name("md-popup-worker".into())
-        .spawn(move || {
-            while let Ok(hwnd_raw) = rx.recv() {
-                if WATCHER_STOP.load(Ordering::SeqCst) {
-                    break;
-                }
-                if hwnd_raw != 0 {
-                    process_candidate_hwnd(hwnd_raw);
-                }
-                flush_dirty_if_needed(false);
-            }
-            flush_dirty_if_needed(true);
-        });
-
-    let spawned = std::thread::Builder::new()
-        .name("md-popup-blocker".into())
-        .spawn(|| {
-            use windows::Win32::Foundation::HWND;
-            use windows::Win32::System::Threading::GetCurrentThreadId;
-            use windows::Win32::UI::Accessibility::{
-                SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK,
-            };
-            use windows::Win32::UI::WindowsAndMessaging::{
-                DispatchMessageW, GetAncestor, GetMessageW, GetWindowRect, IsWindowVisible,
-                PeekMessageW, TranslateMessage, CHILDID_SELF, EVENT_OBJECT_SHOW, GA_ROOT, MSG,
-                OBJID_WINDOW, PM_NOREMOVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-            };
-
-            unsafe extern "system" fn hook_proc(
-                _hook: HWINEVENTHOOK,
-                event: u32,
-                hwnd: HWND,
-                id_object: i32,
-                id_child: i32,
-                _event_thread: u32,
-                _event_time: u32,
-            ) {
-                if event != EVENT_OBJECT_SHOW
-                    || id_object != OBJID_WINDOW.0
-                    || id_child != CHILDID_SELF as i32
-                    || hwnd.0.is_null()
-                    || WATCHER_STOP.load(Ordering::Relaxed)
-                {
-                    return;
-                }
-                if !IsWindowVisible(hwnd).as_bool() {
-                    return;
-                }
-                if GetAncestor(hwnd, GA_ROOT) != hwnd {
-                    return;
-                }
-                let mut rc = windows::Win32::Foundation::RECT::default();
-                if GetWindowRect(hwnd, &mut rc).is_err() {
-                    return;
-                }
-                let w = rc.right - rc.left;
-                let h = rc.bottom - rc.top;
-                if w < MIN_POPUP_W || h < MIN_POPUP_H {
-                    return;
-                }
-                if let Ok(slot) = worker_tx().lock() {
-                    if let Some(tx) = slot.as_ref() {
-                        let _ = tx.try_send(hwnd.0 as isize);
-                    }
-                }
-            }
-
-            unsafe {
-                let mut msg = MSG::default();
-                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-                WATCHER_TID.store(GetCurrentThreadId(), Ordering::SeqCst);
-                if WATCHER_STOP.load(Ordering::SeqCst) {
-                    WATCHER_TID.store(0, Ordering::SeqCst);
-                    WATCHER_STARTED.store(false, Ordering::SeqCst);
-                    return;
-                }
-                let hook = SetWinEventHook(
-                    EVENT_OBJECT_SHOW,
-                    EVENT_OBJECT_SHOW,
-                    None,
-                    Some(hook_proc),
-                    0,
-                    0,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                );
-                if hook.is_invalid() {
-                    logger::info("popup_blocker SetWinEventHook failed");
-                    WATCHER_TID.store(0, Ordering::SeqCst);
-                    WATCHER_STARTED.store(false, Ordering::SeqCst);
-                    return;
-                }
-                while !WATCHER_STOP.load(Ordering::SeqCst)
-                    && GetMessageW(&mut msg, None, 0, 0).as_bool()
-                {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-                let _ = UnhookWinEvent(hook);
-                WATCHER_TID.store(0, Ordering::SeqCst);
-            }
-            if let Ok(mut slot) = worker_tx().lock() {
-                slot.take();
-            }
-            flush_dirty_if_needed(true);
-            WATCHER_STARTED.store(false, Ordering::SeqCst);
-        });
-
-    if spawned.is_err() {
-        if let Ok(mut slot) = worker_tx().lock() {
-            slot.take();
+    unsafe {
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        let hook = SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            None,
+            Some(hook_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        if hook.is_invalid() {
+            logger::info("popup_blocker SetWinEventHook failed");
+            WATCHER_HEALTHY.store(false, Ordering::Release);
+            return;
         }
-        WATCHER_STARTED.store(false, Ordering::SeqCst);
+        WATCHER_HEALTHY.store(true, Ordering::Release);
+
+        let handles = [wake.as_raw_handle()];
+        'messages: while !stopping.load(Ordering::Acquire) {
+            let wait = MsgWaitForMultipleObjectsEx(
+                handles.len() as u32,
+                handles.as_ptr(),
+                INFINITE,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
+            if wait != WAIT_OBJECT_0 + 1 {
+                if wait != WAIT_OBJECT_0 {
+                    logger::info("popup_blocker message wait failed");
+                    WATCHER_HEALTHY.store(false, Ordering::Release);
+                }
+                break;
+            }
+            while !stopping.load(Ordering::Acquire)
+                && PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool()
+            {
+                if msg.message == WM_QUIT {
+                    break 'messages;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        let _ = UnhookWinEvent(hook);
     }
 }
 
-pub fn stop_watcher() {
-    WATCHER_STOP.store(true, Ordering::SeqCst);
-    let tid = WATCHER_TID.load(Ordering::SeqCst);
-    if tid != 0 {
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
-                tid,
-                windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
-                windows::Win32::Foundation::WPARAM(0),
-                windows::Win32::Foundation::LPARAM(0),
-            );
-        }
+enum PopupFollowUp {
+    Recheck { hwnd: isize, pid: u32 },
+    Verify { hwnd: isize, pid: u32, rule_id: String },
+}
+
+fn queue_follow_up(
+    pending: &mut VecDeque<(Instant, PopupFollowUp)>,
+    task: Option<PopupFollowUp>,
+) {
+    if let Some(task) = task {
+        let delay_ms = match task {
+            PopupFollowUp::Recheck { .. } => 150,
+            PopupFollowUp::Verify { .. } => 120,
+        };
+        let due = Instant::now() + Duration::from_millis(delay_ms);
+        let index = pending.partition_point(|(existing, _)| *existing <= due);
+        pending.insert(index, (due, task));
     }
-    if let Ok(mut slot) = worker_tx().lock() {
-        slot.take();
+}
+
+fn run_popup_worker(rx: Receiver<isize>, stopping: &AtomicBool) {
+    let mut pending: VecDeque<(Instant, PopupFollowUp)> = VecDeque::new();
+    while !stopping.load(Ordering::Acquire) {
+        let delay = pending
+            .front()
+            .map(|(due, _)| due.saturating_duration_since(Instant::now()));
+        if delay == Some(Duration::ZERO) {
+            if let Some((_, task)) = pending.pop_front() {
+                match task {
+                    PopupFollowUp::Recheck { hwnd, pid } => {
+                        let task = process_candidate_hwnd(hwnd, Some(pid), stopping);
+                        queue_follow_up(&mut pending, task);
+                    }
+                    PopupFollowUp::Verify { hwnd, pid, rule_id } => confirm_action(hwnd, pid, &rule_id),
+                }
+            }
+        } else {
+            let delay = delay.or_else(|| {
+                has_dirty_state().then_some(Duration::from_secs(FLUSH_INTERVAL_SECS))
+            });
+            let item = match delay {
+                Some(delay) => rx.recv_timeout(delay),
+                None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            };
+            match item {
+                Ok(hwnd) => {
+                    queue_follow_up(&mut pending, process_candidate_hwnd(hwnd, None, stopping));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        flush_dirty_if_needed(false);
+    }
+
+    // Only verify actions that were already sent. A queued recheck might
+    // dispatch an action, so it is discarded when the watcher stops.
+    for (due, task) in pending {
+        if let PopupFollowUp::Verify { hwnd, pid, rule_id } = task {
+            thread::sleep(due.saturating_duration_since(Instant::now()));
+            confirm_action(hwnd, pid, &rule_id);
+        }
     }
     flush_dirty_if_needed(true);
 }
 
-fn process_candidate_hwnd(hwnd_raw: isize) {
+fn process_candidate_hwnd(
+    hwnd_raw: isize,
+    expected_pid: Option<u32>,
+    stopping: &AtomicBool,
+) -> Option<PopupFollowUp> {
+    if stopping.load(Ordering::Acquire) {
+        return None;
+    }
+    let is_recheck = expected_pid.is_some();
     let now_inst = Instant::now();
-    {
+    if !is_recheck {
         let mut cache = runtime_cache().lock().unwrap_or_else(|e| e.into_inner());
         cache
             .recent_hwnds
             .retain(|(_, t)| now_inst.duration_since(*t) < Duration::from_secs(2));
         if cache.recent_hwnds.iter().any(|(h, _)| *h == hwnd_raw) {
-            return;
+            return None;
         }
         cache.recent_hwnds.push_back((hwnd_raw, now_inst));
         if cache.recent_hwnds.len() > 128 {
@@ -1274,63 +2040,161 @@ fn process_candidate_hwnd(hwnd_raw: isize) {
         }
     }
 
-    let Some(cand) = inspect_hwnd(hwnd_raw) else {
-        return;
-    };
-    if cand.is_protected {
-        return;
+    let cand = inspect_hwnd(hwnd_raw)?;
+    if stopping.load(Ordering::Acquire)
+        || expected_pid.is_some_and(|pid| pid != cand.pid)
+        || cand.is_protected
+        || is_protected_window_content(&cand.title, &cand.window_class)
+    {
+        return None;
     }
 
     let now_ts = now_unix_secs();
-    let mut action_to_run: Option<RuleAction> = None;
+    let exe_lower = cand.exe_name.trim().to_lowercase();
+    let mut action_to_run: Option<(String, RuleAction)> = None;
+    let mut schedule_empty_title_recheck = false;
     {
         let mut cache = runtime_cache().lock().unwrap_or_else(|e| e.into_inner());
         let block_active = cache.cfg.enabled && !cache.cfg.is_paused(now_ts);
         if block_active && !cand.is_fullscreen_like {
-            let mut matched = false;
-            for rule in &mut cache.rules {
-                if rule.matches_candidate(&cand) {
-                    rule.hit_count = rule.hit_count.saturating_add(1);
-                    rule.last_hit_ts = Some(now_ts);
-                    action_to_run = Some(rule.action);
-                    matched = true;
-                    break;
+            let candidates = cache.candidate_rule_indices(&exe_lower);
+            if !is_recheck && cand.title.trim().is_empty() {
+                schedule_empty_title_recheck = candidates.iter().any(|&i| {
+                    cache.rules.get(i).is_some_and(|r| {
+                        r.enabled
+                            && r.exe_name.eq_ignore_ascii_case(&exe_lower)
+                            && r.title_match.as_ref().is_some_and(|t| !t.pattern.trim().is_empty())
+                    })
+                });
+            }
+            if !schedule_empty_title_recheck {
+                for idx in candidates {
+                    let Some(rule) = cache.rules.get_mut(idx) else {
+                        continue;
+                    };
+                    if rule.matches_candidate(&cand) {
+                        rule.matched_count = rule.matched_count.saturating_add(1);
+                        rule.last_hit_ts = Some(now_ts);
+                        if rule.action == RuleAction::LogOnly || !rule.is_safe_to_enforce() {
+                            rule.log_only_count = rule.log_only_count.saturating_add(1);
+                        } else {
+                            action_to_run = Some((rule.id.clone(), rule.action));
+                        }
+                        cache.rules_dirty = true;
+                        break;
+                    }
                 }
             }
-            if matched {
-                cache.rules_dirty = true;
-            }
         }
-        // Only record suspicious popup-like windows below 70% of the screen work area.
-        if cache.cfg.record_enabled && cand.has_popup_trait && !cand.is_fullscreen_like {
+        if !schedule_empty_title_recheck && cache.cfg.record_enabled && cand.has_popup_trait && !cand.is_fullscreen_like {
             let max_area = (cand.work_width as i64) * (cand.work_height as i64) * 7 / 10;
             let area = (cand.width as i64) * (cand.height as i64);
             if area <= max_area {
-                let retention = cache.cfg.retention_days;
-                record_candidate(&mut cache.records, &cand, retention, now_ts);
+                let key = WindowRecord::dedup_key(&cand.exe_name, &cand.window_class, &cand.title, cand.position);
+                if let Some(&idx) = cache.record_index.get(&key) {
+                    if let Some(existing) = cache.records.get_mut(idx) {
+                        existing.count = existing.count.saturating_add(1);
+                        existing.last_seen_ts = now_ts;
+                        existing.width = cand.width;
+                        existing.height = cand.height;
+                    }
+                } else {
+                    let retention = cache.cfg.retention_days;
+                    record_candidate(&mut cache.records, &cand, retention, now_ts);
+                    cache.new_record_keys.insert(key);
+                    cache.rebuild_indexes();
+                }
                 cache.records_dirty = true;
             }
         }
     }
 
-    if let Some(action) = action_to_run {
-        apply_action(cand.hwnd, action);
+    if schedule_empty_title_recheck {
+        return Some(PopupFollowUp::Recheck { hwnd: hwnd_raw, pid: cand.pid });
+    }
+
+    if let Some((rule_id, action)) = action_to_run {
+        {
+            let mut cache = runtime_cache().lock().unwrap_or_else(|e| e.into_inner());
+            // Recording can keep the watcher alive during a pause. Respect a
+            // config reload that landed after this candidate was inspected.
+            if stopping.load(Ordering::Acquire)
+                || !cache.cfg.enabled
+                || cache.cfg.is_paused(now_unix_secs())
+            {
+                return None;
+            }
+            if !verify_and_apply_action(cand.hwnd, cand.pid, action) {
+                if let Some(r) = cache.rules.iter_mut().find(|r| r.id == rule_id) {
+                    r.unconfirmed_count = r.unconfirmed_count.saturating_add(1);
+                    cache.rules_dirty = true;
+                }
+                return None;
+            }
+            if action == RuleAction::Hide {
+                cache.hidden_windows.push((cand.hwnd, cand.pid, rule_id.clone()));
+                if cache.hidden_windows.len() > 256 {
+                    cache.hidden_windows.remove(0);
+                }
+            }
+        }
+        return Some(PopupFollowUp::Verify { hwnd: cand.hwnd, pid: cand.pid, rule_id });
+    }
+    None
+}
+
+fn confirm_action(hwnd: isize, pid: u32, rule_id: &str) {
+    let confirmed = is_window_hidden_or_gone(hwnd, pid);
+    let mut cache = runtime_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = cache.rules.iter_mut().find(|r| r.id == rule_id) {
+        if confirmed {
+            r.confirmed_count = r.confirmed_count.saturating_add(1);
+            r.hit_count = r.hit_count.saturating_add(1);
+        } else {
+            r.unconfirmed_count = r.unconfirmed_count.saturating_add(1);
+        }
+        cache.rules_dirty = true;
     }
 }
 
-fn apply_action(hwnd_raw: isize, action: RuleAction) {
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, ShowWindow, SW_HIDE, WM_CLOSE};
+fn is_window_hidden_or_gone(hwnd_raw: isize, expected_pid: u32) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    };
     let hwnd = HWND(hwnd_raw as *mut _);
     unsafe {
+        if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
+            return true;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != expected_pid {
+            return true;
+        }
+        !IsWindowVisible(hwnd).as_bool()
+    }
+}
+
+fn verify_and_apply_action(hwnd_raw: isize, expected_pid: u32, action: RuleAction) -> bool {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, IsWindow, PostMessageW, ShowWindowAsync, SW_HIDE, WM_CLOSE,
+    };
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != expected_pid {
+            return false;
+        }
         match action {
-            RuleAction::Close => {
-                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
-            RuleAction::Hide => {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
-            RuleAction::LogOnly => {}
+            RuleAction::Close => PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok(),
+            RuleAction::Hide => ShowWindowAsync(hwnd, SW_HIDE).as_bool(),
+            RuleAction::LogOnly => false,
         }
     }
 }
@@ -1441,16 +2305,30 @@ fn inspect_hwnd(hwnd_raw: isize) -> Option<WindowCandidate> {
 
 fn resolve_process_meta(pid: u32) -> (String, String, String, bool) {
     let now = Instant::now();
-    {
+    let cached = {
         let cache = runtime_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((exe, path, app, prot, ts)) = cache.pid_cache.get(&pid) {
-            if now.duration_since(*ts) < Duration::from_secs(PID_CACHE_TTL_SECS) {
-                return (exe.clone(), path.clone(), app.clone(), *prot);
-            }
+        cache
+            .pid_cache
+            .get(&pid)
+            .and_then(|(exe, path, app, prot, created, ts)| {
+                if now.duration_since(*ts) < Duration::from_secs(PID_CACHE_TTL_SECS) {
+                    Some((exe.clone(), path.clone(), app.clone(), *prot, *created))
+                } else {
+                    None
+                }
+            })
+    };
+    if let Some((exe, path, app, prot, cached_created)) = cached {
+        // Verify process creation time outside the cache lock to guard against PID reuse.
+        if cached_created.is_some() && query_process_creation_time(pid) == cached_created {
+            return (exe, path, app, prot);
         }
+        let mut cache = runtime_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.pid_cache.remove(&pid);
     }
 
-    let full_path = query_process_image_path(pid).unwrap_or_default();
+    let (full_path_opt, created) = query_process_info(pid);
+    let full_path = full_path_opt.unwrap_or_default();
     let exe_name = full_path
         .rsplit(['\\', '/'])
         .next()
@@ -1469,9 +2347,9 @@ fn resolve_process_meta(pid: u32) -> (String, String, String, bool) {
     if !exe_name.is_empty() {
         let mut cache = runtime_cache().lock().unwrap_or_else(|e| e.into_inner());
         if cache.pid_cache.len() >= PID_CACHE_MAX {
-            cache
-                .pid_cache
-                .retain(|_, (_, _, _, _, ts)| now.duration_since(*ts) < Duration::from_secs(PID_CACHE_TTL_SECS));
+            cache.pid_cache.retain(|_, (_, _, _, _, _, ts)| {
+                now.duration_since(*ts) < Duration::from_secs(PID_CACHE_TTL_SECS)
+            });
             if cache.pid_cache.len() >= PID_CACHE_MAX {
                 cache.pid_cache.clear();
             }
@@ -1483,6 +2361,7 @@ fn resolve_process_meta(pid: u32) -> (String, String, String, bool) {
                 full_path.clone(),
                 app_name.clone(),
                 is_protected,
+                created,
                 now,
             ),
         );
@@ -1490,24 +2369,61 @@ fn resolve_process_meta(pid: u32) -> (String, String, String, bool) {
     (exe_name, full_path, app_name, is_protected)
 }
 
-fn query_process_image_path(pid: u32) -> Option<String> {
-    use windows::core::PWSTR;
-    use windows::Win32::Foundation::CloseHandle;
+fn query_process_creation_time(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut created = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(handle);
+        ok.then_some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
+}
+
+fn query_process_info(pid: u32) -> (Option<String>, Option<u64>) {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return (None, None);
+        };
+        let mut created = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let creation_time =
+            GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user)
+                .is_ok()
+                .then_some(
+                    (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
+                );
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
-        let _ = CloseHandle(handle);
-        if ok && len > 0 {
+        let path = if QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok()
+            && len > 0
+        {
             Some(String::from_utf16_lossy(&buf[..len as usize]))
         } else {
             None
-        }
+        };
+        let _ = CloseHandle(handle);
+        (path, creation_time)
     }
 }
 
@@ -1525,13 +2441,15 @@ fn read_exe_friendly_name(path: &str) -> Option<String> {
         unsafe extern "system" fn(*const c_void, PCWSTR, *mut *mut c_void, *mut u32) -> i32;
 
     unsafe {
-        let hmod = LoadLibraryExW(w!("version.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let hmod = crate::native::win32::LibGuard(
+            LoadLibraryExW(w!("version.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?,
+        );
         let size_fn: GetFileVersionInfoSizeWFn =
-            std::mem::transmute(GetProcAddress(hmod, s!("GetFileVersionInfoSizeW"))?);
+            std::mem::transmute(GetProcAddress(hmod.as_raw(), s!("GetFileVersionInfoSizeW"))?);
         let info_fn: GetFileVersionInfoWFn =
-            std::mem::transmute(GetProcAddress(hmod, s!("GetFileVersionInfoW"))?);
+            std::mem::transmute(GetProcAddress(hmod.as_raw(), s!("GetFileVersionInfoW"))?);
         let query_fn: VerQueryValueWFn =
-            std::mem::transmute(GetProcAddress(hmod, s!("VerQueryValueW"))?);
+            std::mem::transmute(GetProcAddress(hmod.as_raw(), s!("VerQueryValueW"))?);
 
         let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
         let mut handle = 0u32;
@@ -1643,15 +2561,17 @@ fn run_picker_session(main_hwnd: isize) -> Option<PickedWindowInfo> {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-        GetSystemMetrics, LoadCursorW, RegisterClassExW, SetForegroundWindow,
+        GetSystemMetrics, IsZoomed, LoadCursorW, RegisterClassExW, SetForegroundWindow,
         SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST,
         IDC_CROSS, LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
         SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
-        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        SW_SHOWMAXIMIZED, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     // Hide MagicDeck main window briefly so it doesn't obscure the target popup.
     let main_w = HWND(main_hwnd as *mut _);
+    let was_maximized = unsafe { !main_w.0.is_null() && IsZoomed(main_w).as_bool() };
     let hid_main = unsafe {
         if !main_w.0.is_null() {
             let _ = ShowWindow(main_w, SW_HIDE);
@@ -1759,8 +2679,14 @@ fn run_picker_session(main_hwnd: isize) -> Option<PickedWindowInfo> {
             let _ = DeleteObject(border_brush);
             let _ = DeleteObject(tip_brush);
             if hid_main {
-                let _ = ShowWindow(main_w, SW_SHOW);
-                let _ = ShowWindow(main_w, SW_RESTORE);
+                let _ = ShowWindow(
+                    main_w,
+                    if was_maximized {
+                        SW_SHOWMAXIMIZED
+                    } else {
+                        SW_RESTORE
+                    },
+                );
                 let _ = SetForegroundWindow(main_w);
             }
             return None;
@@ -1814,8 +2740,14 @@ fn run_picker_session(main_hwnd: isize) -> Option<PickedWindowInfo> {
         let _ = DeleteObject(tip_brush);
 
         if hid_main {
-            let _ = ShowWindow(main_w, SW_SHOW);
-            let _ = ShowWindow(main_w, SW_RESTORE);
+            let _ = ShowWindow(
+                main_w,
+                if was_maximized {
+                    SW_SHOWMAXIMIZED
+                } else {
+                    SW_RESTORE
+                },
+            );
             let _ = SetForegroundWindow(main_w);
         }
 
@@ -2184,6 +3116,163 @@ mod tests {
     use super::*;
 
     #[test]
+    fn popup_pause_restart_joins_old_worker() {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let lifecycle = Arc::new(Mutex::new(WatcherLifecycle::default()));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let (events_tx, events_rx) = mpsc::channel::<isize>();
+        let (draining_tx, draining_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let worker_exited = Arc::new(AtomicBool::new(false));
+
+        let hook = thread::spawn(move || {
+            wake_rx.recv_timeout(TIMEOUT).unwrap();
+            drop(events_tx);
+        });
+        let old_stopping = Arc::clone(&stopping);
+        let old_worker_exited = Arc::clone(&worker_exited);
+        let worker = thread::spawn(move || {
+            assert_eq!(events_rx.recv_timeout(TIMEOUT), Err(mpsc::RecvTimeoutError::Disconnected));
+            assert!(old_stopping.load(Ordering::Acquire));
+            draining_tx.send(()).unwrap();
+            finish_rx.recv_timeout(TIMEOUT).unwrap();
+            old_worker_exited.store(true, Ordering::Release);
+        });
+        lifecycle.lock().unwrap().sync(true, || {}, || Some(WatcherRun {
+            stopping,
+            wake_hook: Box::new(move || wake_tx.send(()).unwrap()),
+            hook,
+            worker,
+        }));
+
+        let pausing = Arc::clone(&lifecycle);
+        let pause = thread::spawn(move || {
+            pausing.lock().unwrap().sync(false, || unreachable!(), || unreachable!());
+        });
+        draining_rx.recv_timeout(TIMEOUT).unwrap();
+
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        let restarting = Arc::clone(&lifecycle);
+        let restart = thread::spawn(move || {
+            blocked_tx.send(matches!(restarting.try_lock(), Err(std::sync::TryLockError::WouldBlock))).unwrap();
+            restarting.lock().unwrap().sync(
+                true,
+                || assert!(worker_exited.load(Ordering::Acquire)),
+                || Some(WatcherRun {
+                    stopping: Arc::new(AtomicBool::new(false)),
+                    wake_hook: Box::new(|| {}),
+                    hook: thread::spawn(|| {}),
+                    worker: thread::spawn(|| {}),
+                }),
+            );
+        });
+        assert!(blocked_rx.recv_timeout(TIMEOUT).unwrap());
+        finish_tx.send(()).unwrap();
+        pause.join().unwrap();
+        restart.join().unwrap();
+        let mut lifecycle = lifecycle.lock().unwrap();
+        assert!(lifecycle.run.is_some());
+        lifecycle.stop();
+    }
+
+    struct SummaryTestDir(PathBuf);
+
+    impl SummaryTestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(gen_id("md_popup_summary_test"));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for SummaryTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn summary_missing_files_are_unconfigured_and_never_written() {
+        let dir = SummaryTestDir::new();
+        let summary = read_summary_at(&dir.0).unwrap();
+        assert!(!summary.configured);
+        assert!(!summary.enabled);
+        assert_eq!(summary.total_rule_count, 0);
+        assert_eq!(summary.active_rule_count, 0);
+        assert_eq!(summary.pause_until_ts, None);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn summary_counts_enabled_rules_without_loading_records() {
+        let dir = SummaryTestDir::new();
+        let config = PopupConfig {
+            enabled: true,
+            pause_until_ts: Some(1_234),
+            ..Default::default()
+        };
+        fs::write(dir.0.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+        let rules = serde_json::json!([
+            {"id":"one","appName":"Demo","exeName":"demo.exe","displayName":"One","enabled":true},
+            {"id":"two","appName":"Demo","exeName":"demo.exe","displayName":"Two","enabled":false}
+        ]);
+        fs::write(dir.0.join("rules.json"), serde_json::to_vec(&rules).unwrap()).unwrap();
+        // Neither reading nor validating records may be needed for summary.
+        fs::create_dir(dir.0.join("records.json")).unwrap();
+        let summary = read_summary_at(&dir.0).unwrap();
+        assert!(summary.configured);
+        assert!(summary.enabled);
+        assert!(summary.is_paused(1_233));
+        assert!(!summary.is_paused(1_234));
+        assert!(!summary.is_paused(1_235));
+        assert_eq!(summary.total_rule_count, 2);
+        assert_eq!(summary.active_rule_count, 1);
+    }
+
+    #[test]
+    fn summary_missing_one_file_is_not_corrupt() {
+        let dir = SummaryTestDir::new();
+        fs::write(dir.0.join("rules.json"), b"[]").unwrap();
+        let summary = read_summary_at(&dir.0).unwrap();
+        assert!(summary.configured);
+        assert!(!summary.enabled);
+        assert_eq!(summary.total_rule_count, 0);
+        assert!(!dir.0.join("config.json").exists());
+    }
+
+    #[test]
+    fn summary_corrupt_config_or_rules_is_explicit_and_non_destructive() {
+        let dir = SummaryTestDir::new();
+        let rules = dir.0.join("rules.json");
+        let config = dir.0.join("config.json");
+        fs::write(&rules, b"{").unwrap();
+        assert_eq!(read_summary_at(&dir.0), Err(PopupSummaryError::InvalidData));
+        assert_eq!(fs::read(&rules).unwrap(), b"{");
+        fs::write(&rules, b"[]").unwrap();
+        fs::write(&config, b"null").unwrap();
+        assert_eq!(read_summary_at(&dir.0), Err(PopupSummaryError::InvalidData));
+        assert_eq!(fs::read(&config).unwrap(), b"null");
+    }
+
+    #[test]
+    fn summary_unreadable_or_oversized_data_is_an_error() {
+        let dir = SummaryTestDir::new();
+        let path = dir.0.join("rules.json");
+        fs::create_dir(&path).unwrap();
+        assert!(read_summary_at(&dir.0).is_err());
+        fs::remove_dir(&path).unwrap();
+        File::create(&path)
+            .unwrap()
+            .set_len(MAX_SUMMARY_JSON_BYTES + 1)
+            .unwrap();
+        assert_eq!(read_summary_at(&dir.0), Err(PopupSummaryError::InvalidData));
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(summary_io_error(&denied), PopupSummaryError::AccessDenied);
+    }
+
+
+    #[test]
     fn wildcard_matching_covers_edges() {
         assert!(wildcard_match("广告*", "广告弹窗 2026"));
         assert!(wildcard_match("*推荐?", "软件推荐1"));
@@ -2248,6 +3337,10 @@ mod tests {
             require_popup_or_topmost: true,
             action: RuleAction::Close,
             hit_count: 0,
+            matched_count: 0,
+            log_only_count: 0,
+            confirmed_count: 0,
+            unconfirmed_count: 0,
             last_hit_ts: None,
             source: RuleSource::UserManual,
         };
@@ -2348,6 +3441,10 @@ mod tests {
             require_popup_or_topmost: true,
             action: RuleAction::Hide,
             hit_count: 7,
+            matched_count: 0,
+            log_only_count: 0,
+            confirmed_count: 0,
+            unconfirmed_count: 0,
             last_hit_ts: Some(12345),
             source: RuleSource::UserManual,
         };
@@ -2358,5 +3455,144 @@ mod tests {
         assert_eq!(loaded[0].source, RuleSource::Imported);
         assert_eq!(loaded[0].hit_count, 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_title_rule_omits_ellipsis_and_matches_original() {
+        let long_title = "这是一个非常非常长的测试广告弹窗标题用来验证超过四十八个字符后不会写入省略号导致无法匹配自身窗口内容";
+        let rec = WindowRecord {
+            id: "w1".into(),
+            app_name: "Demo".into(),
+            exe_name: "demo.exe".into(),
+            full_path: r"C:\Demo\demo.exe".into(),
+            window_class: "PromoBanner".into(),
+            title: long_title.into(),
+            position: PopupPosition::BottomRight,
+            width: 320,
+            height: 200,
+            has_popup_trait: true,
+            count: 3,
+            first_seen_ts: 1,
+            last_seen_ts: 10,
+        };
+        let rule = rec.to_rule();
+        assert_eq!(rule.action, RuleAction::Hide);
+        let pat = &rule.title_match.as_ref().unwrap().pattern;
+        assert!(!pat.contains('…'), "rule pattern must never include ellipsis: {pat}");
+        let cand = WindowCandidate {
+            hwnd: 1,
+            pid: 99,
+            exe_name: "demo.exe".into(),
+            full_path: r"C:\Demo\demo.exe".into(),
+            app_name: "Demo".into(),
+            window_class: "PromoBanner".into(),
+            title: long_title.into(),
+            width: 320,
+            height: 200,
+            work_width: 1920,
+            work_height: 1080,
+            position: PopupPosition::BottomRight,
+            has_popup_trait: true,
+            is_fullscreen_like: false,
+            is_protected: false,
+        };
+        assert!(rule.matches_candidate(&cand));
+    }
+
+    #[test]
+    fn generic_class_only_and_protected_content_are_guarded() {
+        assert!(is_generic_window_class("#32770"));
+        assert!(is_generic_window_class("Chrome_WidgetWin_1"));
+        assert!(!is_generic_window_class("CustomPromoPopup"));
+        assert!(is_protected_window_content("是否保存更改？", "Dialog"));
+        assert!(is_protected_window_content("用户账户控制", "#32770"));
+        assert!(is_protected_window_content("火绒安全软件告警", "HrDlg"));
+        assert!(!is_protected_window_content("限时促销大礼包", "PromoCls"));
+    }
+
+    #[test]
+    fn is_safe_to_enforce_rejects_wildcard_only_matchers() {
+        let base = PopupRule {
+            id: "r1".into(),
+            enabled: true,
+            app_name: "Demo".into(),
+            exe_name: "demo.exe".into(),
+            path_contains: None,
+            display_name: "test".into(),
+            window_class: Some("#32770".into()),
+            title_match: None,
+            position: PopupPosition::Any,
+            max_size: None,
+            require_popup_or_topmost: false,
+            action: RuleAction::Close,
+            hit_count: 0,
+            matched_count: 0,
+            log_only_count: 0,
+            confirmed_count: 0,
+            unconfirmed_count: 0,
+            last_hit_ts: None,
+            source: RuleSource::UserManual,
+        };
+        assert!(!base.is_safe_to_enforce());
+
+        for pat in ["*", "**", "*?", r" * \ / ", ""] {
+            let mut r = base.clone();
+            r.title_match = Some(TitleMatch {
+                mode: TitleMatchMode::Wildcard,
+                pattern: pat.into(),
+            });
+            assert!(!r.is_safe_to_enforce(), "title {pat:?} must not be enforced");
+            let mut r2 = base.clone();
+            r2.path_contains = Some(pat.into());
+            assert!(!r2.is_safe_to_enforce(), "path {pat:?} must not be enforced");
+            let mut r3 = base.clone();
+            r3.window_class = Some(pat.into());
+            assert!(!r3.is_safe_to_enforce(), "class {pat:?} must not be enforced");
+        }
+
+        let mut safe_title = base.clone();
+        safe_title.title_match = Some(TitleMatch {
+            mode: TitleMatchMode::Wildcard,
+            pattern: "*促销*".into(),
+        });
+        assert!(safe_title.is_safe_to_enforce());
+
+        let mut safe_path = base.clone();
+        safe_path.path_contains = Some(r"\ads\".into());
+        assert!(safe_path.is_safe_to_enforce());
+
+        let mut safe_cls = base.clone();
+        safe_cls.window_class = Some("PromoPopup".into());
+        assert!(safe_cls.is_safe_to_enforce());
+
+        let mut log_only = base;
+        log_only.action = RuleAction::LogOnly;
+        assert!(log_only.is_safe_to_enforce());
+    }
+
+    #[test]
+    fn behavior_status_distinguishes_log_only_paused_and_unhealthy() {
+        let mut cfg = PopupConfig::default();
+        assert_eq!(PopupBehaviorStatus::from_parts(&cfg, &[], 100, true).status_label(), "已关闭");
+        cfg.record_enabled = true;
+        assert_eq!(PopupBehaviorStatus::from_parts(&cfg, &[], 100, true).status_label(), "已关闭（仅记录）");
+        cfg.enabled = true;
+        assert_eq!(PopupBehaviorStatus::from_parts(&cfg, &[], 100, true).status_label(), "仅记录");
+        cfg.pause_until_ts = Some(200);
+        assert!(PopupBehaviorStatus::from_parts(&cfg, &[], 100, true).status_label().contains("仍在记录"));
+        assert_eq!(PopupBehaviorStatus::from_parts(&cfg, &[], 100, false).status_label(), "监听异常");
+    }
+
+    #[test]
+    fn pause_timer_action_and_dirty_state_behave_cleanly() {
+        assert_eq!(pause_timer_action(None, 100), PauseTimerAction::None);
+        assert_eq!(pause_timer_action(Some(99), 100), PauseTimerAction::ClearExpired);
+        assert_eq!(pause_timer_action(Some(100), 100), PauseTimerAction::ClearExpired);
+        assert_eq!(pause_timer_action(Some(145), 100), PauseTimerAction::WaitSecs(45));
+
+        assert!(!has_dirty_state_from_flags(false, false));
+        assert!(has_dirty_state_from_flags(true, false));
+        assert!(has_dirty_state_from_flags(false, true));
+        assert!(has_dirty_state_from_flags(true, true));
     }
 }

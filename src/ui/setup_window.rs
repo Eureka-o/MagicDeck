@@ -157,15 +157,8 @@ impl Component for SetupWindow {
                             if win32::is_elevated() {
                                 installer::uninstall_local(keep, reset)
                             } else {
-                                win32::run_elevated_self(&format!("--uninstall {k},{r}")).and_then(
-                                    |code| {
-                                        if code == 0 {
-                                            Ok(())
-                                        } else {
-                                            Err(format!("Uninstaller exited with code {code}"))
-                                        }
-                                    },
-                                )
+                                win32::run_elevated_self(&format!("--uninstall {k},{r}"))
+                                    .and_then(installer::elevated_uninstall_result)
                             }
                         }
                     };
@@ -232,7 +225,7 @@ impl Component for SetupWindow {
                 })
                 .theme(if dark { WindowTheme::Dark } else { WindowTheme::Light })
                 .maximizable(false)
-                .initial_placement(crate::ui::osd_window::centered_placement(560.0, h))
+                .initial_placement(crate::ui::osd_window::centered_placement(560.0, h).into())
                 .constraints(WindowConstraints {
                     min_width: Some(520.0),
                     min_height: Some(380.0),
@@ -444,7 +437,7 @@ impl Component for SetupWindow {
                                 .style(ButtonStyle::Accent)
                                 .min_width(120.0)
                                 .height(36.0)
-                                .content("打开主界面")
+                                .content(t("Open main window"))
                                 .on_click(ctx.message(SetupMsg::OpenInstalled)),
                         )
                         .into(),

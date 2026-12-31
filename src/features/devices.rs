@@ -135,7 +135,7 @@ pub fn set_touchscreen_disabled(disabled: bool) -> Result<(), String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     // Uses pnputil on known touch collection; full CfgMgr enumeration can match HIDClass touchscreen
     let action = if disabled { "/disable-device" } else { "/enable-device" };
-    let out = std::process::Command::new("pnputil.exe")
+    let out = std::process::Command::new(win32::system32_exe("pnputil.exe"))
         .args(["/enum-devices", "/class", "HIDClass", "/connected"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -162,7 +162,7 @@ pub fn set_touchscreen_disabled(disabled: bool) -> Result<(), String> {
         return Err("Touchscreen device not found.".into());
     }
     for id in ids {
-        let res = std::process::Command::new("pnputil.exe")
+        let res = std::process::Command::new(win32::system32_exe("pnputil.exe"))
             .args([action, &id])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -456,12 +456,21 @@ fn parse_mib_if_row2_wifi(row: &[u8]) -> Option<bool> {
 }
 
 fn query_wifi_enabled_native() -> Option<bool> {
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
     type GetIfTable2Fn = unsafe extern "system" fn(*mut *mut u8) -> u32;
     type FreeMibTableFn = unsafe extern "system" fn(*mut u8);
 
     unsafe {
-        let lib = win32::LibGuard(LoadLibraryW(windows::core::w!("iphlpapi.dll")).ok()?);
+        let lib = win32::LibGuard(
+            LoadLibraryExW(
+                windows::core::w!("iphlpapi.dll"),
+                None,
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+            .ok()?,
+        );
         let get_tbl: GetIfTable2Fn =
             std::mem::transmute(GetProcAddress(lib.as_raw(), windows::core::s!("GetIfTable2"))?);
         let free_tbl: FreeMibTableFn =
@@ -503,7 +512,7 @@ pub fn set_wifi_enabled(enabled: bool) -> Result<(), String> {
          if (-not $a) {{ exit 2 }}; \
          foreach ($n in $a) {{ {verb} -Name $n.Name -Confirm:$false -ErrorAction Stop }}"
     );
-    let out = std::process::Command::new("powershell")
+    let out = std::process::Command::new(win32::system32_powershell())
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
         .creation_flags(CREATE_NO_WINDOW)
         .output()

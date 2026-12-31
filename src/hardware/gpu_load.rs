@@ -12,8 +12,10 @@ use windows_sys::Win32::{
     System::{
         Performance::{
             PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
-            PdhGetFormattedCounterArrayW, PdhOpenQueryW, PDH_CSTATUS_NEW_DATA,
-            PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_MORE_DATA,
+            PdhGetFormattedCounterArrayW, PdhGetRawCounterArrayW, PdhGetRawCounterValue,
+            PdhOpenQueryW, PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA,
+            PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_MORE_DATA, PDH_RAW_COUNTER,
+            PDH_RAW_COUNTER_ITEM_W,
         },
         SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
         Threading::{
@@ -380,9 +382,9 @@ fn analyze_gpu_samples(
     }
 }
 
-/// Passively samples per-adapter GPU utilization and dGPU busy processes via DXGI LUIDs + PDH.
+/// Passively samples per-adapter GPU utilization and optionally dGPU busy processes via DXGI LUIDs + PDH.
 /// Never calls `D3D11CreateDevice` or NVML so an idle discrete GPU stays in D3cold.
-pub fn sample_gpu_activity() -> GpuActivitySample {
+fn sample_gpu_activity_inner(include_processes: bool) -> GpuActivitySample {
     let (dgpu_luid, igpu_luid) = query_gpu_adapter_luids();
     if dgpu_luid.is_none() && igpu_luid.is_none() {
         return GpuActivitySample::default();
@@ -435,17 +437,29 @@ pub fn sample_gpu_activity() -> GpuActivitySample {
         let Some(engine_items) = read_pdh_double_items(pdh.engine_counter) else {
             return GpuActivitySample::default();
         };
-        let mem_items = (pdh.mem_counter != 0)
-            .then(|| read_pdh_double_items(pdh.mem_counter))
-            .flatten();
+        // Skip per-process VRAM enumeration and OpenProcess lookups when only GPU load % is needed.
+        let mem_items = if include_processes && pdh.mem_counter != 0 {
+            read_pdh_double_items(pdh.mem_counter)
+        } else {
+            None
+        };
+        let resolve = if include_processes {
+            resolve_process_basename
+        } else {
+            |pid: u32| format!("PID {pid}")
+        };
         analyze_gpu_samples(
             dgpu_luid,
             igpu_luid,
             &engine_items,
             mem_items.as_deref(),
-            resolve_process_basename,
+            resolve,
         )
     }
+}
+
+pub fn sample_gpu_activity() -> GpuActivitySample {
+    sample_gpu_activity_inner(true)
 }
 
 pub(crate) fn dgpu_only_load_pct(s: &GpuActivitySample) -> Option<f32> {
@@ -462,10 +476,49 @@ pub fn release_gpu_pdh() {
     }
 }
 
+const CPU_FREQ_MIN_MHZ: f64 = 200.0;
+const CPU_FREQ_MAX_MHZ: f64 = 7000.0;
+const CPU_FREQ_PER_CORE_MIN_MHZ: f64 = 100.0;
+const CPU_FREQ_PER_CORE_MAX_MHZ: f64 = 8000.0;
+const CPU_FREQ_MAX_SAMPLE_AGE: std::time::Duration = std::time::Duration::from_secs(15);
+const CPU_FREQ_ACTUAL_FALLBACK_THRESHOLD: u8 = 3;
+
+type CpuInstance = (u32, u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RawPerfSample {
+    status: u32,
+    first: u64,
+    second: u32,
+}
+
+impl RawPerfSample {
+    fn from_pdh(raw: &PDH_RAW_COUNTER) -> Self {
+        Self {
+            status: raw.CStatus,
+            first: raw.FirstValue as u64,
+            second: raw.SecondValue as u32,
+        }
+    }
+}
+
+enum CpuFreqMode {
+    ActualFrequency {
+        actual_counter: isize,
+        previous: Option<RawPerfSample>,
+        consecutive_failures: u8,
+    },
+    PerCoreWeighted {
+        perf_counter: isize,
+        freq_counter: isize,
+        previous_perf: HashMap<CpuInstance, RawPerfSample>,
+    },
+}
+
 struct CpuFreqPdh {
     query: isize,
-    perf_counter: isize,
-    freq_counter: isize,
+    last_sample: std::time::Instant,
+    mode: CpuFreqMode,
 }
 
 impl Drop for CpuFreqPdh {
@@ -480,86 +533,320 @@ impl Drop for CpuFreqPdh {
 
 static CPU_FREQ_PDH: Mutex<Option<CpuFreqPdh>> = Mutex::new(None);
 
-fn compute_cpu_freq_mhz(base_mhz: f64, perf_pct: f64) -> Option<u32> {
-    if !base_mhz.is_finite() || !(200.0..=6000.0).contains(&base_mhz) {
-        return None;
-    }
-    if !perf_pct.is_finite() || perf_pct <= 5.0 || perf_pct > 450.0 {
-        return None;
-    }
-    let mhz = (base_mhz * perf_pct / 100.0).round();
-    if (200.0..=7000.0).contains(&mhz) {
-        Some(mhz as u32)
-    } else {
-        None
-    }
+fn is_valid_pdh_status(status: u32) -> bool {
+    matches!(status, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA)
 }
 
-/// Samples effective CPU frequency (MHz) via PDH `% Processor Performance` ×
-/// `\Processor Information(_Total)\Processor Frequency` (handles hybrid Intel P/E/LPE CPUs).
+fn parse_cpu_instance(instance: &str) -> Option<CpuInstance> {
+    let (node, core) = instance.split_once(',')?;
+    Some((node.parse::<u32>().ok()?, core.parse::<u32>().ok()?))
+}
+
+/// Computes active-time-weighted CPU frequency (MHz) from raw deltas of
+/// `\Processor Information(_Total)\Actual Frequency` (`PERF_AVERAGE_BULK` / 32-bit `PERF_AVERAGE_BASE`).
+fn compute_actual_cpu_freq_mhz(prev: RawPerfSample, curr: RawPerfSample) -> Option<u32> {
+    if !is_valid_pdh_status(prev.status) || !is_valid_pdh_status(curr.status) {
+        return None;
+    }
+    let d_first = curr.first.checked_sub(prev.first)?;
+    let d_second = curr.second.wrapping_sub(prev.second);
+    if d_first == 0 || d_second == 0 {
+        return None;
+    }
+    let mhz = d_first as f64 / d_second as f64;
+    if !mhz.is_finite() || !(CPU_FREQ_MIN_MHZ..=CPU_FREQ_MAX_MHZ).contains(&mhz) {
+        return None;
+    }
+    Some(mhz.round() as u32)
+}
+
+/// Fallback active-time-weighted CPU frequency (MHz) across logical processors:
+/// `sum_i (F_i * dPerf_i) / sum_i (dPerfBase_i) / 100`.
+/// Preserves each core's own nominal frequency `F_i` so hybrid P/E/LP-E CPUs are not diluted.
+fn compute_weighted_per_core_cpu_freq_mhz(
+    prev_perf: &HashMap<CpuInstance, RawPerfSample>,
+    curr_perf: &HashMap<CpuInstance, RawPerfSample>,
+    nominal_mhz: &HashMap<CpuInstance, f64>,
+) -> Option<u32> {
+    let mut numerator = 0.0_f64;
+    let mut denominator = 0_u64;
+
+    for (&inst, &curr) in curr_perf {
+        if !is_valid_pdh_status(curr.status) {
+            continue;
+        }
+        let Some(&prev) = prev_perf.get(&inst) else {
+            continue;
+        };
+        if !is_valid_pdh_status(prev.status) {
+            continue;
+        }
+        let Some(&base_mhz) = nominal_mhz.get(&inst) else {
+            continue;
+        };
+        if !base_mhz.is_finite() || !(CPU_FREQ_MIN_MHZ..=6000.0).contains(&base_mhz) {
+            continue;
+        }
+        let Some(dp) = curr.first.checked_sub(prev.first) else {
+            continue;
+        };
+        let db = curr.second.wrapping_sub(prev.second);
+        if dp == 0 || db == 0 {
+            continue;
+        }
+        let per_core_mhz = base_mhz * (dp as f64 / db as f64) / 100.0;
+        if !per_core_mhz.is_finite()
+            || !(CPU_FREQ_PER_CORE_MIN_MHZ..=CPU_FREQ_PER_CORE_MAX_MHZ).contains(&per_core_mhz)
+        {
+            continue;
+        }
+        numerator += base_mhz * (dp as f64 / 100.0);
+        denominator = denominator.saturating_add(u64::from(db));
+    }
+
+    if denominator == 0 {
+        return None;
+    }
+    let mhz = numerator / denominator as f64;
+    if !mhz.is_finite() || !(CPU_FREQ_MIN_MHZ..=CPU_FREQ_MAX_MHZ).contains(&mhz) {
+        return None;
+    }
+    Some(mhz.round() as u32)
+}
+
+unsafe fn read_pdh_raw_scalar(counter: isize) -> Option<RawPerfSample> {
+    let mut raw: PDH_RAW_COUNTER = zeroed();
+    if PdhGetRawCounterValue(counter, null_mut(), &mut raw) != ERROR_SUCCESS {
+        return None;
+    }
+    Some(RawPerfSample::from_pdh(&raw))
+}
+
+unsafe fn read_pdh_raw_cpu_map(counter: isize) -> Option<HashMap<CpuInstance, RawPerfSample>> {
+    if counter == 0 {
+        return Some(HashMap::new());
+    }
+    for _ in 0..2 {
+        let mut buf_bytes = 0u32;
+        let mut count = 0u32;
+        let rc = PdhGetRawCounterArrayW(counter, &mut buf_bytes, &mut count, null_mut());
+        if rc == ERROR_SUCCESS && count == 0 {
+            return Some(HashMap::new());
+        }
+        if rc != PDH_MORE_DATA && rc != ERROR_SUCCESS {
+            return None;
+        }
+        if count == 0 || buf_bytes == 0 {
+            return Some(HashMap::new());
+        }
+        let item_size = size_of::<PDH_RAW_COUNTER_ITEM_W>();
+        let cap = (buf_bytes as usize).div_ceil(item_size).max(count as usize);
+        let mut items: Vec<PDH_RAW_COUNTER_ITEM_W> = vec![zeroed(); cap];
+        let mut actual_bytes = u32::try_from(cap.checked_mul(item_size)?).ok()?;
+        let rc2 =
+            PdhGetRawCounterArrayW(counter, &mut actual_bytes, &mut count, items.as_mut_ptr());
+        if rc2 == PDH_MORE_DATA {
+            continue;
+        }
+        if rc2 != ERROR_SUCCESS {
+            return None;
+        }
+        let mut map = HashMap::with_capacity(count as usize);
+        for item in items.iter().take((count as usize).min(items.len())) {
+            let Some(name) = pwstr_to_string(item.szName) else {
+                continue;
+            };
+            let Some(inst) = parse_cpu_instance(&name) else {
+                continue;
+            };
+            map.insert(inst, RawPerfSample::from_pdh(&item.RawValue));
+        }
+        return Some(map);
+    }
+    None
+}
+
+unsafe fn open_actual_freq_pdh() -> Option<CpuFreqPdh> {
+    let mut query = 0isize;
+    if PdhOpenQueryW(null(), 0, &mut query) != ERROR_SUCCESS || query == 0 {
+        return None;
+    }
+    let path = crate::native::sys_util::wide(r"\Processor Information(_Total)\Actual Frequency");
+    let mut actual_counter = 0isize;
+    if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut actual_counter) != ERROR_SUCCESS
+        || actual_counter == 0
+    {
+        PdhCloseQuery(query);
+        return None;
+    }
+    let mut handle = CpuFreqPdh {
+        query,
+        last_sample: std::time::Instant::now(),
+        mode: CpuFreqMode::ActualFrequency {
+            actual_counter,
+            previous: None,
+            consecutive_failures: 0,
+        },
+    };
+    if PdhCollectQueryData(handle.query) != ERROR_SUCCESS {
+        return None;
+    }
+    if let CpuFreqMode::ActualFrequency { previous, .. } = &mut handle.mode {
+        *previous = read_pdh_raw_scalar(actual_counter).filter(|s| is_valid_pdh_status(s.status));
+    }
+    handle.last_sample = std::time::Instant::now();
+    Some(handle)
+}
+
+unsafe fn open_per_core_weighted_pdh() -> Option<CpuFreqPdh> {
+    let mut query = 0isize;
+    if PdhOpenQueryW(null(), 0, &mut query) != ERROR_SUCCESS || query == 0 {
+        return None;
+    }
+    let perf_path =
+        crate::native::sys_util::wide(r"\Processor Information(*)\% Processor Performance");
+    let mut perf_counter = 0isize;
+    if PdhAddEnglishCounterW(query, perf_path.as_ptr(), 0, &mut perf_counter) != ERROR_SUCCESS
+        || perf_counter == 0
+    {
+        PdhCloseQuery(query);
+        return None;
+    }
+    let freq_path = crate::native::sys_util::wide(r"\Processor Information(*)\Processor Frequency");
+    let mut freq_counter = 0isize;
+    if PdhAddEnglishCounterW(query, freq_path.as_ptr(), 0, &mut freq_counter) != ERROR_SUCCESS
+        || freq_counter == 0
+    {
+        PdhCloseQuery(query);
+        return None;
+    }
+    let mut handle = CpuFreqPdh {
+        query,
+        last_sample: std::time::Instant::now(),
+        mode: CpuFreqMode::PerCoreWeighted {
+            perf_counter,
+            freq_counter,
+            previous_perf: HashMap::new(),
+        },
+    };
+    if PdhCollectQueryData(handle.query) != ERROR_SUCCESS {
+        return None;
+    }
+    if let CpuFreqMode::PerCoreWeighted { previous_perf, .. } = &mut handle.mode {
+        *previous_perf = read_pdh_raw_cpu_map(perf_counter).unwrap_or_default();
+    }
+    handle.last_sample = std::time::Instant::now();
+    Some(handle)
+}
+
+/// Samples active-time-weighted CPU frequency (MHz) matching Windows' traditional Task Manager
+/// counter (`\Processor Information(_Total)\Actual Frequency`), with a per-logical-processor
+/// active-time-weighted fallback (`sum(F_i * dPerf_i) / sum(dPerfBase_i) / 100`) for older builds.
 /// No kernel driver required. Released via [`release_cpu_freq_pdh`] when the Game HUD hides.
 pub fn sample_cpu_freq_mhz() -> Option<u32> {
-    use windows_sys::Win32::System::Performance::{PdhGetFormattedCounterValue, PDH_FMT_COUNTERVALUE};
     let Ok(mut guard) = CPU_FREQ_PDH.lock() else {
         return None;
     };
     unsafe {
         if guard.is_none() {
-            let mut query = 0isize;
-            if PdhOpenQueryW(null(), 0, &mut query) != ERROR_SUCCESS || query == 0 {
-                return None;
-            }
-            let perf_path = crate::native::sys_util::wide(
-                r"\Processor Information(_Total)\% Processor Performance",
-            );
-            let mut perf_counter = 0isize;
-            if PdhAddEnglishCounterW(query, perf_path.as_ptr(), 0, &mut perf_counter) != ERROR_SUCCESS
-                || perf_counter == 0
-            {
-                PdhCloseQuery(query);
-                return None;
-            }
-            let freq_path = crate::native::sys_util::wide(
-                r"\Processor Information(_Total)\Processor Frequency",
-            );
-            let mut freq_counter = 0isize;
-            if PdhAddEnglishCounterW(query, freq_path.as_ptr(), 0, &mut freq_counter) != ERROR_SUCCESS
-                || freq_counter == 0
-            {
-                PdhCloseQuery(query);
-                return None;
-            }
-            let handle = CpuFreqPdh {
-                query,
-                perf_counter,
-                freq_counter,
-            };
-            if PdhCollectQueryData(handle.query) != ERROR_SUCCESS {
-                return None;
-            }
-            *guard = Some(handle);
+            *guard = open_actual_freq_pdh().or_else(|| open_per_core_weighted_pdh());
             return None;
         }
-        let pdh = guard.as_ref()?;
-        if PdhCollectQueryData(pdh.query) != ERROR_SUCCESS {
-            *guard = None;
+        let now = std::time::Instant::now();
+        let mut switch_to_fallback = false;
+        let result = {
+            let pdh = guard.as_mut()?;
+            if PdhCollectQueryData(pdh.query) != ERROR_SUCCESS {
+                *guard = None;
+                return None;
+            }
+            let elapsed = now.saturating_duration_since(pdh.last_sample);
+            let stale = elapsed > CPU_FREQ_MAX_SAMPLE_AGE;
+            pdh.last_sample = now;
+
+            match &mut pdh.mode {
+                CpuFreqMode::ActualFrequency {
+                    actual_counter,
+                    previous,
+                    consecutive_failures,
+                } => {
+                    let prev = *previous;
+                    let curr = read_pdh_raw_scalar(*actual_counter);
+                    match curr.filter(|s| is_valid_pdh_status(s.status)) {
+                        Some(c) => {
+                            *previous = Some(c);
+                            if stale {
+                                *consecutive_failures = 0;
+                                None
+                            } else if let Some(p) = prev {
+                                if let Some(mhz) = compute_actual_cpu_freq_mhz(p, c) {
+                                    *consecutive_failures = 0;
+                                    Some(mhz)
+                                } else {
+                                    if elapsed >= std::time::Duration::from_millis(50) {
+                                        *consecutive_failures =
+                                            consecutive_failures.saturating_add(1);
+                                        if *consecutive_failures
+                                            >= CPU_FREQ_ACTUAL_FALLBACK_THRESHOLD
+                                        {
+                                            switch_to_fallback = true;
+                                        }
+                                    }
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        None => {
+                            *previous = None;
+                            if !stale && elapsed >= std::time::Duration::from_millis(50) {
+                                *consecutive_failures = consecutive_failures.saturating_add(1);
+                                if *consecutive_failures >= CPU_FREQ_ACTUAL_FALLBACK_THRESHOLD {
+                                    switch_to_fallback = true;
+                                }
+                            }
+                            None
+                        }
+                    }
+                }
+                CpuFreqMode::PerCoreWeighted {
+                    perf_counter,
+                    freq_counter,
+                    previous_perf,
+                } => {
+                    let Some(curr_perf) = read_pdh_raw_cpu_map(*perf_counter) else {
+                        previous_perf.clear();
+                        return None;
+                    };
+                    if stale {
+                        *previous_perf = curr_perf;
+                        return None;
+                    }
+                    let mhz = read_pdh_raw_cpu_map(*freq_counter).and_then(|nominal_raw| {
+                        let nominal_mhz: HashMap<CpuInstance, f64> = nominal_raw
+                            .into_iter()
+                            .filter_map(|(inst, sample)| {
+                                is_valid_pdh_status(sample.status)
+                                    .then_some((inst, sample.first as f64))
+                            })
+                            .collect();
+                        compute_weighted_per_core_cpu_freq_mhz(
+                            previous_perf,
+                            &curr_perf,
+                            &nominal_mhz,
+                        )
+                    });
+                    *previous_perf = curr_perf;
+                    mhz
+                }
+            }
+        };
+        if switch_to_fallback {
+            *guard = open_per_core_weighted_pdh();
             return None;
         }
-        let mut perf_val: PDH_FMT_COUNTERVALUE = zeroed();
-        if PdhGetFormattedCounterValue(pdh.perf_counter, PDH_FMT_DOUBLE, null_mut(), &mut perf_val)
-            != ERROR_SUCCESS
-            || !matches!(perf_val.CStatus, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA)
-        {
-            return None;
-        }
-        let mut freq_val: PDH_FMT_COUNTERVALUE = zeroed();
-        if PdhGetFormattedCounterValue(pdh.freq_counter, PDH_FMT_DOUBLE, null_mut(), &mut freq_val)
-            != ERROR_SUCCESS
-            || !matches!(freq_val.CStatus, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA)
-        {
-            return None;
-        }
-        compute_cpu_freq_mhz(freq_val.Anonymous.doubleValue, perf_val.Anonymous.doubleValue)
+        result
     }
 }
 
@@ -626,15 +913,22 @@ fn pawnio_dll_candidates() -> Vec<String> {
     if let Ok(pf) = std::env::var("ProgramFiles") {
         paths.push(format!(r"{pf}\PawnIO\PawnIOLib.dll"));
     }
-    paths.push(r"C:\Program Files\PawnIO\PawnIOLib.dll".to_string());
-    paths.push("PawnIOLib.dll".to_string());
+    if let Ok(pfx86) = std::env::var("ProgramFiles(x86)") {
+        let cand = format!(r"{pfx86}\PawnIO\PawnIOLib.dll");
+        if !paths.iter().any(|p| p.eq_ignore_ascii_case(&cand)) {
+            paths.push(cand);
+        }
+    }
+    let fallback = r"C:\Program Files\PawnIO\PawnIOLib.dll".to_string();
+    if !paths.iter().any(|p| p.eq_ignore_ascii_case(&fallback)) {
+        paths.push(fallback);
+    }
     paths
 }
 
 pub fn is_pawnio_installed() -> bool {
     pawnio_dll_candidates()
         .iter()
-        .take(2)
         .any(|p| std::path::Path::new(p).is_file())
 }
 
@@ -971,7 +1265,7 @@ pub fn sample_acpi_temp_c() -> Option<u8> {
 /// Samples discrete GPU engine utilization using passive DXGI + Windows PDH counters.
 /// Never queries iGPU utilization or NVML so an idle discrete GPU stays in D3cold.
 pub fn sample_gpu_load_pct() -> Option<f32> {
-    let s = sample_gpu_activity();
+    let s = sample_gpu_activity_inner(false);
     dgpu_only_load_pct(&s)
 }
 pub fn sample_ram_status() -> Option<(f64, f64, u8)> {
@@ -1045,13 +1339,114 @@ mod tests {
     }
 
     #[test]
-    fn computes_hybrid_cpu_freq_and_rejects_absurd_values() {
-        // Intel Core Ultra 5 225H live probe: 1328 MHz weighted nominal * 293.086% = 3892 MHz
-        assert_eq!(compute_cpu_freq_mhz(1328.0, 293.086), Some(3892));
-        // Wrong ~MHz base (3686) * 293% = 10803 MHz must be rejected
-        assert_eq!(compute_cpu_freq_mhz(3686.0, 293.086), None);
-        assert_eq!(compute_cpu_freq_mhz(f64::NAN, 100.0), None);
-        assert_eq!(compute_cpu_freq_mhz(1328.0, 0.0), None);
+    fn computes_actual_cpu_freq_and_handles_rollover_and_invalid_states() {
+        let s = |status, first, second| RawPerfSample {
+            status,
+            first,
+            second,
+        };
+        assert_eq!(
+            compute_actual_cpu_freq_mhz(
+                s(PDH_CSTATUS_VALID_DATA, 1_000, 10),
+                s(PDH_CSTATUS_NEW_DATA, 430_100, 110),
+            ),
+            Some(4291)
+        );
+        // 32-bit unsigned PERF_AVERAGE_BASE rollover: (50u32).wrapping_sub(4294967246) == 100
+        assert_eq!(
+            compute_actual_cpu_freq_mhz(
+                s(PDH_CSTATUS_VALID_DATA, 10_000, u32::MAX - 49),
+                s(PDH_CSTATUS_VALID_DATA, 439_100, 50),
+            ),
+            Some(4291)
+        );
+        // Zero denominator, numerator reset, invalid PDH status, and out-of-range frequency
+        assert_eq!(
+            compute_actual_cpu_freq_mhz(
+                s(PDH_CSTATUS_VALID_DATA, 10_000, 200),
+                s(PDH_CSTATUS_VALID_DATA, 50_000, 200),
+            ),
+            None
+        );
+        assert_eq!(
+            compute_actual_cpu_freq_mhz(
+                s(PDH_CSTATUS_VALID_DATA, 50_000, 100),
+                s(PDH_CSTATUS_VALID_DATA, 10_000, 200),
+            ),
+            None
+        );
+        assert_eq!(
+            compute_actual_cpu_freq_mhz(
+                s(0x8000_07D5, 1_000, 10),
+                s(PDH_CSTATUS_VALID_DATA, 430_100, 110),
+            ),
+            None
+        );
+        assert_eq!(
+            compute_actual_cpu_freq_mhz(
+                s(PDH_CSTATUS_VALID_DATA, 0, 0),
+                s(PDH_CSTATUS_VALID_DATA, 1_080_300, 100),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn computes_weighted_per_core_freq_on_hybrid_and_multi_numa_topologies() {
+        assert_eq!(parse_cpu_instance("0,0"), Some((0, 0)));
+        assert_eq!(parse_cpu_instance("0,13"), Some((0, 13)));
+        assert_eq!(parse_cpu_instance("1,0"), Some((1, 0)));
+        assert_eq!(parse_cpu_instance("_Total"), None);
+        assert_eq!(parse_cpu_instance("0,_Total"), None);
+        assert_eq!(parse_cpu_instance("1,_Total"), None);
+
+        let valid = |first, second| RawPerfSample {
+            status: PDH_CSTATUS_VALID_DATA,
+            first,
+            second,
+        };
+
+        // Intel Core Ultra 5 225H: 4 P-cores (1700 MHz, 4560 MHz @ weight 7500),
+        // 8 E-cores (1300 MHz, 3850 MHz @ weight 2500 -> 296.15%, well above 255%),
+        // 2 idle LP-E cores (700 MHz, weight 0) must not dilute active frequency.
+        let mut prev = HashMap::new();
+        let mut curr = HashMap::new();
+        let mut nom = HashMap::new();
+
+        for i in 0..4u32 {
+            prev.insert((0, i), valid(1_000_000, u32::MAX - 999));
+            curr.insert((0, i), valid(1_000_000 + 2_011_765, 6_500)); // db=7500 via u32 rollover
+            nom.insert((0, i), 1700.0);
+        }
+        for i in 4..12u32 {
+            prev.insert((0, i), valid(500_000, 100));
+            curr.insert((0, i), valid(500_000 + 740_385, 2_600)); // db=2500
+            nom.insert((0, i), 1300.0);
+        }
+        for i in 12..14u32 {
+            prev.insert((0, i), valid(100_000, 50));
+            curr.insert((0, i), valid(100_000, 50)); // idle LP-E (db=0)
+            nom.insert((0, i), 700.0);
+        }
+        assert_eq!(
+            compute_weighted_per_core_cpu_freq_mhz(&prev, &curr, &nom),
+            Some(4276)
+        );
+
+        // Homogeneous cores: Formula 2 equals nominal * aggregate % / 100 identically.
+        let mut homo_prev = HashMap::new();
+        let mut homo_curr = HashMap::new();
+        let mut homo_nom = HashMap::new();
+        homo_prev.insert((0, 0), valid(0, 0));
+        homo_curr.insert((0, 0), valid(150_000, 1_000)); // 150% -> 4500 MHz (weight 1000)
+        homo_nom.insert((0, 0), 3000.0);
+        homo_prev.insert((1, 0), valid(0, 0)); // NUMA node 1, local index 0 (distinct from (0, 0))
+        homo_curr.insert((1, 0), valid(330_000, 3_000)); // 110% -> 3300 MHz (weight 3000)
+        homo_nom.insert((1, 0), 3000.0);
+        assert_eq!(
+            compute_weighted_per_core_cpu_freq_mhz(&homo_prev, &homo_curr, &homo_nom),
+            Some(3600)
+        );
     }
 
     #[test]

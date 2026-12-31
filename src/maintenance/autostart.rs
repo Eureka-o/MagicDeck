@@ -62,7 +62,7 @@ pub fn is_tray_launch_arg(arg: &str) -> bool {
 }
 
 fn query_schtask_exists(task_name: &str) -> bool {
-    std::process::Command::new("schtasks.exe")
+    std::process::Command::new(crate::native::win32::system32_exe("schtasks.exe"))
         .args(["/Query", "/TN", task_name])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -138,7 +138,7 @@ fn current_user_sid() -> Option<String> {
 }
 
 fn cleanup_legacy_agent_task() {
-    let _ = std::process::Command::new("schtasks.exe")
+    let _ = std::process::Command::new(crate::native::win32::system32_exe("schtasks.exe"))
         .args(["/Delete", "/TN", LEGACY_AGENT_TASK, "/F"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
@@ -171,14 +171,68 @@ fn cleanup_legacy_agent_task() {
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskStatus {
+    Enabled,
+    Disabled,
+    Missing,
+}
+
+fn is_task_not_found_hr(code: i32) -> bool {
+    const HR_FILE_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
+    const HR_PATH_NOT_FOUND: i32 = 0x8007_0003_u32 as i32;
+    code == HR_FILE_NOT_FOUND || code == HR_PATH_NOT_FOUND
+}
+
+fn query_task_status_via_com(folder_path: &str, task_name: &str) -> Result<TaskStatus, String> {
+    with_task_service(|service| {
+        let folder = match unsafe { service.GetFolder(&BSTR::from(folder_path)) } {
+            Ok(f) => f,
+            Err(e) if is_task_not_found_hr(e.code().0) => return Ok(TaskStatus::Missing),
+            Err(e) => return Err(format!("GetFolder({folder_path}) failed: {e}")),
+        };
+        let task = match unsafe { folder.GetTask(&BSTR::from(task_name)) } {
+            Ok(t) => t,
+            Err(e) if is_task_not_found_hr(e.code().0) => return Ok(TaskStatus::Missing),
+            Err(e) => return Err(format!("GetTask({task_name}) failed: {e}")),
+        };
+        let enabled = unsafe { task.Enabled() }
+            .map(|v| v.0 != 0)
+            .unwrap_or(true);
+        Ok(if enabled {
+            TaskStatus::Enabled
+        } else {
+            TaskStatus::Disabled
+        })
+    })
+}
+
+pub fn invalidate_cache() {
+    *CACHED_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 pub fn is_enabled() -> bool {
-    if let Some(v) = *CACHED_ENABLED.lock().unwrap() {
+    if let Some(v) = *CACHED_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) {
         return v;
     }
-    let enabled = query_schtask_exists(TASK_NAME)
-        || registry::read_hkcu_string(RUN_KEY, TASK_NAME).is_some()
-        || query_schtask_exists(LEGACY_AGENT_TASK);
-    *CACHED_ENABLED.lock().unwrap() = Some(enabled);
+    let main_enabled = match query_task_status_via_com(r"\", TASK_NAME) {
+        Ok(TaskStatus::Enabled) => true,
+        Ok(TaskStatus::Disabled | TaskStatus::Missing) => false,
+        Err(_) => query_schtask_exists(TASK_NAME),
+    };
+    let legacy_enabled = if main_enabled {
+        false
+    } else {
+        match query_task_status_via_com(LEGACY_TASK_FOLDER_PATH, LEGACY_AGENT_TASK_NAME) {
+            Ok(TaskStatus::Enabled) => true,
+            Ok(TaskStatus::Disabled | TaskStatus::Missing) => false,
+            Err(_) => query_schtask_exists(LEGACY_AGENT_TASK),
+        }
+    };
+    let enabled = main_enabled
+        || legacy_enabled
+        || registry::read_hkcu_string(RUN_KEY, TASK_NAME).is_some();
+    *CACHED_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(enabled);
     enabled
 }
 
@@ -243,6 +297,10 @@ pub(crate) fn build_task_xml(exe_str: &str, user_sid: Option<&str>) -> String {
     <WakeToRun>false</WakeToRun>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
     <Priority>5</Priority>
+    <RestartOnFailure>
+      <Count>3</Count>
+      <Interval>PT1M</Interval>
+    </RestartOnFailure>
   </Settings>
   <Actions Context="Author">
     <Exec>
@@ -276,21 +334,56 @@ fn register_task_via_com(xml: &str) -> Result<(), String> {
     })
 }
 
+fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let rest = &xml[start..];
+    let end = rest.find(&close)?;
+    Some(rest[..end].trim())
+}
+
+fn task_xml_needs_repair(xml: &str, expected_exe: Option<&str>) -> bool {
+    if xml.contains("<DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>")
+        || xml.contains("<StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>")
+        || !xml.contains("<Arguments>--tray</Arguments>")
+        || !xml.contains("<RestartOnFailure>")
+    {
+        return true;
+    }
+    if let Some(exe) = expected_exe.map(str::trim).filter(|s| !s.is_empty()) {
+        let expected_escaped = escape_xml(exe);
+        let cmd_matches = extract_xml_tag(xml, "Command")
+            .is_some_and(|cmd| cmd.eq_ignore_ascii_case(&expected_escaped));
+        if !cmd_matches {
+            return true;
+        }
+    }
+    false
+}
+
 fn main_task_needs_repair() -> bool {
-    let Ok(xml) = with_task_service(|service| {
+    let Ok((enabled, xml)) = with_task_service(|service| {
         let root = unsafe { service.GetFolder(&BSTR::from(r"\")) }
             .map_err(|e| format!("GetFolder failed: {e}"))?;
         let task = unsafe { root.GetTask(&BSTR::from(TASK_NAME)) }
             .map_err(|e| format!("GetTask failed: {e}"))?;
-        unsafe { task.Xml() }
+        let enabled = unsafe { task.Enabled() }.map(|v| v.0 != 0).unwrap_or(false);
+        let xml = unsafe { task.Xml() }
             .map(|b| b.to_string())
-            .map_err(|e| format!("Xml failed: {e}"))
+            .map_err(|e| format!("Xml failed: {e}"))?;
+        Ok((enabled, xml))
     }) else {
         return false;
     };
-    xml.contains("<DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>")
-        || xml.contains("<StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>")
-        || !xml.contains("<Arguments>--tray</Arguments>")
+    if !enabled {
+        return false;
+    }
+    let installed = crate::maintenance::installer::installed_exe();
+    let expected = installed
+        .exists()
+        .then(|| installed.to_string_lossy().into_owned());
+    task_xml_needs_repair(&xml, expected.as_deref())
 }
 
 pub fn set_enabled(enabled: bool) -> Result<(), String> {
@@ -301,12 +394,12 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
     );
     cleanup_legacy_agent_task();
     if !enabled {
-        let _ = std::process::Command::new("schtasks.exe")
+        let _ = std::process::Command::new(crate::native::win32::system32_exe("schtasks.exe"))
             .args(["/Delete", "/TN", TASK_NAME, "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
         let _ = registry::write_hkcu_string(RUN_KEY, TASK_NAME, None);
-        *CACHED_ENABLED.lock().unwrap() = Some(false);
+        *CACHED_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(false);
         return Ok(());
     }
     let installed = crate::maintenance::installer::installed_exe();
@@ -334,13 +427,12 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
     let created_via_xml = if com_ok {
         true
     } else {
-        let tmp_xml = std::env::temp_dir().join("MagicDeckTask.xml");
         let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
         for u in xml.encode_utf16() {
             utf16_bytes.extend_from_slice(&u.to_le_bytes());
         }
-        if std::fs::write(&tmp_xml, &utf16_bytes).is_ok() {
-            let out = std::process::Command::new("schtasks.exe")
+        if let Some(tmp_xml) = write_temp_task_xml(&utf16_bytes) {
+            let out = std::process::Command::new(crate::native::win32::system32_exe("schtasks.exe"))
                 .args([
                     "/Create",
                     "/TN",
@@ -360,11 +452,11 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
 
     if created_via_xml {
         let _ = registry::write_hkcu_string(RUN_KEY, TASK_NAME, None);
-        *CACHED_ENABLED.lock().unwrap() = Some(true);
+        *CACHED_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(true);
         return Ok(());
     }
 
-    let res = std::process::Command::new("schtasks.exe")
+    let res = std::process::Command::new(crate::native::win32::system32_exe("schtasks.exe"))
         .args([
             "/Create",
             "/TN",
@@ -383,21 +475,47 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
     if let Ok(out) = res {
         if out.status.success() {
             let _ = registry::write_hkcu_string(RUN_KEY, TASK_NAME, None);
-            *CACHED_ENABLED.lock().unwrap() = Some(true);
+            *CACHED_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(true);
             return Ok(());
         }
     }
     // Fallback to HKCU Run when non-admin or schtasks unavailable
     let r = registry::write_hkcu_string(RUN_KEY, TASK_NAME, Some(&format!("\"{exe_str}\" --tray")));
     if r.is_ok() {
-        *CACHED_ENABLED.lock().unwrap() = Some(true);
+        *CACHED_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(true);
     }
     r
 }
 
+fn write_temp_task_xml(utf16_bytes: &[u8]) -> Option<std::path::PathBuf> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "MagicDeckTask-{}-{nanos}-{seq}.xml",
+        std::process::id()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .ok()?;
+    if file.write_all(utf16_bytes).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(path)
+}
+
 /// Runs the elevated logon task immediately (no UAC prompt). Returns true if started.
 pub fn try_run_task() -> bool {
-    std::process::Command::new("schtasks.exe")
+    std::process::Command::new(crate::native::win32::system32_exe("schtasks.exe"))
         .args(["/Run", "/TN", TASK_NAME])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -453,6 +571,29 @@ mod tests {
         assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
         assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<RestartOnFailure>"));
+        assert!(xml.contains("<Count>3</Count>"));
+        assert!(xml.contains("<Interval>PT1M</Interval>"));
+    }
+
+    #[test]
+    fn task_xml_repair_detects_missing_restart_and_stale_command_case_insensitively() {
+        let exe = r#"C:\Program Files\MagicDeck\MagicDeck.exe"#;
+        let fresh = build_task_xml(exe, Some("S-1-5-21-100-200-300-1001"));
+        assert!(!task_xml_needs_repair(&fresh, Some(exe)));
+        assert!(!task_xml_needs_repair(
+            &fresh,
+            Some(r#"c:\program files\magicdeck\magicdeck.exe"#)
+        ));
+        assert!(task_xml_needs_repair(
+            &fresh,
+            Some(r#"D:\Tools\MagicDeck\MagicDeck.exe"#)
+        ));
+        let without_restart = fresh.replace(
+            "<RestartOnFailure>\n      <Count>3</Count>\n      <Interval>PT1M</Interval>\n    </RestartOnFailure>",
+            "",
+        );
+        assert!(task_xml_needs_repair(&without_restart, Some(exe)));
     }
 
     #[test]

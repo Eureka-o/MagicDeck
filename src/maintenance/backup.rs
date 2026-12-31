@@ -13,26 +13,43 @@ pub enum BackupValue {
 
 /// Values that describe the hardware's last state or the setup, not a user choice.
 pub fn is_choice(name: &str) -> bool {
-    !name.starts_with("Setup.")
-        && !name.starts_with("Lid.")
-        && !name.starts_with("Awake.Remote")
+    let lower = name.to_ascii_lowercase();
+    !crate::features::auto_theme::config::is_status_key(name)
+        && lower != crate::features::auto_theme::notify::KEY_PENDING_ACTION.to_ascii_lowercase()
+        && lower != crate::features::auto_theme::notify::KEY_TOAST_ACTIVE.to_ascii_lowercase()
+        && !lower.starts_with("setup.")
+        && !lower.starts_with("oemtakeover.")
+        && !lower.starts_with("lid.")
+        && !lower.starts_with("awake.remote")
         && !matches!(
-            name,
-            "Awake.Until"
-                | "Awake.Minutes"
-                | "Light.Current"
-                | "Light.Emulated"
-                | "Light.ThemeOverride"
-                | "Light.SchedulePausedWindow"
-                | "Charge.Current"
-                | "Charge.Once"
-                | "Charge.OnceSawCharger"
-                | "Power.PreDcSchemeGuid"
-                | "Power.PreDcOverlay"
-                | "Power.AutoSaverActive"
-                | "Power.AutoSaverPrevTurbo"
-                | "Power.AutoSaverPrevBrightness"
-                | "Display.PreDcHz"
+            lower.as_str(),
+            "gamemode.livestatus"
+                | "gamemode.recoveryjournal"
+                | "performance.lasthuntercommand"
+                | "performance.hunterrevision"
+                | "app.pendingpage"
+                | "app.firstrundone"
+                | "charge.oncepending"
+                | "awake.liveactive"
+                | "awake.until"
+                | "awake.minutes"
+                | "light.current"
+                | "light.emulated"
+                | "light.themeoverride"
+                | "light.schedulepausedwindow"
+                | "charge.current"
+                | "charge.once"
+                | "charge.oncesawcharger"
+                | "charge.onceprevid"
+                | "charge.onceprevchosen"
+                | "popupblocker.pendingpick"
+                | "power.predcschemeguid"
+                | "power.predcoverlay"
+                | "power.autosaveractive"
+                | "power.autosaverprevturbo"
+                | "power.autosaverprevbrightness"
+                | "display.predchz"
+                | "gamemode.savedxboxbaseline"
         )
 }
 
@@ -40,6 +57,14 @@ pub fn write_text(values: &BTreeMap<String, BackupValue>) -> String {
     let mut lines = vec![HEADER.to_string()];
     for (name, val) in values {
         if !is_choice(name) {
+            continue;
+        }
+        if crate::features::auto_theme::config::is_config_key(name){
+            if let BackupValue::Str(raw)=val{
+                if let Some(record)=crate::features::auto_theme::config::Record::decode(raw){
+                    lines.push(format!("{name} = \"{}\"",record.backup_projection().encode()));
+                }
+            }
             continue;
         }
         match val {
@@ -132,23 +157,63 @@ pub fn import_default() -> Result<usize, String> {
     import_from(&default_backup_path())
 }
 
+pub(crate) fn restore_auto_theme_value(value:&BackupValue)->Result<(),String>{
+    match value {
+        BackupValue::Str(raw)=>crate::features::auto_theme::settings::restore_backup(raw),
+        BackupValue::Int(_)=>Err("Invalid automatic theme backup schedule".into()),
+    }
+}
 pub fn import_from(path: &std::path::Path) -> Result<usize, String> {
     let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let values = read_text(&content)
         .ok_or_else(|| "This file isn't an H-Super settings backup.".to_string())?;
-    let count = values.len();
+    let mut written = 0usize;
+    let mut failed = Vec::new();
+    let mut theme_errors = Vec::new();
     for (name, val) in values {
-        match val {
-            BackupValue::Int(n) => {
-                let _ = registry::write_hkcu_dword(registry::H_SUPER_KEY, &name, Some(n as u32));
+        if crate::features::auto_theme::config::is_config_key(&name) {
+            match restore_auto_theme_value(&val) {
+                Ok(()) => written += 1,
+                Err(e) => theme_errors.push(e),
             }
+            continue;
+        }
+        let res = match val {
+            BackupValue::Int(n) => match u32::try_from(n) {
+                Ok(v) => registry::write_hkcu_dword(registry::H_SUPER_KEY, &name, Some(v)),
+                Err(_) => Err(format!("Integer value {n} out of range for DWORD")),
+            },
             BackupValue::Str(s) => {
-                let _ = registry::write_hkcu_string(registry::H_SUPER_KEY, &name, Some(&s));
+                registry::write_hkcu_string(registry::H_SUPER_KEY, &name, Some(&s))
             }
+        };
+        match res {
+            Ok(()) => written += 1,
+            Err(e) => failed.push(format!("{name}: {e}")),
         }
     }
-    let _ = registry::write_hkcu_flag(registry::H_SUPER_KEY, "Charge.Once", Some(false));
-    Ok(count)
+    if let Err(e) = registry::write_hkcu_flag(registry::H_SUPER_KEY, "Charge.Once", Some(false)) {
+        failed.push(format!("Charge.Once: {e}"));
+    }
+    if failed.is_empty() && theme_errors.is_empty() {
+        Ok(written)
+    } else {
+        crate::reactor::notify_refresh();
+        let mut parts = Vec::new();
+        if !failed.is_empty() {
+            parts.push(format!("failed keys: {}", failed.join("; ")));
+        }
+        if !theme_errors.is_empty() {
+            parts.push(format!(
+                "automatic theme restore failed: {}",
+                theme_errors.join("; ")
+            ));
+        }
+        Err(format!(
+            "Imported {written} setting(s), with errors ({})",
+            parts.join(" | ")
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -157,10 +222,23 @@ mod tests {
 
     #[test]
     fn filters_transient_and_hardware_keys() {
+        assert!(!is_choice("AutoTheme.StatusV1"));
+        assert!(!is_choice("autotheme.statusv1"));
+        assert!(!is_choice("AutoTheme.ToastActive"));
+        assert!(!is_choice("autotheme.toastactive"));
+        assert!(is_choice("AutoTheme.ConfigV2"));
         assert!(is_choice("App.Theme"));
         assert!(is_choice("Charge.Chosen"));
         assert!(is_choice("Keys.F10"));
         assert!(!is_choice("Setup.Installed"));
+        assert!(!is_choice("OemTakeover.State"));
+        assert!(!is_choice("OemTakeover.Backup"));
+        assert!(!is_choice("GameMode.LiveStatus"));
+        assert!(!is_choice("GameMode.RecoveryJournal"));
+        assert!(!is_choice("App.PendingPage"));
+        assert!(!is_choice("App.FirstRunDone"));
+        assert!(!is_choice("Charge.OncePending"));
+        assert!(!is_choice("Awake.LiveActive"));
         assert!(!is_choice("Lid.LastClosed"));
         assert!(!is_choice("Awake.Remote"));
         assert!(!is_choice("Awake.Until"));
@@ -169,8 +247,77 @@ mod tests {
         assert!(!is_choice("Light.SchedulePausedWindow"));
         assert!(!is_choice("Charge.Current"));
         assert!(!is_choice("Charge.Once"));
+        assert!(!is_choice("setup.done"));
+        assert!(!is_choice("CHARGE.ONCE"));
+        assert!(!is_choice("GameMode.SavedXboxBaseline"));
+        assert!(!is_choice("gamemode.savedxboxbaseline"));
     }
 
+    #[test]
+    fn registry_export_retries_the_same_index_after_more_data() {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Registry::{RegDeleteKeyW, HKEY_CURRENT_USER};
+
+        struct TestKey(String);
+        impl Drop for TestKey {
+            fn drop(&mut self) {
+                let key: Vec<_> = self.0.encode_utf16().chain(Some(0)).collect();
+                unsafe { let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr())); }
+            }
+        }
+
+        // Exercise the real RegEnumValueW retry path without touching app settings.
+        let key = TestKey(format!(
+            r"Software\MagicDeckBackupTest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let value = "游戏窗口🎮".repeat(1500);
+        registry::write_hkcu_string(&key.0, "AppProfiles.Rules", Some(&value)).unwrap();
+        registry::write_hkcu_dword(&key.0, "App.Test", Some(42)).unwrap();
+        let json = registry::export_subkey_json(&key.0).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["AppProfiles.Rules"].as_str(), Some(value.as_str()));
+        assert_eq!(parsed["App.Test"], 42);
+    }
+
+    #[test]
+    fn roundtrips_large_string_value_over_4096_bytes() {
+        let large_rules = format!(
+            "[{}]",
+            (0..220)
+                .map(|i| format!("{{\"exe\":\"game_{i}.exe\",\"mode\":\"performance\"}}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(large_rules.len() > 5000);
+        let mut map = BTreeMap::new();
+        map.insert("AppProfiles.Rules".into(), BackupValue::Str(large_rules.clone()));
+        map.insert("App.Theme".into(), BackupValue::Str("dark".into()));
+        let txt = write_text(&map);
+        let parsed = read_text(&txt).expect("valid backup");
+        assert_eq!(parsed.get("AppProfiles.Rules"), Some(&BackupValue::Str(large_rules)));
+        assert_eq!(parsed.get("App.Theme"), Some(&BackupValue::Str("dark".into())));
+        assert_eq!(parsed.len(), 2);
+    }
+
+    #[test]
+    fn auto_theme_backup_saves_only_schedule_choices(){
+        use crate::app::auto_theme::{AutoThemeConfig,Strategy};
+        use crate::features::auto_theme::config::{Record,Permission};
+        let record=Record{config:AutoThemeConfig{enabled:true,strategy:Strategy::SunEvents,light_minute:500,dark_minute:1200},revision:7,enable_epoch:2,permission:Permission::Allowed};
+        let mut values=BTreeMap::new();
+        values.insert("AutoTheme.ConfigV2".into(),BackupValue::Str(record.encode()));
+        values.insert("autotheme.STATUSV1".into(),BackupValue::Str("runtime".into()));
+        values.insert("App.Theme".into(),BackupValue::Str("dark".into()));
+        let parsed=read_text(&write_text(&values)).unwrap();
+        assert_eq!(parsed.len(),2);
+        let BackupValue::Str(raw)=parsed.get("AutoTheme.ConfigV2").unwrap() else{panic!("missing schedule")};
+        let saved=Record::decode(raw).unwrap();
+        assert_eq!(saved,record.backup_projection());assert!(!saved.config.enabled);
+        assert_eq!(saved.permission,Permission::NotRequested);
+        assert_eq!(parsed.get("App.Theme"),Some(&BackupValue::Str("dark".into())));
+    }
     #[test]
     fn roundtrips_backup_text_format() {
         let mut map = BTreeMap::new();
@@ -214,5 +361,21 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed.get("App.Theme"), Some(&BackupValue::Str("light".into())));
         assert_eq!(parsed.get("App.Fps"), Some(&BackupValue::Int(120)));
+    }
+
+    #[test]
+    fn roundtrips_named_custom_charge_profile() {
+        let mut map = BTreeMap::new();
+        map.insert("Charge.CustomProfileId".into(), BackupValue::Str("custom_1".into()));
+        map.insert("Charge.CustomProfileName".into(), BackupValue::Str("工位常插电".into()));
+        map.insert("Charge.CustomStart".into(), BackupValue::Int(50));
+        map.insert("Charge.CustomEnd".into(), BackupValue::Int(80));
+        map.insert("Charge.SelectedId".into(), BackupValue::Str("custom_1".into()));
+        map.insert("Charge.Chosen".into(), BackupValue::Str("Custom:50-80".into()));
+        let parsed = read_text(&write_text(&map)).expect("valid backup");
+        assert_eq!(parsed.get("Charge.CustomProfileName"), Some(&BackupValue::Str("工位常插电".into())));
+        assert_eq!(parsed.get("Charge.CustomStart"), Some(&BackupValue::Int(50)));
+        assert_eq!(parsed.get("Charge.CustomEnd"), Some(&BackupValue::Int(80)));
+        assert_eq!(parsed.get("Charge.SelectedId"), Some(&BackupValue::Str("custom_1".into())));
     }
 }

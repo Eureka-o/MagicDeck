@@ -2,7 +2,8 @@ use crate::hardware::bios;
 use crate::native::registry::{self, H_SUPER_KEY};
 use crate::native::win32;
 use serde::Serialize;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
@@ -86,8 +87,8 @@ fn send_gpu_cmd(cmd: [u8; 4]) -> Result<u8, String> {
         return Ok(out[1]);
     }
     // Fallback to HONOR BIOS WMI command interface
-    let reply = bios::run(bios::command(cmd[0], cmd[1], &[cmd[2], cmd[3]]))
-        .map_err(|e| e.to_string())?;
+    let reply =
+        bios::run(bios::command(cmd[0], cmd[1], &[cmd[2], cmd[3]])).map_err(|e| e.to_string())?;
     bios::byte(&reply, 1).ok_or_else(|| "Empty BIOS GPU reply".into())
 }
 
@@ -101,17 +102,50 @@ pub fn read_runtime_state() -> Option<u8> {
     send_gpu_cmd([0x06, 0x2A, 0x00, 0x00]).ok()
 }
 
+static MUX_OP_LOCK: Mutex<()> = Mutex::new(());
+static MUX_OP_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn send_gpu_power_cmd(op: u8) -> Result<u8, String> {
+    if op == GPU_OP_UNPLUG {
+        crate::features::gpu_oc::unload_nvapi();
+    }
+    win32::suspend_nvml();
+    let res = send_gpu_cmd([0x06, 0x29, 0xAA, op]);
+    if res.is_err() && read_runtime_state() != Some(0) {
+        win32::resume_nvml();
+    }
+    res
+}
+
 pub fn is_supported() -> bool {
-    static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        if !win32::is_elevated() {
-            // Check cached probe result if previously verified elevated
-            return registry::read_hkcu_flag(H_SUPER_KEY, "Gpu.MuxSupported").unwrap_or(false);
+    static SUPPORTED: Mutex<Option<bool>> = Mutex::new(None);
+    if !win32::is_elevated() {
+        // Check cached probe result if previously verified elevated
+        return registry::read_hkcu_flag(H_SUPER_KEY, "Gpu.MuxSupported").unwrap_or(false);
+    }
+    if let Ok(g) = SUPPORTED.lock() {
+        if let Some(cached) = *g {
+            return cached;
         }
-        let ok = read_bios_setup().is_some();
+    }
+    let probed = match mn_ioctl([0x06, 0x2B, 0x00, 0x00]) {
+        Ok(out) => Some(out[1] == BIOS_DISCRETE || out[1] == BIOS_HYBRID),
+        Err(_) => match bios::run(bios::command(0x06, 0x2B, &[0x00, 0x00])) {
+            Ok(reply) => bios::byte(&reply, 1).map(|v| v == BIOS_DISCRETE || v == BIOS_HYBRID),
+            Err(bios::BiosError::Refused(_, _)) => Some(false),
+            Err(_) => None,
+        },
+    };
+    if let Some(ok) = probed {
+        if let Ok(mut g) = SUPPORTED.lock() {
+            *g = Some(ok);
+        }
         let _ = registry::write_hkcu_flag(H_SUPER_KEY, "Gpu.MuxSupported", Some(ok));
         ok
-    })
+    } else {
+        // Do not cache or overwrite persisted support on transient WMI errors.
+        registry::read_hkcu_flag(H_SUPER_KEY, "Gpu.MuxSupported").unwrap_or(false)
+    }
 }
 
 pub fn saved_mode() -> String {
@@ -184,10 +218,9 @@ pub fn check_hdmi_dgpu_in_use() -> Option<&'static str> {
             return Some("外接显示器正在使用独显，请先断开 HDMI 连接");
         }
     }
-    if let Some(plugged) = registry::read_hkcu_dword(
-        r"Software\HONOR\PCManager\Performance",
-        "HdmiPlugIn",
-    ) {
+    if let Some(plugged) =
+        registry::read_hkcu_dword(r"Software\HONOR\PCManager\Performance", "HdmiPlugIn")
+    {
         if plugged > 0 {
             return Some("外接显示器正在使用独显，请先断开 HDMI 连接");
         }
@@ -220,7 +253,11 @@ pub fn apply_mode(mode: &str) -> Result<bool, String> {
         _ => return Err(format!("Unknown GPU mode: {mode}")),
     };
 
-    let cur_bios = read_bios_setup().unwrap_or(BIOS_HYBRID);
+    let _my_gen = MUX_OP_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let _op_lock = MUX_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let cur_bios =
+        read_bios_setup().ok_or_else(|| "无法读取 BIOS 显卡模式，请稍后重试".to_string())?;
     let mut needs_reboot = false;
     let mut confirmed_runtime: Option<u8> = None;
 
@@ -236,9 +273,16 @@ pub fn apply_mode(mode: &str) -> Result<bool, String> {
                 let _ = send_gpu_cmd([0x06, 0x3A, BIOS_HYBRID, 0x00])?;
                 needs_reboot = true;
             } else if read_runtime_state() == Some(0) {
-                win32::suspend_nvml();
-                let _ = send_gpu_cmd([0x06, 0x29, 0xAA, GPU_OP_PLUGIN])?;
-                confirmed_runtime = wait_for_runtime_state(1, 4500);
+                let _ = send_gpu_power_cmd(GPU_OP_PLUGIN)?;
+                let observed = wait_for_runtime_state(1, 4500);
+                if observed != Some(1) {
+                    if observed != Some(0) {
+                        win32::resume_nvml();
+                    }
+                    invalidate_hw_cache();
+                    return Err("等待独显恢复超时，请稍后重试".into());
+                }
+                confirmed_runtime = Some(1);
                 std::thread::sleep(Duration::from_millis(800));
                 win32::resume_nvml();
             } else {
@@ -254,10 +298,15 @@ pub fn apply_mode(mode: &str) -> Result<bool, String> {
                 let _ = send_gpu_cmd([0x06, 0x3A, BIOS_HYBRID, 0x00])?;
                 needs_reboot = true;
             } else if read_runtime_state() != Some(0) {
-                // Must shut down NVML BEFORE unplugging dGPU so nvml.dll doesn't AV on stale handle
-                win32::suspend_nvml();
-                let _ = send_gpu_cmd([0x06, 0x29, 0xAA, GPU_OP_UNPLUG])?;
-                confirmed_runtime = wait_for_runtime_state(0, 4500);
+                // Must unload NVAPI and shut down NVML BEFORE unplugging dGPU so neither AVs on stale handle.
+                let _ = send_gpu_power_cmd(GPU_OP_UNPLUG)?;
+                let observed = wait_for_runtime_state(0, 4500);
+                if observed != Some(0) {
+                    win32::resume_nvml();
+                    invalidate_hw_cache();
+                    return Err("等待独显关闭超时，请稍后重试".into());
+                }
+                confirmed_runtime = Some(0);
             } else {
                 confirmed_runtime = Some(0);
                 win32::suspend_nvml();
@@ -269,11 +318,32 @@ pub fn apply_mode(mode: &str) -> Result<bool, String> {
                 needs_reboot = true;
             } else {
                 let plugged = win32::get_power_state().plugged_in;
-                win32::suspend_nvml();
-                let op = if plugged { GPU_OP_PLUGIN } else { GPU_OP_UNPLUG };
-                let _ = send_gpu_cmd([0x06, 0x29, 0xAA, op])?;
+                if !plugged {
+                    if let Some(reason) = check_hdmi_dgpu_in_use() {
+                        crate::maintenance::logger::info(&format!(
+                            "Deferring Smart GPU dGPU unplug: {reason}"
+                        ));
+                        let _ = registry::write_hkcu_string(H_SUPER_KEY, "Gpu.Mode", Some(canonical));
+                        invalidate_hw_cache();
+                        return Ok(false);
+                    }
+                }
+                let op = if plugged {
+                    GPU_OP_PLUGIN
+                } else {
+                    GPU_OP_UNPLUG
+                };
+                let _ = send_gpu_power_cmd(op)?;
                 let expected = if plugged { 1 } else { 0 };
-                confirmed_runtime = wait_for_runtime_state(expected, 4500);
+                let observed = wait_for_runtime_state(expected, 4500);
+                if observed != Some(expected) {
+                    if observed != Some(0) {
+                        win32::resume_nvml();
+                    }
+                    invalidate_hw_cache();
+                    return Err("等待显卡模式切换超时，请稍后重试".into());
+                }
+                confirmed_runtime = Some(expected);
                 if plugged {
                     std::thread::sleep(Duration::from_millis(800));
                     win32::resume_nvml();
@@ -294,24 +364,89 @@ pub fn apply_mode(mode: &str) -> Result<bool, String> {
     Ok(needs_reboot)
 }
 
+static PENDING_POWER_MUX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn should_defer_power_mux(plugged_in: bool, protect_game: bool) -> bool {
+    if !plugged_in && protect_game {
+        PENDING_POWER_MUX.store(true, std::sync::atomic::Ordering::SeqCst);
+        return true;
+    }
+    if plugged_in {
+        PENDING_POWER_MUX.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    false
+}
+
 /// Called automatically on AC/DC power state transitions when Smart GPU mode is active.
 pub fn on_power_change(plugged_in: bool) {
     if !win32::is_elevated() || !is_supported() || saved_mode() != "Smart" {
         return;
     }
-    if read_bios_setup() != Some(BIOS_HYBRID) {
+    if should_defer_power_mux(
+        plugged_in,
+        crate::features::app_profiles::protect_game_settings(),
+    ) {
+        MUX_OP_GEN.fetch_add(1, Ordering::AcqRel);
+        crate::maintenance::logger::info(
+            "Deferring Smart GPU dGPU unplug while Game Mode is active",
+        );
         return;
     }
-    let op = if plugged_in { GPU_OP_PLUGIN } else { GPU_OP_UNPLUG };
+    let my_gen = MUX_OP_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     std::thread::spawn(move || {
-        win32::suspend_nvml();
-        let _ = send_gpu_cmd([0x06, 0x29, 0xAA, op]);
+        let _op_lock = MUX_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if MUX_OP_GEN.load(Ordering::Acquire) != my_gen {
+            return;
+        }
+        if saved_mode() != "Smart" || read_bios_setup() != Some(BIOS_HYBRID) {
+            return;
+        }
+        let live_plugged = win32::get_power_state().plugged_in;
+        if should_defer_power_mux(
+            live_plugged,
+            crate::features::app_profiles::protect_game_settings(),
+        ) {
+            crate::maintenance::logger::info(
+                "Deferring Smart GPU dGPU unplug while Game Mode is active",
+            );
+            return;
+        }
+        if !live_plugged {
+            if let Some(reason) = check_hdmi_dgpu_in_use() {
+                crate::maintenance::logger::info(&format!(
+                    "Deferring Smart GPU dGPU unplug: {reason}"
+                ));
+                return;
+            }
+        }
+        let op = if live_plugged {
+            GPU_OP_PLUGIN
+        } else {
+            GPU_OP_UNPLUG
+        };
+        let res = send_gpu_power_cmd(op);
         invalidate_hw_cache();
-        if plugged_in {
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            win32::resume_nvml();
+        if res.is_ok() && live_plugged {
+            std::thread::sleep(Duration::from_millis(1500));
+            if MUX_OP_GEN.load(Ordering::Acquire) == my_gen {
+                win32::resume_nvml();
+            }
         }
     });
+}
+
+pub fn flush_deferred_power_change() {
+    if crate::features::app_profiles::protect_game_settings() {
+        return;
+    }
+    if !PENDING_POWER_MUX.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    if crate::features::app_profiles::protect_game_settings() {
+        PENDING_POWER_MUX.store(true, std::sync::atomic::Ordering::SeqCst);
+        return;
+    }
+    on_power_change(win32::get_power_state().plugged_in);
 }
 
 #[cfg(test)]
@@ -334,5 +469,15 @@ mod tests {
 
         st.runtime_state = None;
         assert!(st.is_dgpu_active());
+    }
+
+    #[test]
+    fn defers_unplug_mux_during_game_mode_and_clears_on_ac() {
+        PENDING_POWER_MUX.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(should_defer_power_mux(false, true));
+        assert!(PENDING_POWER_MUX.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!should_defer_power_mux(true, true));
+        assert!(!PENDING_POWER_MUX.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!should_defer_power_mux(false, false));
     }
 }

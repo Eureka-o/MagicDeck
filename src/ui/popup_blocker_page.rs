@@ -154,6 +154,10 @@ impl RuleDraft {
             require_popup_or_topmost: self.require_popup_or_topmost,
             action: self.action,
             hit_count: 0,
+            matched_count: 0,
+            log_only_count: 0,
+            confirmed_count: 0,
+            unconfirmed_count: 0,
             last_hit_ts: None,
             source: self.source,
         })
@@ -258,19 +262,19 @@ impl PopupBlockerState {
 
     fn persist_cfg_and_notify(&self) -> Result<(), String> {
         popup_blocker::save_config(&self.cfg)?;
-        crate::reactor::notify_refresh();
+        crate::reactor::notify_popup_refresh();
         Ok(())
     }
 
     fn persist_rules_and_notify(&self) -> Result<(), String> {
         popup_blocker::save_rules(&self.rules)?;
-        crate::reactor::notify_refresh();
+        crate::reactor::notify_popup_refresh();
         Ok(())
     }
 
     fn persist_records_and_notify(&self) -> Result<(), String> {
         popup_blocker::save_records(&self.records)?;
-        crate::reactor::notify_refresh();
+        crate::reactor::notify_popup_refresh();
         Ok(())
     }
 
@@ -398,7 +402,13 @@ impl PopupBlockerState {
                 if let Err(e) = self.persist_rules_and_notify() {
                     return (Some(e), None);
                 }
-                (None, Some("已删除该拦截规则".into()))
+                let restored = popup_blocker::restore_hidden_windows_for_rule(&id);
+                let msg = if restored > 0 {
+                    format!("已删除该规则并恢复 {restored} 个仍存活的隐藏窗口")
+                } else {
+                    "已删除该拦截规则".into()
+                };
+                (None, Some(msg))
             }
             PopupBlockerMsg::OpenNewRule => {
                 self.sub_view = PopupSubView::Rules;
@@ -452,6 +462,10 @@ impl PopupBlockerState {
                 if is_edit {
                     if let Some(existing) = self.rules.iter_mut().find(|r| r.id == rule.id) {
                         rule.hit_count = existing.hit_count;
+                        rule.matched_count = existing.matched_count;
+                        rule.log_only_count = existing.log_only_count;
+                        rule.confirmed_count = existing.confirmed_count;
+                        rule.unconfirmed_count = existing.unconfirmed_count;
                         rule.last_hit_ts = existing.last_hit_ts;
                         rule.enabled = existing.enabled;
                         *existing = rule;
@@ -501,17 +515,23 @@ impl PopupBlockerState {
                         None,
                     );
                 }
-                let draft = RuleDraft::from_rule(&info.to_rule());
-                let mut new_draft = draft;
+                let rule = info.to_rule();
+                let (matched, appearances, skips) = popup_blocker::preview_rule_matches(&rule, &self.records);
+                let mut new_draft = RuleDraft::from_rule(&rule);
                 new_draft.editing_id = None;
                 new_draft.source = RuleSource::Picked;
                 self.sub_view = PopupSubView::Rules;
                 self.draft = Some(new_draft);
                 self.draft_nonce = self.draft_nonce.wrapping_add(1);
+                let extra = if skips.is_empty() {
+                    String::new()
+                } else {
+                    format!("；提示：{}", skips.join("，"))
+                };
                 (
                     None,
                     Some(format!(
-                        "已捕获 {}（{}），确认后点击保存",
+                        "已捕获 {}（{}），预计匹配 {matched} 条记录 / {appearances} 次出现{extra}，确认后点击保存",
                         info.app_name, info.exe_name
                     )),
                 )
@@ -633,18 +653,21 @@ impl PopupBlockerState {
                 let Some(rec) = self.records.iter().find(|r| r.id == id).cloned() else {
                     return (None, None);
                 };
-                let (added, skipped) = popup_blocker::merge_rules(&mut self.rules, vec![rec.to_rule()]);
-                if added > 0 {
-                    self.expanded_groups.insert(group_key(&rec.app_name));
-                    if let Err(e) = self.persist_rules_and_notify() {
-                        return (Some(e), None);
-                    }
-                    (None, Some(format!("已将 {} 加入拦截规则", rec.display_title())))
-                } else if skipped > 0 {
-                    (None, Some("该规则已存在或属于受保护进程".into()))
-                } else {
-                    (None, None)
+                if popup_blocker::is_hard_protected_exe(&rec.exe_name) {
+                    return (Some(format!("{} 属于系统关键进程，禁止加入拦截规则", rec.exe_name)), None);
                 }
+                let draft_rule = rec.to_rule();
+                let (matched, appearances, skips) = popup_blocker::preview_rule_matches(&draft_rule, &self.records);
+                self.draft = Some(RuleDraft::from_rule(&draft_rule));
+                self.draft.as_mut().unwrap().editing_id = None;
+                self.draft_nonce = self.draft_nonce.wrapping_add(1);
+                self.sub_view = PopupSubView::Rules;
+                let extra = if skips.is_empty() {
+                    String::new()
+                } else {
+                    format!("；提示：{}", skips.join("，"))
+                };
+                (None, Some(format!("已生成草稿（默认隐藏）：预计匹配 {matched} 条记录 / {appearances} 次出现{extra}，确认保存后生效")))
             }
             PopupBlockerMsg::BlockSelectedRecords => {
                 let picked: Vec<PopupRule> = self
@@ -652,12 +675,41 @@ impl PopupBlockerState {
                     .iter()
                     .filter(|r| self.selected_records.contains(&r.id))
                     .map(|r| r.to_rule())
+                    .filter(|r| !popup_blocker::is_hard_protected_exe(&r.exe_name))
                     .collect();
                 if picked.is_empty() {
-                    return (None, None);
+                    return (None, Some("未选中可转换的非系统记录".into()));
                 }
-                let groups: Vec<String> = picked.iter().map(|r| group_key(&r.app_name)).collect();
-                let (added, skipped) = popup_blocker::merge_rules(&mut self.rules, picked);
+                let mut total_matched = 0usize;
+                let mut total_seen = 0u64;
+                let mut warn_generic = 0usize;
+                for rule in &picked {
+                    let (m, a, skips) = popup_blocker::preview_rule_matches(rule, &self.records);
+                    total_matched += m;
+                    total_seen = total_seen.saturating_add(a);
+                    if !skips.is_empty() {
+                        warn_generic += 1;
+                    }
+                }
+                // Route batch conversion through draft preview before enabling; never auto-close.
+                let first = picked[0].clone();
+                if picked.len() == 1 {
+                    let mut draft = RuleDraft::from_rule(&first);
+                    draft.editing_id = None;
+                    self.draft = Some(draft);
+                    self.draft_nonce = self.draft_nonce.wrapping_add(1);
+                    self.sub_view = PopupSubView::Rules;
+                    self.selected_records.clear();
+                    return (None, Some(format!("已生成草稿（默认隐藏）：预计匹配 {total_matched} 条记录 / {total_seen} 次出现，确认保存后生效")));
+                }
+                let mut safe_rules = Vec::with_capacity(picked.len());
+                for mut r in picked {
+                    r.enabled = false;
+                    r.action = if r.is_safe_to_enforce() { RuleAction::Hide } else { RuleAction::LogOnly };
+                    safe_rules.push(r);
+                }
+                let groups: Vec<String> = safe_rules.iter().map(|r| group_key(&r.app_name)).collect();
+                let (added, skipped) = popup_blocker::merge_rules(&mut self.rules, safe_rules);
                 for gk in groups {
                     self.expanded_groups.insert(gk);
                 }
@@ -667,9 +719,12 @@ impl PopupBlockerState {
                         return (Some(e), None);
                     }
                 }
+                self.sub_view = PopupSubView::Rules;
                 (
                     None,
-                    Some(format!("已转入 {added} 条规则（跳过 {skipped} 条重复或受保护）")),
+                    Some(format!(
+                        "已创建 {added} 条停用草稿（跳过 {skipped} 条，{warn_generic} 条需补充标题），核对后手动启用"
+                    )),
                 )
             }
             PopupBlockerMsg::DeleteRecord(id) => {
@@ -695,9 +750,10 @@ impl PopupBlockerState {
             PopupBlockerMsg::ClearAllRecords => {
                 self.records.clear();
                 self.selected_records.clear();
-                if let Err(e) = self.persist_records_and_notify() {
+                if let Err(e) = popup_blocker::clear_records_now() {
                     return (Some(e), None);
                 }
+                crate::reactor::notify_popup_refresh();
                 (None, Some("已清空窗口记录".into()))
             }
             PopupBlockerMsg::ToggleProtectedOpen => {
@@ -756,26 +812,6 @@ impl PopupBlockerState {
             .collect()
     }
 
-    pub(super) fn home_summary(&self) -> String {
-        let now = popup_blocker::now_unix_secs();
-        if self.cfg.is_paused(now) {
-            "已暂停".into()
-        } else if !self.cfg.enabled {
-            if self.rules.is_empty() {
-                "未启用".into()
-            } else {
-                format!("已关闭 · {} 条规则", self.rules.len())
-            }
-        } else {
-            let active = self.rules.iter().filter(|r| r.enabled).count();
-            if active > 0 {
-                format!("运行中 · {active} 条规则")
-            } else {
-                "运行中 · 待添加规则".into()
-            }
-        }
-    }
-
     pub(super) fn render(&self, ctx: &mut ViewContext<MainWindow>, c: UiColors) -> Vec<View> {
         match self.sub_view {
             PopupSubView::Rules => self.render_rules_view(ctx, c),
@@ -785,23 +821,17 @@ impl PopupBlockerState {
 
     fn render_header_card(&self, ctx: &mut ViewContext<MainWindow>, c: UiColors) -> View {
         let now = popup_blocker::now_unix_secs();
-        let paused = self.cfg.is_paused(now);
-        let active_count = self.rules.iter().filter(|r| r.enabled).count();
-        let total_hits: u64 = self.rules.iter().map(|r| r.hit_count).sum();
-        let status_line = if paused {
-            let mins = self
-                .cfg
-                .pause_until_ts
-                .map(|t| ((t - now).max(0) + 59) / 60)
-                .unwrap_or(0);
-            format!("已暂停拦截（剩余约 {mins} 分钟）· 累计拦截 {total_hits} 次")
-        } else if !self.cfg.enabled {
-            format!("总开关已关闭 · 已配置 {} 条规则 · 累计拦截 {total_hits} 次", self.rules.len())
-        } else if active_count == 0 {
-            "总开关已开启 · 暂无启用的拦截规则".into()
-        } else {
-            format!("规则已启用，将自动拦截以下窗口 · 累计拦截 {total_hits} 次")
-        };
+        let behavior = popup_blocker::PopupBehaviorStatus::from_parts(&self.cfg, &self.rules, now, true);
+        let paused = behavior.paused;
+        let confirmed_hits: u64 = self.rules.iter().map(|r| r.confirmed_count.max(r.hit_count)).sum();
+        let matched_hits: u64 = self.rules.iter().map(|r| r.matched_count).sum();
+        let log_only_hits: u64 = self.rules.iter().map(|r| r.log_only_count).sum();
+        let unconfirmed_hits: u64 = self.rules.iter().map(|r| r.unconfirmed_count).sum();
+        let status_line = format!(
+            "{} · 规则 {} 条 · 匹配 {matched_hits} / 仅记录 {log_only_hits} / 已确认 {confirmed_hits} / 未确认 {unconfirmed_hits}",
+            behavior.status_label(),
+            self.rules.len()
+        );
 
         let top_row: View = Grid::new()
             .columns([GridLength::Star(1.0), GridLength::Auto])
@@ -839,7 +869,7 @@ impl PopupBlockerState {
                             .vertical_alignment(VerticalAlignment::Center)
                             .children((
                                 TextBlock::new()
-                                    .text(format!("{active_count} 项弹窗已启用拦截"))
+                                    .text(format!("{} 项弹窗已启用拦截", behavior.actionable_rule_count))
                                     .font_size(17.0)
                                     .font_weight(FontWeight::SEMI_BOLD),
                                 TextBlock::new()
@@ -2034,7 +2064,16 @@ impl PopupBlockerState {
                     .into(),
             );
         } else {
-            for r in filtered {
+            let total_filtered = filtered.len();
+            let hidden_aux = filtered
+                .iter()
+                .filter(|r| popup_blocker::is_auxiliary_window_class(&r.window_class, &r.title))
+                .count();
+            for r in filtered
+                .into_iter()
+                .filter(|r| !popup_blocker::is_auxiliary_window_class(&r.window_class, &r.title))
+                .take(80)
+            {
                 let checked = self.selected_records.contains(&r.id);
                 let id_chk = r.id.clone();
                 let id_blk = r.id.clone();
@@ -2143,6 +2182,23 @@ impl PopupBlockerState {
                     )
                     .into();
                 rows.push(row);
+            }
+            let shown_non_aux = total_filtered.saturating_sub(hidden_aux).min(80);
+            if hidden_aux > 0 || total_filtered.saturating_sub(hidden_aux) > 80 {
+                rows.push(
+                    Border::new()
+                        .padding(Thickness::new(14.0, 10.0, 14.0, 10.0))
+                        .content(
+                            TextBlock::new()
+                                .text(format!(
+                                    "当前显示 {shown_non_aux} 条候选窗口（已折叠 {hidden_aux} 条菜单/提示/阴影等辅助层，共 {total_filtered} 条）"
+                                ))
+                                .font_size(12.0)
+                                .foreground(c.tertiary)
+                                .text_wrapping(TextWrapping::Wrap),
+                        )
+                        .into(),
+                );
             }
         }
 

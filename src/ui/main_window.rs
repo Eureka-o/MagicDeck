@@ -1,8 +1,11 @@
 use super::components::{
-    action_row, button_row, choice_row, combo_row, dimmed_card, grouped_card,
-    grouped_card_with_dividers, info_row, section_title, stepper_row, toggle_row, UiColors,
+    action_row, button_row, choice_row, combo_row_enabled, combo_row_enabled_sub,
+    combo_row_width, compact_btn, dimmed_card, grouped_card, grouped_card_with_dividers,
+    hand_btn_wide, info_row, section_title, stepper_row, toggle_row, UiColors,
+    DYNAMIC_COMBO_MIN_WIDTH,
 };
 use super::home_page::HomeContext;
+use crate::app::drafts::{Draft, GpuOffsets};
 use crate::features::{
     charge_limit, devices, display, drivers, hotkeys, keep_awake, schedule, touchpad,
 };
@@ -11,20 +14,24 @@ use crate::i18n::{t, tf};
 use crate::maintenance::backup;
 use crate::native::{registry, win32};
 use crate::reactor::{build_diagnostics, RefreshQueue};
-use crate::state::{collect_snapshot, read_appearance, AppSnapshot};
+use crate::state::{
+    collect_domain_patch, collect_live_snapshot, collect_snapshot, domain_for_page,
+    read_appearance, AppSnapshot, DomainPatch, LiveSnapshot, SnapshotDomain,
+};
+use super::snapshot_policy::{RefreshKind, choose_refresh};
 use crate::ui::osd_window;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows_reactor::*;
 
-static MAIN_LIVE: AtomicBool = AtomicBool::new(false);
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
 pub fn is_open() -> bool {
-    MAIN_LIVE.load(Ordering::SeqCst)
+    crate::runtime::window_state::main_open()
 }
 
 pub fn focus_live() {
@@ -63,11 +70,67 @@ const HOTKEY_IDS: &[(&str, &str)] = &[
 ];
 
 pub(super) fn hotkey_label(id: &str) -> String {
+    if id.eq_ignore_ascii_case("Custom") {
+        return t("Custom");
+    }
     HOTKEY_IDS
         .iter()
-        .find(|(k, _)| *k == id)
+        .find(|(k, _)| k.eq_ignore_ascii_case(id))
         .map(|(_, l)| t(l))
         .unwrap_or_else(|| t("Nothing"))
+}
+
+fn hotkey_key_slot(key: &str) -> Option<usize> {
+    match key {
+        "F10" => Some(0),
+        "F11" => Some(1),
+        "F12" => Some(2),
+        _ => None,
+    }
+}
+
+fn hotkey_combo_index(action: &str) -> usize {
+    if action.eq_ignore_ascii_case("Custom") {
+        HOTKEY_IDS.len()
+    } else {
+        HOTKEY_IDS
+            .iter()
+            .position(|(id, _)| id.eq_ignore_ascii_case(action))
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KbAutoMode {
+    Off,
+    FollowTheme,
+    Schedule,
+}
+
+const KB_AUTO_MODE_OPTIONS: [KbAutoMode; 3] = [
+    KbAutoMode::Off,
+    KbAutoMode::FollowTheme,
+    KbAutoMode::Schedule,
+];
+
+const KB_SCHEDULE_LEVELS: [&str; 2] = ["Dim", "Bright"];
+
+fn kb_auto_mode_from_flags(theme_enabled: bool, schedule_enabled: bool) -> KbAutoMode {
+    if theme_enabled {
+        KbAutoMode::FollowTheme
+    } else if schedule_enabled {
+        KbAutoMode::Schedule
+    } else {
+        KbAutoMode::Off
+    }
+}
+
+fn tr_ui(en: &'static str, zh: &'static str, ru: &'static str) -> String {
+    match crate::i18n::resolved_lang() {
+        "zh" => zh.to_string(),
+        "ru" => ru.to_string(),
+        _ => en.to_string(),
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -84,9 +147,17 @@ pub struct MainInput {
 #[derive(Clone)]
 pub enum MainMsg {
     Navigate(Option<String>),
+    NavigationSelected(Option<String>),
+    ReturnToSecurity,
+    FocusSecurityRuleAction(u8),
     TickSensors,
     ExternalRefresh,
     SnapshotReady(AppSnapshot),
+    DomainPatchReady { gen: u64, patch: DomainPatch },
+    TelemetryReady(LiveSnapshot),
+    TrayRestartDone(Result<String, String>),
+    BootstrapSlow,
+    RetryBootstrap,
     // Keep awake
     KeepAwakeChoice(usize),
     ToggleKeepScreenOn(bool),
@@ -108,10 +179,13 @@ pub enum MainMsg {
     TogglePowerUnlock(bool),
     ToggleAdaptiveBrightness(bool),
     SleepHibernateDc(u32),
+    SleepHibernateDcIdx(Option<usize>),
     BatterySaverThreshold(u32),
+    BatterySaverThresholdIdx(Option<usize>),
     ToggleAutoSaver(bool),
     ToggleAutoSaverTurbo(bool),
     AutoSaverDimDelta(u32),
+    AutoSaverDimDeltaIdx(Option<usize>),
     // App Auto-Profiles
     ToggleAppProfiles(bool),
     AddAppProfile,
@@ -124,18 +198,17 @@ pub enum MainMsg {
     // Keyboard
     KbLight(&'static str),
     KbTimeout(&'static str),
-    ToggleKbSchedule(bool),
+    KbAutoModeSelect(Option<usize>),
     KbScheduleStart(Option<usize>),
     KbScheduleEnd(Option<usize>),
-    KbScheduleLevel(&'static str),
-    ToggleKbTheme(bool),
+    KbScheduleLevelIdx(Option<usize>),
     KbThemeLight(Option<usize>),
     KbThemeDark(Option<usize>),
     ToggleKbOffOnLock(bool),
     ToggleKbOffOnLowBattery(bool),
     // Fn & Hotkeys
     FnMode(&'static str),
-    HotkeySelect { key: &'static str, action: &'static str },
+    HotkeyComboSelect { key: &'static str, idx: Option<usize> },
     HotkeyChooseProgram(&'static str),
     HotkeyProgramPicked { key: &'static str, path: Option<String> },
     // Touchpad
@@ -177,6 +250,7 @@ pub enum MainMsg {
     GpuOcClocks { core: i32, mem: i32 },
     GpuOcWorkerDone { applied: (i32, i32), result: Result<(), String> },
     ToggleGpuOcBoot(bool),
+    ToggleGpuOcGameMode(bool),
     GpuPowerLimits { tgp: u32, temp: u32, cpu: u32 },
     NvFpsLimit(u32),
     NvPowerMode(&'static str),
@@ -184,21 +258,35 @@ pub enum MainMsg {
     // Custom charge / Hunter gear / Manual RAM Trim
     CustomChargeStart(u8),
     CustomChargeEnd(u8),
+    CustomChargePreset { start: u8, end: u8 },
+    CustomChargeName(String),
+    OpenCustomChargeEditor(Option<String>),
+    CancelCustomChargeEditor,
+    SaveCustomCharge,
+    SaveAndApplyCustomCharge,
+    ApplySavedCustomCharge(String),
+    DeleteCustomCharge(String),
     ApplyCustomCharge,
     CustomChargeDone(Result<String, String>),
+    CustomChargeDeleted(String, Result<bool, String>),
     HunterGear(u8),
+    HunterGearDone(Result<(), String>),
     SetRamTrimTier(u8),
     RunRamTrim(u8),
     RamTrimDone(Result<crate::features::memory_trim::MemoryTrimReport, String>),
-    // Cleaner, PopupBlocker & GameMode pages
+    // Merged Cleaner, PopupBlocker, Security, AutoTheme & GameMode pages
     Cleaner(super::cleaner_page::CleanerMsg),
     PopupBlocker(super::popup_blocker_page::PopupBlockerMsg),
+    PopupReloadDue,
+    Security(super::security_page::SecurityMsg),
+    AutoTheme(super::auto_theme_page::AutoThemeMsg),
     GameMode(super::game_mode_page::GameModeMsg),
     // Drivers
     LoadDrivers,
     DriversDone(Result<drivers::DriverCatalogResult, String>),
     DownloadDriver { url: String, title: String },
-    DriverDownloadDone(Result<String, String>),
+    DriverDownloadDone(Result<drivers::DownloadOutcome, String>),
+    CancelDriverDownload,
     BackupDrivers,
     RestoreDrivers,
     RestoreDriversPicked(Option<String>),
@@ -226,13 +314,15 @@ pub enum MainMsg {
     BackupSettingsPicked(Option<String>),
     RestoreSettingsPicked(Option<String>),
     LangSelect(&'static str),
-    ThemeSelect(&'static str),
+    ThemeSelect(Option<usize>),
     BackdropSelect(&'static str),
     TrayMenuStyle(&'static str),
+    RestartTrayDaemon,
     ToggleTrayMiddleTrim(bool),
     OpenTrayCustomize(bool),
     ToggleTrayItem { id: &'static str, visible: bool },
     SetTrayPlacement { id: &'static str, placement: crate::ui::tray_menu::TrayPlacement },
+    ApplyCompactTrayLayout,
     DisableAllBackground,
     ToggleStartup(bool),
     BackupSettings,
@@ -253,23 +343,51 @@ pub enum MainMsg {
     AutoDismissInfo(u64),
 }
 
+/// A snapshot becomes accessible only after bootstrap succeeds. The loading
+/// view never presents hardware controls; update guards all messages until
+/// the real snapshot arrives.
+#[derive(Default)]
+struct SnapshotSlot(Option<AppSnapshot>);
+impl std::ops::Deref for SnapshotSlot {
+    type Target = AppSnapshot;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("snapshot accessed before initialization")
+    }
+}
+impl std::ops::DerefMut for SnapshotSlot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("snapshot accessed before initialization")
+    }
+}
+
 pub struct MainWindow {
-    snap: AppSnapshot,
+    snap: SnapshotSlot,
     page: String,
     last_seq: u64,
     last_nav_seq: u64,
     sensor_timer: Option<ComponentTimer>,
     backup_timer: Option<ComponentTimer>,
     snapshots: RefreshQueue,
+    domain_refresh_gen: u64,
+    last_full_refresh: Instant,
+    bootstrap_deadline: Option<ComponentTimer>,
+    bootstrap_slow: bool,
+    tray_restart_in_flight: bool,
     gpu_oc_in_flight: bool,
-    gpu_oc_draft: Option<(i32, i32)>,
+    gpu_oc_draft: Draft<GpuOffsets>,
     error: Option<String>,
     info: Option<String>,
+    info_severity: InfoBarSeverity,
+    theme_revision: u64,
+    kb_auto_revision: u64,
+    hotkey_revisions: [u64; 3],
     toast_seq: u64,
     toast_timer: Option<ComponentTimer>,
     driver_profile: drivers::DriverProfile,
     driver_catalog: Option<drivers::DriverCatalogResult>,
     drivers_loading: bool,
+    driver_download_cancel: Option<Arc<AtomicBool>>,
+    driver_download_worker: Option<std::thread::JoinHandle<()>>,
     battery_report_loading: bool,
     gpu_switching: bool,
     gpu_reboot_needed: bool,
@@ -281,19 +399,69 @@ pub struct MainWindow {
     fan_diag_report: Option<crate::features::fan_diagnostics::FanDiagnosticsReport>,
     custom_charge_start: u8,
     custom_charge_end: u8,
+    custom_charge_editing: bool,
+    custom_charge_edit_id: Option<String>,
+    custom_charge_name_draft: String,
+    charge_writes_pending: u32,
+    performance_writes_pending: u32,
     ram_trimming: bool,
     oem_osd_busy: bool,
     cleaner_state: super::cleaner_page::CleanerState,
     popup_blocker_state: super::popup_blocker_page::PopupBlockerState,
+    popup_detail_loaded: bool,
+    popup_detail_dirty: bool,
+    popup_reload_timer: Option<ComponentTimer>,
+    security_focus_timer: Option<ComponentTimer>,
+    security_state: super::security_page::SecurityState,
+    auto_theme_state: super::auto_theme_page::AutoThemeState,
     game_mode_state: super::game_mode_page::GameModeState,
     nav_pane_open: bool,
 }
 
+fn submit_gpu_oc(
+    draft: &mut Draft<GpuOffsets>,
+    in_flight: &mut bool,
+    offsets: GpuOffsets,
+    spawn: impl FnOnce() -> bool,
+) -> bool {
+    // The completion is dispatched to the UI thread after this handler returns.
+    if !spawn() {
+        return false;
+    }
+    draft.mark_submitted(draft.revision(), offsets);
+    *in_flight = true;
+    true
+}
+
+fn start_queued_snapshot(queue: &mut RefreshQueue, spawn: impl FnOnce() -> bool) -> bool {
+    if spawn() {
+        return true;
+    }
+    // No completion can arrive for an unstarted read. Release its reservation.
+    *queue = RefreshQueue::default();
+    false
+}
+
 impl Drop for MainWindow {
     fn drop(&mut self) {
-        MAIN_LIVE.store(false, Ordering::SeqCst);
+        self.security_state.shutdown_scan();
+        if let Some(cancel) = self.driver_download_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        // The window process may exit immediately below. Give an interrupted
+        // transfer a bounded opportunity to remove its staged partial file.
+        if let Some(worker) = self.driver_download_worker.take() {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !worker.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if worker.is_finished() { let _ = worker.join(); }
+        }
+        crate::runtime::window_state::set_main_open(false);
         MAIN_HWND.store(0, Ordering::SeqCst);
         MAIN_SENDER.with(|s| *s.borrow_mut() = None);
+        win32::signal_show_event("Local\\MagicDeckHudPreviewOff");
+        win32::note_gpu_consumer_idle();
         if crate::reactor::is_window_only_mode() {
             crate::features::cleaner::request_cancel();
             crate::features::cleaner::wait_for_active_writes(std::time::Duration::from_secs(8));
@@ -316,36 +484,45 @@ impl Component for MainWindow {
 
     fn create(input: &MainInput, ctx: &ComponentContext<Self>) -> Self {
         win32::set_efficiency_mode(false);
-        MAIN_LIVE.store(true, Ordering::SeqCst);
+        crate::runtime::window_state::set_main_open(true);
         MAIN_SENDER.with(|s| *s.borrow_mut() = Some(ctx.sender()));
         let _ = ctx.run_window(move |raw| {
             let h = raw.as_raw() as isize;
             MAIN_HWND.store(h, Ordering::SeqCst);
+            crate::runtime::window_state::set_main_hwnd(h);
             win32::focus_hwnd(h);
             MainMsg::Navigate(None)
         });
-        let sensor_timer = Some(ctx.set_timeout(Duration::from_secs(3), MainMsg::TickSensors));
-        let backup_timer = if drivers::is_backup_running() {
-            Some(ctx.set_timeout(Duration::from_millis(200), MainMsg::TickBackup))
-        } else {
-            None
-        };
+        // No periodic work or hardware state is read synchronously before the
+        // first frame; begin sensor polling only after real data arrives.
+        let backup_timer = None;
         let initial_page = normalize_page(input.start_page.as_deref().unwrap_or("home"));
         let (update_status, update_url) =
             match crate::maintenance::updater::cached_available_update() {
                 Some((tag, url)) => (Some(tf("Version {0} is out", &[&tag])), Some(url)),
                 None => (None, None),
             };
-        let snap = collect_snapshot(false);
-        let custom_charge_start = snap.charge.custom_start;
-        let custom_charge_end = snap.charge.custom_end;
+        let snap = SnapshotSlot::default();
+        let saved_profile = charge_limit::read_custom_profile();
+        let (custom_charge_start, custom_charge_end) = saved_profile
+            .as_ref()
+            .map(|p| (p.start, p.end))
+            .unwrap_or((50, 80));
+        let custom_charge_name_draft = saved_profile
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
         let mut snapshots = RefreshQueue::default();
-        if snapshots.request(false) {
-            Self::start_snapshot(ctx, false);
-        }
+        let sensor_timer = if snapshots.request(false)
+            && !Self::start_snapshot(ctx, &mut snapshots, RefreshKind::Bootstrap)
+        {
+            Some(ctx.set_timeout(Duration::from_secs(3), MainMsg::RetryBootstrap))
+        } else {
+            None
+        };
         let nav_pane_open =
             registry::read_hkcu_flag(registry::H_SUPER_KEY, "Ui.NavPaneOpen").unwrap_or(true);
-        let mut this = Self {
+        let this = Self {
             snap,
             page: initial_page,
             last_seq: input.refresh_seq,
@@ -353,15 +530,26 @@ impl Component for MainWindow {
             sensor_timer,
             backup_timer,
             snapshots,
+            domain_refresh_gen: 0,
+            last_full_refresh: Instant::now(),
+            bootstrap_deadline: Some(ctx.set_timeout(Duration::from_secs(8), MainMsg::BootstrapSlow)),
+            bootstrap_slow: false,
+            tray_restart_in_flight: false,
             gpu_oc_in_flight: false,
-            gpu_oc_draft: None,
+            gpu_oc_draft: Draft::default(),
             error: None,
             info: None,
+            info_severity: InfoBarSeverity::Informational,
+            theme_revision: 0,
+            kb_auto_revision: 0,
+            hotkey_revisions: [0; 3],
             toast_seq: 0,
             toast_timer: None,
             driver_profile: drivers::read_profile(),
             driver_catalog: None,
             drivers_loading: false,
+            driver_download_cancel: None,
+            driver_download_worker: None,
             battery_report_loading: false,
             gpu_switching: false,
             gpu_reboot_needed: false,
@@ -373,66 +561,292 @@ impl Component for MainWindow {
             fan_diag_report: None,
             custom_charge_start,
             custom_charge_end,
+            custom_charge_editing: false,
+            custom_charge_edit_id: None,
+            custom_charge_name_draft,
+            charge_writes_pending: 0,
+            performance_writes_pending: 0,
             ram_trimming: false,
             oem_osd_busy: false,
             cleaner_state: Default::default(),
             popup_blocker_state: Default::default(),
+            popup_detail_loaded: false,
+            popup_detail_dirty: false,
+            popup_reload_timer: None,
+            security_focus_timer: None,
+            security_state: Default::default(),
+            auto_theme_state: Default::default(),
             game_mode_state: Default::default(),
             nav_pane_open,
         };
-        this.on_enter_page(ctx);
         this
     }
 
     fn update(&mut self, msg: MainMsg, ctx: &ComponentContext<Self>) {
+        if self.snap.0.is_none() {
+            // During startup, only navigation and refresh intent are accepted.
+            // All write controls are absent from the loading view.
+            if ctx.input().nav_seq != self.last_nav_seq {
+                self.last_nav_seq = ctx.input().nav_seq;
+                if let Some(page) = &ctx.input().start_page {
+                    self.page = normalize_page(page);
+                }
+            }
+            if ctx.input().refresh_seq != self.last_seq {
+                self.last_seq = ctx.input().refresh_seq;
+                self.request_bootstrap(ctx, true);
+            }
+            match msg {
+                MainMsg::Navigate(Some(page)) => {
+                    self.page = normalize_page(&page);
+                    if self.page == "popup_blocker" {
+                        self.on_enter_page(ctx);
+                    }
+                }
+                MainMsg::NavigationSelected(Some(tag)) => {
+                    if let Some(target) = selection_target(&self.page, &tag) {
+                        self.page = target;
+                        if self.page == "popup_blocker" || self.page == "security" {
+                            self.on_enter_page(ctx);
+                        }
+                    }
+                }
+                MainMsg::ToggleNavPane => {
+                    self.nav_pane_open = !self.nav_pane_open;
+                    let _ = registry::write_hkcu_flag(
+                        registry::H_SUPER_KEY,
+                        "Ui.NavPaneOpen",
+                        Some(self.nav_pane_open),
+                    );
+                }
+                MainMsg::SetNavPaneOpen(open) => {
+                    self.nav_pane_open = open;
+                    let _ = registry::write_hkcu_flag(
+                        registry::H_SUPER_KEY,
+                        "Ui.NavPaneOpen",
+                        Some(open),
+                    );
+                }
+                MainMsg::PopupBlocker(pmsg) => {
+                    let main_hwnd = MAIN_HWND.load(Ordering::SeqCst);
+                    let (err, info) = self.popup_blocker_state.update(pmsg, main_hwnd, ctx);
+                    if err.is_some() {
+                        self.error = err;
+                    }
+                    if info.is_some() {
+                        self.info = info;
+                    }
+                }
+                MainMsg::PopupReloadDue => {
+                    self.popup_reload_timer.take();
+                    if self.page == "popup_blocker" && self.popup_detail_dirty {
+                        self.reload_popup_detail();
+                    }
+                }
+                MainMsg::Security(smsg) => {
+                    let (err, info) =
+                        self.security_state.update(smsg, self.page == "security", ctx);
+                    if err.is_some() {
+                        self.error = err;
+                    }
+                    if info.is_some() {
+                        self.info = info;
+                    }
+                }
+                MainMsg::ExternalRefresh => self.request_bootstrap(ctx, true),
+                MainMsg::RetryBootstrap => {
+                    self.sensor_timer.take();
+                    self.request_bootstrap(ctx, false);
+                }
+                MainMsg::BootstrapSlow => { self.bootstrap_slow = true; }
+                MainMsg::SnapshotReady(snapshot) => {
+                    self.bootstrap_deadline = None;
+                    let pending = self.snapshots.finish();
+                    if !self.custom_charge_editing {
+                        if let Some(ref p) = snapshot.charge.custom_profile {
+                            self.custom_charge_start = p.start;
+                            self.custom_charge_end = p.end;
+                            self.custom_charge_name_draft = p.name.clone();
+                        }
+                    }
+                    self.gpu_oc_draft.observe_applied(GpuOffsets {
+                        core: snapshot.gpu_oc.core_offset_mhz,
+                        memory: snapshot.gpu_oc.mem_offset_mhz,
+                    });
+                    self.snap.0 = Some(snapshot);
+                    self.last_full_refresh = Instant::now();
+                    self.on_enter_page(ctx);
+                    self.sensor_timer = Some(ctx.set_timeout(Duration::from_secs(3), MainMsg::TickSensors));
+                    if drivers::is_backup_running() {
+                        self.backup_timer = Some(ctx.set_timeout(Duration::from_millis(200), MainMsg::TickBackup));
+                    }
+                    if pending { self.start_refresh_snapshot(ctx, RefreshKind::Full); }
+                }
+                _ => {}
+            }
+            return;
+        }
         let prev_info = self.info.clone();
+        let mut entered_page = false;
         if ctx.input().nav_seq != self.last_nav_seq {
             self.last_nav_seq = ctx.input().nav_seq;
             if let Some(p) = &ctx.input().start_page {
-                let norm = normalize_page(p);
-                if norm != self.page {
-                    self.page = norm;
-                    self.error = None;
-                    self.info = None;
-                    self.on_enter_page(ctx);
-                }
+                entered_page = normalize_page(p) != self.page;
+                self.navigate_to(p, ctx);
             }
         }
-        if ctx.input().refresh_seq != self.last_seq {
+        let refresh_seq_changed = ctx.input().refresh_seq != self.last_seq;
+        if refresh_seq_changed {
             self.last_seq = ctx.input().refresh_seq;
-            self.request_snapshot(ctx, false);
+            if self.page == "auto_theme" && !entered_page {
+                self.auto_theme_state.refresh(false);
+            }
+            if !entered_page || !refresh_on_page_entry(&self.page) {
+                self.request_snapshot(ctx, false);
+            }
+            if !entered_page {
+                self.invalidate_popup_views(ctx);
+                if self.page == "security" {
+                    self.security_state.window_shown(ctx);
+                }
+            }
         }
 
         match msg {
             MainMsg::ExternalRefresh => {
-                self.request_snapshot(ctx, false);
+                crate::maintenance::autostart::invalidate_cache();
+                crate::features::power_tuning::invalidate_state_cache();
+                self.domain_refresh_gen = self.domain_refresh_gen.wrapping_add(1);
+                if !refresh_seq_changed {
+                    self.request_snapshot(ctx, false);
+                }
                 if self.page == "game_mode" {
                     self.game_mode_state.start_refresh(ctx);
-                } else if matches!(self.page.as_str(), "popup_blocker" | "home") {
-                    self.popup_blocker_state.reload_from_disk();
+                }
+                if self.page == "auto_theme" || self.auto_theme_state.awaiting_location() {
+                    self.auto_theme_state.refresh(false);
+                }
+                if !refresh_seq_changed {
+                    self.invalidate_popup_views(ctx);
                 }
             }
             MainMsg::SnapshotReady(mut s) => {
+                self.domain_refresh_gen = self.domain_refresh_gen.wrapping_add(1);
                 if self.snapshots.finish() {
                     // A change arrived during the read. Don't revert the user's selection.
-                    Self::start_snapshot(ctx, false);
+                    self.start_refresh_snapshot(ctx, RefreshKind::Full);
                 } else {
                     if self.gpu_oc_in_flight {
                         s.gpu_oc.core_offset_mhz = self.snap.gpu_oc.core_offset_mhz;
                         s.gpu_oc.mem_offset_mhz = self.snap.gpu_oc.mem_offset_mhz;
+                    } else {
+                        self.gpu_oc_draft.observe_applied(GpuOffsets {
+                            core: s.gpu_oc.core_offset_mhz,
+                            memory: s.gpu_oc.mem_offset_mhz,
+                        });
                     }
-                    self.snap = s;
+                    if self.charge_writes_pending != 0 {
+                        s.charge = self.snap.charge.clone();
+                    }
+                    if self.performance_writes_pending != 0 {
+                        s.performance.honor_mode = self.snap.performance.honor_mode.clone();
+                        s.performance.ac_preferred_mode = self.snap.performance.ac_preferred_mode.clone();
+                        s.performance.hunter_gear = self.snap.performance.hunter_gear;
+                    }
+                    self.snap.0 = Some(s);
                 }
             }
-            MainMsg::Navigate(Some(tag)) => {
-                self.page = normalize_page(&tag);
-                self.error = None;
-                self.info = None;
-                self.on_enter_page(ctx);
+            MainMsg::DomainPatchReady { gen, patch } => {
+                if gen != self.domain_refresh_gen {
+                    return;
+                }
+                let saved_charge = (self.charge_writes_pending != 0).then(|| self.snap.charge.clone());
+                let saved_perf = (self.performance_writes_pending != 0).then(|| {
+                    (
+                        self.snap.performance.honor_mode.clone(),
+                        self.snap.performance.ac_preferred_mode.clone(),
+                        self.snap.performance.hunter_gear,
+                    )
+                });
+                let saved_gpu_oc = self
+                    .gpu_oc_in_flight
+                    .then_some((self.snap.gpu_oc.core_offset_mhz, self.snap.gpu_oc.mem_offset_mhz));
+                let is_gpu_patch = matches!(patch, DomainPatch::Gpu { .. });
+                self.snap.apply_domain_patch(patch);
+                if let Some(c) = saved_charge {
+                    self.snap.charge = c;
+                }
+                if let Some((hm, ac, gear)) = saved_perf {
+                    self.snap.performance.honor_mode = hm;
+                    self.snap.performance.ac_preferred_mode = ac;
+                    self.snap.performance.hunter_gear = gear;
+                }
+                if let Some((core, mem)) = saved_gpu_oc {
+                    self.snap.gpu_oc.core_offset_mhz = core;
+                    self.snap.gpu_oc.mem_offset_mhz = mem;
+                } else if is_gpu_patch {
+                    self.gpu_oc_draft.observe_applied(GpuOffsets {
+                        core: self.snap.gpu_oc.core_offset_mhz,
+                        memory: self.snap.gpu_oc.mem_offset_mhz,
+                    });
+                }
             }
-            MainMsg::Navigate(None) => {}
+            MainMsg::TrayRestartDone(res) => {
+                self.tray_restart_in_flight = false;
+                match res {
+                    Ok(status) => {
+                        self.error = None;
+                        self.info = Some(status);
+                    }
+                    Err(e) => {
+                        self.info = None;
+                        self.error = Some(e);
+                    }
+                }
+            }
+            MainMsg::BootstrapSlow | MainMsg::RetryBootstrap => {}
+            MainMsg::TelemetryReady(s) => {
+                if self.snapshots.finish() {
+                    self.start_refresh_snapshot(ctx, RefreshKind::Full);
+                } else {
+                    self.snap.apply_live(s);
+                }
+            }
+            MainMsg::Navigate(Some(tag)) => self.navigate_to(&tag, ctx),
+            MainMsg::NavigationSelected(Some(tag)) => {
+                // Programmatic selection sync (including a detail page's
+                // parent) cannot navigate away from the actual content page.
+                if let Some(target) = selection_target(&self.page, &tag) {
+                    self.navigate_to(&target, ctx);
+                }
+            }
+            MainMsg::ReturnToSecurity => {
+                if self.page == "popup_blocker" {
+                    self.navigate_to("security", ctx);
+                    // The native reference is published after the next render.
+                    // Return the focus to the button that opened the detail page.
+                    self.security_focus_timer = Some(ctx.set_timeout(
+                        Duration::from_millis(40), MainMsg::FocusSecurityRuleAction(0),
+                    ));
+                }
+            }
+            MainMsg::FocusSecurityRuleAction(attempt) => {
+                self.security_focus_timer.take();
+                if self.page == "security"
+                    && !self.security_state.request_rule_focus()
+                    && attempt < 3
+                {
+                    self.security_focus_timer = Some(ctx.set_timeout(
+                        Duration::from_millis(40), MainMsg::FocusSecurityRuleAction(attempt + 1),
+                    ));
+                }
+            }
+            MainMsg::Navigate(None) | MainMsg::NavigationSelected(None) => {}
             MainMsg::TickSensors => {
                 let is_fg = win32::is_app_foreground();
+                if self.page == "security" {
+                    self.security_state.foreground_changed(is_fg, ctx);
+                }
                 win32::set_efficiency_mode(!is_fg);
                 let active_sensor_view = is_sensor_page(&self.page) && is_fg;
                 let next_delay = if active_sensor_view {
@@ -502,38 +916,36 @@ impl Component for MainWindow {
                 self.refresh(ctx);
             }
             MainMsg::ChargePreset(preset) => {
-                // Optimistically update UI immediately; BIOS Off preset sleeps 1s in background
-                self.snap.charge.current = Some(preset.to_string());
-                self.snap.charge.chosen = Some(preset.to_string());
-                self.snap.charge.once = false;
-                let done = ctx.completion();
-                std::thread::spawn(move || {
-                    let res = privileged::run_action("charge-limit", preset, true);
-                    if res.is_ok() {
-                        charge_limit::save_chosen(preset);
-                    }
-                    let _ = done.complete(MainMsg::ChargePresetDone { preset, res });
+                // Only move the checkmark after hardware write succeeds (C05).
+                self.enqueue_charge_write(ctx, move || {
+                    let res = charge_limit::select_preset(preset);
+                    MainMsg::ChargePresetDone { preset, res }
                 });
             }
-            MainMsg::ChargePresetDone { preset: _, res } => {
-                if let Err(e) = res {
-                    self.error = Some(t(&e));
-                } else {
-                    self.error = None;
+            MainMsg::ChargePresetDone { preset, res } => {
+                self.charge_writes_pending = self.charge_writes_pending.saturating_sub(1);
+                match res {
+                    Ok(()) => {
+                        self.snap.charge.selected_id = Some(preset.to_string());
+                        self.snap.charge.current = Some(preset.to_string());
+                        self.snap.charge.chosen = Some(preset.to_string());
+                        self.snap.charge.once = false;
+                        self.error = None;
+                    }
+                    Err(e) => {
+                        self.error = Some(t(&e));
+                    }
                 }
                 self.refresh(ctx);
             }
             MainMsg::ToggleChargeOnce(on) => {
-                // Optimistically flip the switch immediately so it never freezes for 2-3s
-                self.snap.charge.once = on;
-                let pl = win32::get_power_state().plugged_in;
-                let done = ctx.completion();
-                std::thread::spawn(move || {
-                    let res = charge_limit::set_charge_once(on, pl);
-                    let _ = done.complete(MainMsg::ChargeOnceDone(res));
+                self.enqueue_charge_write(ctx, move || {
+                    let plugged = win32::get_power_state().plugged_in;
+                    MainMsg::ChargeOnceDone(charge_limit::set_charge_once(on, plugged))
                 });
             }
             MainMsg::ChargeOnceDone(res) => {
+                self.charge_writes_pending = self.charge_writes_pending.saturating_sub(1);
                 if let Err(e) = res {
                     self.error = Some(t(&e));
                 } else {
@@ -569,16 +981,63 @@ impl Component for MainWindow {
                 }
                 self.run_priv_async("keyboard-light-timeout", val, ctx);
             }
-            MainMsg::ToggleKbSchedule(on) => {
-                schedule::set_enabled(on);
-                let done = ctx.completion();
-                std::thread::spawn(move || {
-                    let _ = schedule::tick();
-                    let _ = done.complete(MainMsg::PrivDone(Ok(())));
-                });
+            MainMsg::KbAutoModeSelect(idx) => {
+                let Some(mode) = idx.and_then(|i| KB_AUTO_MODE_OPTIONS.get(i).copied()) else {
+                    return;
+                };
+                let cur = kb_auto_mode_from_flags(
+                    self.snap.keyboard.theme_enabled,
+                    self.snap.keyboard.schedule_enabled,
+                );
+                if mode == cur {
+                    return;
+                }
+                match mode {
+                    KbAutoMode::Off => {
+                        schedule::set_enabled(false);
+                        if let Err(e) = crate::features::keyboard_light::set_theme_enabled(false) {
+                            self.error = Some(e);
+                            self.kb_auto_revision = self.kb_auto_revision.wrapping_add(1);
+                        } else {
+                            self.snap.keyboard.theme_enabled = false;
+                            self.snap.keyboard.schedule_enabled = false;
+                        }
+                        self.refresh(ctx);
+                    }
+                    KbAutoMode::FollowTheme => {
+                        if let Err(e) = crate::features::keyboard_light::set_theme_enabled(true) {
+                            self.error = Some(e);
+                            self.kb_auto_revision = self.kb_auto_revision.wrapping_add(1);
+                            self.refresh(ctx);
+                        } else {
+                            self.snap.keyboard.theme_enabled = true;
+                            self.snap.keyboard.schedule_enabled = false;
+                            let done = ctx.completion();
+                            std::thread::spawn(move || {
+                                let _ = crate::features::keyboard_light::reconcile_theme(true);
+                                let _ = done.complete(MainMsg::PrivDone(Ok(())));
+                            });
+                        }
+                    }
+                    KbAutoMode::Schedule => {
+                        schedule::set_enabled(true);
+                        self.snap.keyboard.theme_enabled = false;
+                        self.snap.keyboard.schedule_enabled = true;
+                        let done = ctx.completion();
+                        std::thread::spawn(move || {
+                            let _ = schedule::tick();
+                            let _ = done.complete(MainMsg::PrivDone(Ok(())));
+                        });
+                    }
+                }
             }
             MainMsg::KbScheduleStart(Some(h)) => {
-                schedule::set_start_hour(h as u32);
+                let h = (h % 24) as u32;
+                if self.snap.keyboard.schedule_start_hour % 24 == h {
+                    return;
+                }
+                self.snap.keyboard.schedule_start_hour = h;
+                schedule::set_start_hour(h);
                 let done = ctx.completion();
                 std::thread::spawn(move || {
                     let _ = schedule::tick();
@@ -587,7 +1046,12 @@ impl Component for MainWindow {
             }
             MainMsg::KbScheduleStart(None) => {}
             MainMsg::KbScheduleEnd(Some(h)) => {
-                schedule::set_end_hour(h as u32);
+                let h = (h % 24) as u32;
+                if self.snap.keyboard.schedule_end_hour % 24 == h {
+                    return;
+                }
+                self.snap.keyboard.schedule_end_hour = h;
+                schedule::set_end_hour(h);
                 let done = ctx.completion();
                 std::thread::spawn(move || {
                     let _ = schedule::tick();
@@ -595,7 +1059,14 @@ impl Component for MainWindow {
                 });
             }
             MainMsg::KbScheduleEnd(None) => {}
-            MainMsg::KbScheduleLevel(lvl) => {
+            MainMsg::KbScheduleLevelIdx(idx) => {
+                let Some(&lvl) = idx.and_then(|i| KB_SCHEDULE_LEVELS.get(i)) else {
+                    return;
+                };
+                if self.snap.keyboard.schedule_level == lvl {
+                    return;
+                }
+                self.snap.keyboard.schedule_level = lvl.to_string();
                 schedule::set_level(lvl);
                 let done = ctx.completion();
                 std::thread::spawn(move || {
@@ -603,28 +1074,19 @@ impl Component for MainWindow {
                     let _ = done.complete(MainMsg::PrivDone(Ok(())));
                 });
             }
-            MainMsg::ToggleKbTheme(on) => {
-                let res = crate::features::keyboard_light::set_theme_enabled(on);
-                if let Err(e) = res {
-                    self.error = Some(e);
-                    self.refresh(ctx);
-                } else {
-                    let done = ctx.completion();
-                    std::thread::spawn(move || {
-                        let _ = crate::features::keyboard_light::reconcile_theme(true);
-                        let _ = done.complete(MainMsg::PrivDone(Ok(())));
-                    });
-                }
-            }
             MainMsg::KbThemeLight(Some(idx)) => {
                 let lvl = crate::features::keyboard_light::THEME_LEVELS
                     .get(idx)
                     .copied()
                     .unwrap_or("Off");
+                if self.snap.keyboard.theme_light_level == lvl {
+                    return;
+                }
                 if let Err(e) = crate::features::keyboard_light::set_theme_light_level(lvl) {
                     self.error = Some(e);
                     self.refresh(ctx);
                 } else {
+                    self.snap.keyboard.theme_light_level = lvl.to_string();
                     let done = ctx.completion();
                     std::thread::spawn(move || {
                         let _ = crate::features::keyboard_light::reconcile_theme(true);
@@ -638,10 +1100,14 @@ impl Component for MainWindow {
                     .get(idx)
                     .copied()
                     .unwrap_or("Dim");
+                if self.snap.keyboard.theme_dark_level == lvl {
+                    return;
+                }
                 if let Err(e) = crate::features::keyboard_light::set_theme_dark_level(lvl) {
                     self.error = Some(e);
                     self.refresh(ctx);
                 } else {
+                    self.snap.keyboard.theme_dark_level = lvl.to_string();
                     let done = ctx.completion();
                     std::thread::spawn(move || {
                         let _ = crate::features::keyboard_light::reconcile_theme(true);
@@ -654,11 +1120,81 @@ impl Component for MainWindow {
                 self.snap.hotkeys.fn_mode = Some(val.to_string());
                 self.run_priv_async("fn-mode", val, ctx);
             }
-            MainMsg::HotkeySelect { key, action } => {
-                if let Err(e) = hotkeys::set_hotkey(key, action, None) {
-                    self.error = Some(e);
-                } else {
-                    self.refresh(ctx);
+            MainMsg::HotkeyComboSelect { key, idx } => {
+                let Some(i) = idx else {
+                    return;
+                };
+                let (cur_action, cur_cmd) = match key {
+                    "F10" => (
+                        self.snap.hotkeys.f10_action.as_str(),
+                        self.snap.hotkeys.f10_command.clone(),
+                    ),
+                    "F11" => (
+                        self.snap.hotkeys.f11_action.as_str(),
+                        self.snap.hotkeys.f11_command.clone(),
+                    ),
+                    "F12" => (
+                        self.snap.hotkeys.f12_action.as_str(),
+                        self.snap.hotkeys.f12_command.clone(),
+                    ),
+                    _ => return,
+                };
+                if i == HOTKEY_IDS.len() {
+                    if cur_action.eq_ignore_ascii_case("Custom") {
+                        return;
+                    }
+                    if let Some(existing) = cur_cmd.filter(|s| !s.trim().is_empty()) {
+                        if let Err(e) = hotkeys::set_hotkey(key, "Custom", Some(&existing)) {
+                            self.error = Some(e);
+                            if let Some(slot) = hotkey_key_slot(key) {
+                                self.hotkey_revisions[slot] =
+                                    self.hotkey_revisions[slot].wrapping_add(1);
+                            }
+                        } else {
+                            match key {
+                                "F10" => self.snap.hotkeys.f10_action = "Custom".to_string(),
+                                "F11" => self.snap.hotkeys.f11_action = "Custom".to_string(),
+                                "F12" => self.snap.hotkeys.f12_action = "Custom".to_string(),
+                                _ => {}
+                            }
+                            self.refresh(ctx);
+                        }
+                    } else {
+                        let title = t("Program to open");
+                        let done = ctx.completion();
+                        std::thread::spawn(move || {
+                            let path = win32::pick_program_file(&title);
+                            let _ = done.complete(MainMsg::HotkeyProgramPicked { key, path });
+                        });
+                    }
+                } else if let Some(&(action, _)) = HOTKEY_IDS.get(i) {
+                    if cur_action.eq_ignore_ascii_case(action) {
+                        return;
+                    }
+                    if let Err(e) = hotkeys::set_hotkey(key, action, None) {
+                        self.error = Some(e);
+                        if let Some(slot) = hotkey_key_slot(key) {
+                            self.hotkey_revisions[slot] =
+                                self.hotkey_revisions[slot].wrapping_add(1);
+                        }
+                    } else {
+                        match key {
+                            "F10" => {
+                                self.snap.hotkeys.f10_action = action.to_string();
+                                self.snap.hotkeys.f10_command = None;
+                            }
+                            "F11" => {
+                                self.snap.hotkeys.f11_action = action.to_string();
+                                self.snap.hotkeys.f11_command = None;
+                            }
+                            "F12" => {
+                                self.snap.hotkeys.f12_action = action.to_string();
+                                self.snap.hotkeys.f12_command = None;
+                            }
+                            _ => {}
+                        }
+                        self.refresh(ctx);
+                    }
                 }
             }
             MainMsg::HotkeyChooseProgram(key) => {
@@ -673,9 +1209,31 @@ impl Component for MainWindow {
                 if let Some(p) = path {
                     if let Err(e) = hotkeys::set_hotkey(key, "Custom", Some(&p)) {
                         self.error = Some(e);
+                        if let Some(slot) = hotkey_key_slot(key) {
+                            self.hotkey_revisions[slot] =
+                                self.hotkey_revisions[slot].wrapping_add(1);
+                        }
                     } else {
+                        match key {
+                            "F10" => {
+                                self.snap.hotkeys.f10_action = "Custom".to_string();
+                                self.snap.hotkeys.f10_command = Some(p);
+                            }
+                            "F11" => {
+                                self.snap.hotkeys.f11_action = "Custom".to_string();
+                                self.snap.hotkeys.f11_command = Some(p);
+                            }
+                            "F12" => {
+                                self.snap.hotkeys.f12_action = "Custom".to_string();
+                                self.snap.hotkeys.f12_command = Some(p);
+                            }
+                            _ => {}
+                        }
                         self.refresh(ctx);
                     }
+                } else if let Some(slot) = hotkey_key_slot(key) {
+                    // File picker cancelled: restore the ComboBox visual selection to persisted action.
+                    self.hotkey_revisions[slot] = self.hotkey_revisions[slot].wrapping_add(1);
                 }
             }
             MainMsg::TouchpadVibration(v) => {
@@ -740,6 +1298,7 @@ impl Component for MainWindow {
                 self.refresh(ctx);
             }
             MainMsg::PerfMode(val) => {
+                self.performance_writes_pending = self.performance_writes_pending.saturating_add(1);
                 self.snap.performance.honor_mode = val.to_string();
                 self.snap.performance.ac_preferred_mode = val.to_string();
                 self.error = None;
@@ -750,6 +1309,7 @@ impl Component for MainWindow {
                 });
             }
             MainMsg::PerfModeDone { mode, res } => {
+                self.performance_writes_pending = self.performance_writes_pending.saturating_sub(1);
                 match res {
                     Ok(()) => {
                         self.error = None;
@@ -793,12 +1353,14 @@ impl Component for MainWindow {
                 self.error = None;
                 self.info = None;
                 let done = ctx.completion();
-                std::thread::spawn(move || {
-                    let res = if win32::is_elevated() {
-                        crate::features::gpu_mux::apply_mode(mode)
-                    } else {
-                        privileged::run_action("gpu-mode", mode, true)
-                            .map(|_| mode == "Discrete")
+                win32::spawn_bg("md-ui-gpu-mode", move || {
+                    let res = match privileged::run_action_detailed("gpu-mode", mode, true) {
+                        Ok(privileged::PrivilegedOutcome::AppliedNeedsReboot) => Ok(true),
+                        Ok(privileged::PrivilegedOutcome::Applied) => Ok(false),
+                        Ok(privileged::PrivilegedOutcome::Unconfirmed) => {
+                            Err("提权结果未确认，请刷新核对当前显卡模式".into())
+                        }
+                        Err(e) => Err(e),
                     };
                     let _ = done.complete(MainMsg::GpuModeDone(res));
                 });
@@ -869,23 +1431,24 @@ impl Component for MainWindow {
                     crate::features::gpu_oc::MEM_MIN_MHZ,
                     crate::features::gpu_oc::MEM_MAX_MHZ,
                 );
-                if c_mhz == self.snap.gpu_oc.core_offset_mhz
-                    && m_mhz == self.snap.gpu_oc.mem_offset_mhz
-                {
-                    self.gpu_oc_draft = None;
-                } else {
-                    self.gpu_oc_draft = Some((c_mhz, m_mhz));
-                }
+                self.gpu_oc_draft.edit(GpuOffsets {
+                    core: c_mhz,
+                    memory: m_mhz,
+                });
                 self.error = None;
             }
             MainMsg::GpuOcApply => {
                 if self.gpu_oc_in_flight {
                     return;
                 }
-                let (c_mhz, m_mhz) = self.gpu_oc_draft.unwrap_or((
-                    self.snap.gpu_oc.core_offset_mhz,
-                    self.snap.gpu_oc.mem_offset_mhz,
-                ));
+                let (c_mhz, m_mhz) = self
+                    .gpu_oc_draft
+                    .value()
+                    .map(|g| (g.core, g.memory))
+                    .unwrap_or((
+                        self.snap.gpu_oc.core_offset_mhz,
+                        self.snap.gpu_oc.mem_offset_mhz,
+                    ));
                 let c_mhz = c_mhz.clamp(
                     crate::features::gpu_oc::CORE_MIN_MHZ,
                     crate::features::gpu_oc::CORE_MAX_MHZ,
@@ -894,18 +1457,30 @@ impl Component for MainWindow {
                     crate::features::gpu_oc::MEM_MIN_MHZ,
                     crate::features::gpu_oc::MEM_MAX_MHZ,
                 );
-                self.error = None;
-                self.info = None;
-                self.gpu_oc_in_flight = true;
-                let arg = format!("{c_mhz},{m_mhz}");
-                let done = ctx.completion();
-                std::thread::spawn(move || {
-                    let result = privileged::run_action("gpu-oc", &arg, true);
-                    let _ = done.complete(MainMsg::GpuOcWorkerDone {
-                        applied: (c_mhz, m_mhz),
-                        result,
+                if self.snap.gpu_oc.apply_on_game_mode {
+                    let (saved_c, saved_m) =
+                        crate::features::gpu_oc::save_clock_offsets(c_mhz, m_mhz);
+                    self.snap.gpu_oc.core_offset_mhz = saved_c;
+                    self.snap.gpu_oc.mem_offset_mhz = saved_m;
+                    self.gpu_oc_draft.observe_applied(GpuOffsets {
+                        core: saved_c,
+                        memory: saved_m,
                     });
-                });
+                    self.gpu_oc_draft.discard();
+                    self.error = None;
+                    if crate::features::app_profiles::is_game_session_active() {
+                        self.info = Some(format!(
+                            "已保存游戏模式超频参数：核心 +{saved_c} MHz · 显存 +{saved_m} MHz（已交由后台托盘同步当前游戏会话并在退出时自动回滚）"
+                        ));
+                    } else {
+                        self.info = Some(format!(
+                            "已保存游戏模式超频参数：核心 +{saved_c} MHz · 显存 +{saved_m} MHz（进入游戏模式自动应用）"
+                        ));
+                    }
+                    self.refresh(ctx);
+                    return;
+                }
+                self.start_gpu_oc_worker(ctx, c_mhz, m_mhz);
             }
             MainMsg::GpuOcClocks { core, mem } => {
                 if self.gpu_oc_in_flight {
@@ -919,18 +1494,32 @@ impl Component for MainWindow {
                     crate::features::gpu_oc::MEM_MIN_MHZ,
                     crate::features::gpu_oc::MEM_MAX_MHZ,
                 );
-                self.error = None;
-                self.info = None;
-                self.gpu_oc_in_flight = true;
-                let arg = format!("{c_mhz},{m_mhz}");
-                let done = ctx.completion();
-                std::thread::spawn(move || {
-                    let result = privileged::run_action("gpu-oc", &arg, true);
-                    let _ = done.complete(MainMsg::GpuOcWorkerDone {
-                        applied: (c_mhz, m_mhz),
-                        result,
+                if self.snap.gpu_oc.apply_on_game_mode {
+                    let (saved_c, saved_m) =
+                        crate::features::gpu_oc::save_clock_offsets(c_mhz, m_mhz);
+                    self.snap.gpu_oc.core_offset_mhz = saved_c;
+                    self.snap.gpu_oc.mem_offset_mhz = saved_m;
+                    self.gpu_oc_draft.observe_applied(GpuOffsets {
+                        core: saved_c,
+                        memory: saved_m,
                     });
-                });
+                    self.gpu_oc_draft.discard();
+                    self.error = None;
+                    if saved_c == 0 && saved_m == 0 {
+                        self.info = Some("已重置游戏模式超频配置为默频（0 / 0 MHz）".into());
+                    } else if crate::features::app_profiles::is_game_session_active() {
+                        self.info = Some(format!(
+                            "已保存游戏模式超频参数：核心 +{saved_c} MHz · 显存 +{saved_m} MHz（已交由后台托盘同步当前游戏会话）"
+                        ));
+                    } else {
+                        self.info = Some(format!(
+                            "已保存游戏模式超频参数：核心 +{saved_c} MHz · 显存 +{saved_m} MHz（进入游戏模式自动应用）"
+                        ));
+                    }
+                    self.refresh(ctx);
+                    return;
+                }
+                self.start_gpu_oc_worker(ctx, c_mhz, m_mhz);
             }
             MainMsg::GpuOcWorkerDone { applied, result } => {
                 self.gpu_oc_in_flight = false;
@@ -938,7 +1527,10 @@ impl Component for MainWindow {
                     Ok(()) => {
                         self.snap.gpu_oc.core_offset_mhz = applied.0;
                         self.snap.gpu_oc.mem_offset_mhz = applied.1;
-                        self.gpu_oc_draft = None;
+                        self.gpu_oc_draft.observe_applied(GpuOffsets {
+                            core: applied.0,
+                            memory: applied.1,
+                        });
                         self.error = None;
                         self.info = Some(format!(
                             "已应用并保存超频：核心 +{} MHz · 显存 +{} MHz",
@@ -949,12 +1541,51 @@ impl Component for MainWindow {
                         self.error = Some(t(&e));
                         self.info = None;
                         self.snap.gpu_oc = crate::features::gpu_oc::read_state();
+                        self.gpu_oc_draft.observe_applied(GpuOffsets {
+                            core: self.snap.gpu_oc.core_offset_mhz,
+                            memory: self.snap.gpu_oc.mem_offset_mhz,
+                        });
                     }
                 }
             }
             MainMsg::ToggleGpuOcBoot(on) => {
+                if on == self.snap.gpu_oc.apply_on_boot {
+                    return;
+                }
                 crate::features::gpu_oc::set_apply_on_boot(on);
                 self.snap.gpu_oc.apply_on_boot = on;
+                if on {
+                    self.snap.gpu_oc.apply_on_game_mode = false;
+                }
+                self.refresh(ctx);
+            }
+            MainMsg::ToggleGpuOcGameMode(on) => {
+                if on == self.snap.gpu_oc.apply_on_game_mode {
+                    return;
+                }
+                crate::features::gpu_oc::set_apply_on_game_mode(on);
+                self.snap.gpu_oc.apply_on_game_mode = on;
+                if on {
+                    self.snap.gpu_oc.apply_on_boot = false;
+                    let in_game = crate::features::app_profiles::is_game_session_active();
+                    if in_game {
+                        self.info = Some(
+                            "已开启游戏模式自动超频，已通知后台托盘同步当前游戏会话并在退出后回滚".into(),
+                        );
+                    } else {
+                        self.info = Some(
+                            "已开启游戏模式自动超频（进入游戏模式由托盘自动应用，退出自动恢复默频）".into(),
+                        );
+                    }
+                } else {
+                    let in_game = crate::features::app_profiles::is_game_session_active();
+                    self.info = Some(if in_game {
+                        "已关闭游戏模式自动超频，已通知后台托盘恢复当前游戏默频".into()
+                    } else {
+                        "已关闭游戏模式自动超频".into()
+                    });
+                }
+                self.refresh(ctx);
             }
             MainMsg::GpuPowerLimits { tgp, temp, cpu } => {
                 let tgp_c = tgp.clamp(
@@ -1003,30 +1634,135 @@ impl Component for MainWindow {
                     self.custom_charge_start = e.saturating_sub(5).max(30);
                 }
             }
-            MainMsg::ApplyCustomCharge => {
-                let start = self.custom_charge_start;
-                let end = self.custom_charge_end;
-                let arg = format!("Custom:{start}-{end}");
-                self.snap.charge.current = Some(arg.clone());
-                self.snap.charge.chosen = Some(arg.clone());
-                self.snap.charge.custom_start = start;
-                self.snap.charge.custom_end = end;
-                self.snap.charge.once = false;
-                let done = ctx.completion();
-                std::thread::spawn(move || {
-                    let res = if win32::is_elevated() {
-                        charge_limit::apply_custom_range(start, end)
-                    } else {
-                        privileged::run_action("charge-limit", &arg, true)
+            MainMsg::CustomChargePreset { start, end } => {
+                if let Ok((s, e)) = charge_limit::validate_custom_range(start, end) {
+                    self.custom_charge_start = s;
+                    self.custom_charge_end = e;
+                }
+            }
+            MainMsg::CustomChargeName(name) => {
+                self.custom_charge_name_draft = name;
+            }
+            MainMsg::OpenCustomChargeEditor(edit_id) => {
+                if let Some(ref id) = edit_id {
+                    if let Some(p) = self
+                        .snap
+                        .charge
+                        .custom_profiles
+                        .iter()
+                        .find(|p| &p.id == id)
+                    {
+                        self.custom_charge_name_draft = p.name.clone();
+                        self.custom_charge_start = p.start;
+                        self.custom_charge_end = p.end;
+                        self.custom_charge_edit_id = Some(p.id.clone());
                     }
-                    .map(|_| {
-                        charge_limit::save_chosen(&arg);
-                        format!("已应用自定义充电区间 {start}%–{end}%")
-                    });
-                    let _ = done.complete(MainMsg::CustomChargeDone(res));
+                } else {
+                    self.custom_charge_name_draft.clear();
+                    self.custom_charge_start = 50;
+                    self.custom_charge_end = 80;
+                    self.custom_charge_edit_id = None;
+                }
+                self.custom_charge_editing = true;
+                self.error = None;
+            }
+            MainMsg::CancelCustomChargeEditor => {
+                self.custom_charge_editing = false;
+                self.custom_charge_edit_id = None;
+            }
+            MainMsg::SaveCustomCharge => {
+                match charge_limit::upsert_custom_profile(
+                    self.custom_charge_edit_id.as_deref(),
+                    &self.custom_charge_name_draft,
+                    self.custom_charge_start,
+                    self.custom_charge_end,
+                ) {
+                    Ok(profile) => {
+                        self.snap.charge.custom_start = profile.start;
+                        self.snap.charge.custom_end = profile.end;
+                        self.snap.charge.custom_profiles = charge_limit::list_custom_profiles();
+                        self.snap.charge.custom_profile = Some(profile.clone());
+                        self.custom_charge_editing = false;
+                        self.custom_charge_edit_id = None;
+                        self.error = None;
+                        self.info = Some(format!(
+                            "已保存充电方案「{}」({}%–{}%，未改变当前硬件阈值)",
+                            profile.name, profile.start, profile.end
+                        ));
+                        self.refresh(ctx);
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            MainMsg::SaveAndApplyCustomCharge | MainMsg::ApplyCustomCharge => {
+                let profile = match charge_limit::upsert_custom_profile(
+                    self.custom_charge_edit_id.as_deref(),
+                    &self.custom_charge_name_draft,
+                    self.custom_charge_start,
+                    self.custom_charge_end,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.error = Some(e);
+                        return;
+                    }
+                };
+                self.snap.charge.custom_profiles = charge_limit::list_custom_profiles();
+                self.snap.charge.custom_profile = Some(profile.clone());
+                self.custom_charge_editing = false;
+                self.custom_charge_edit_id = None;
+                self.enqueue_charge_write(ctx, move || {
+                    MainMsg::CustomChargeDone(charge_limit::apply_custom_profile(&profile).map(|_| {
+                        format!("已启用「{}」({}%–{}%)", profile.name, profile.start, profile.end)
+                    }))
                 });
             }
+            MainMsg::ApplySavedCustomCharge(id) => {
+                let Some(profile) = self
+                    .snap
+                    .charge
+                    .custom_profiles
+                    .iter()
+                    .find(|p| p.id == id)
+                    .cloned()
+                else {
+                    return;
+                };
+                self.enqueue_charge_write(ctx, move || {
+                    MainMsg::CustomChargeDone(charge_limit::apply_custom_profile(&profile).map(|_| {
+                        format!("已启用「{}」({}%–{}%)", profile.name, profile.start, profile.end)
+                    }))
+                });
+            }
+            MainMsg::DeleteCustomCharge(id) => {
+                self.enqueue_charge_write(ctx, move || {
+                    let result = charge_limit::delete_custom_profile(&id);
+                    MainMsg::CustomChargeDeleted(id, result)
+                });
+            }
+            MainMsg::CustomChargeDeleted(id, result) => {
+                self.charge_writes_pending = self.charge_writes_pending.saturating_sub(1);
+                match result {
+                    Ok(was_selected) => {
+                        if self.custom_charge_edit_id.as_deref() == Some(id.as_str()) {
+                            self.custom_charge_editing = false;
+                            self.custom_charge_edit_id = None;
+                        }
+                        self.snap.charge.custom_profiles = charge_limit::list_custom_profiles();
+                        self.snap.charge.custom_profile = self.snap.charge.custom_profiles.first().cloned();
+                        self.error = None;
+                        self.info = Some(if was_selected {
+                            "已删除方案，并自动切回「家用 · 40–70%」".into()
+                        } else {
+                            "已删除自定义充电方案".into()
+                        });
+                    }
+                    Err(e) => self.error = Some(t(&e)),
+                }
+                self.refresh(ctx);
+            }
             MainMsg::CustomChargeDone(res) => {
+                self.charge_writes_pending = self.charge_writes_pending.saturating_sub(1);
                 match res {
                     Ok(msg) => {
                         self.error = None;
@@ -1039,8 +1775,13 @@ impl Component for MainWindow {
             MainMsg::HunterGear(gear) => {
                 let g = gear.clamp(1, 5);
                 self.snap.performance.hunter_gear = g;
+                self.performance_writes_pending = self.performance_writes_pending.saturating_add(1);
                 let arg = g.to_string();
-                self.run_priv_async("hunter-gear", &arg, ctx);
+                let done = ctx.completion();
+                std::thread::spawn(move || {
+                    let res = privileged::run_action("hunter-gear", &arg, true);
+                    let _ = done.complete(MainMsg::HunterGearDone(res));
+                });
                 osd_window::post_popup_dots(
                     osd_window::PopupIcon::PowerHunter,
                     format!("狂战 {g} 档"),
@@ -1048,6 +1789,11 @@ impl Component for MainWindow {
                     (g, 5),
                     None,
                 );
+            }
+            MainMsg::HunterGearDone(res) => {
+                self.performance_writes_pending = self.performance_writes_pending.saturating_sub(1);
+                self.error = res.err().map(|s| t(&s));
+                self.refresh(ctx);
             }
             MainMsg::SetRamTrimTier(tier) => {
                 match crate::features::memory_trim::set_saved_tier(tier) {
@@ -1134,13 +1880,40 @@ impl Component for MainWindow {
             }
             MainMsg::PopupBlocker(msg) => {
                 let main_hwnd = MAIN_HWND.load(Ordering::SeqCst);
+                let summary_may_change = popup_summary_may_change(&msg);
                 let (err, info) = self.popup_blocker_state.update(msg, main_hwnd, ctx);
+                // Only persistence-affecting operations or explicit reloads
+                // invalidate the overview, not typing, expanding or selecting.
+                if summary_may_change {
+                    self.security_state.invalidate_summary();
+                    if self.page == "security" {
+                        self.security_state.queue_summary_refresh(ctx);
+                    }
+                }
                 if err.is_some() {
                     self.error = err;
                 }
                 if info.is_some() {
                     self.info = info;
                 }
+            }
+            MainMsg::PopupReloadDue => {
+                self.popup_reload_timer.take();
+                if self.page == "popup_blocker" && self.popup_detail_dirty {
+                    self.reload_popup_detail();
+                }
+            }
+            MainMsg::Security(msg) => {
+                let (err, info) = self.security_state.update(msg, self.page == "security", ctx);
+                if err.is_some() {
+                    self.error = err;
+                }
+                if info.is_some() {
+                    self.info = info;
+                }
+            }
+            MainMsg::AutoTheme(msg) => {
+                self.auto_theme_state.update(msg, ctx);
             }
             MainMsg::GameMode(msg) => {
                 let (err, info) = self.game_mode_state.update(msg, &mut self.snap, ctx);
@@ -1165,16 +1938,56 @@ impl Component for MainWindow {
                 }
             }
             MainMsg::DownloadDriver { url, title } => {
-                let done = ctx.completion();
-                std::thread::spawn(move || {
-                    let res = drivers::download_package(&url, &title);
-                    let _ = done.complete(MainMsg::DriverDownloadDone(res));
-                });
+                if self.driver_download_cancel.is_none() {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    self.driver_download_cancel = Some(cancel.clone());
+                    let auto_scan = self.security_state.auto_scan_downloads();
+                    self.error = None;
+                    let done = ctx.completion();
+                    self.driver_download_worker = Some(std::thread::spawn(move || {
+                        let res = drivers::download_package_with_detection(&url, &title, &cancel, &auto_scan);
+                        let _ = done.complete(MainMsg::DriverDownloadDone(res));
+                    }));
+                }
             }
-            MainMsg::DriverDownloadDone(res) => match res {
-                Ok(path) => self.info = Some(path),
-                Err(e) => self.error = Some(e),
-            },
+            MainMsg::CancelDriverDownload => {
+                if let Some(cancel) = &self.driver_download_cancel {
+                    cancel.store(true, Ordering::Release);
+                }
+            }
+            MainMsg::DriverDownloadDone(res) => {
+                self.driver_download_cancel = None;
+                self.driver_download_worker.take();
+                match res {
+                    Ok(outcome) => {
+                        use drivers::DownloadStatus::*;
+                        self.error = None;
+                        let key = match outcome.status {
+                            Opened => "Driver downloaded and opened: {0}",
+                            OpenedAfterRuleCheck => "No loaded rule matched; driver opened: {0}",
+                            SavedCancelled => "Saved without opening: cancelled · {0}",
+                            SavedDeferred => "Saved without opening: rule check deferred · {0}",
+                            SavedOptOut => "Saved without opening: rule check disabled during transfer · {0}",
+                            SavedAlreadyAttempted => "Saved without opening: duplicate rule check · {0}",
+                            SavedScanIncomplete => "Saved without opening: rule check incomplete · {0}",
+                            SavedRuleMatch => "Saved without opening: rule matched · {0}",
+                            SavedFileChanged => "Saved without opening: file changed · {0}",
+                            SavedOpenFailed => "Saved but could not open: {0}",
+                        };
+                        let mut detail = tf(key, &[&outcome.path]);
+                        if outcome.path.to_ascii_lowercase().ends_with(".zip") {
+                            detail.push_str("\n");
+                            detail.push_str(&t("ZIP: no Authenticode verification"));
+                        }
+                        self.info = Some(detail);
+                    }
+                    Err(e) if e.starts_with("Driver download canceled") => {
+                        self.error = None;
+                        self.info = Some(if e.contains("package saved at") { e } else { t("Download cancelled.") });
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
             MainMsg::BackupDrivers => {
                 let dir = backup::app_backups_dir().join("Drivers");
                 if drivers::start_backup_async(dir) {
@@ -1275,17 +2088,66 @@ impl Component for MainWindow {
                 );
                 self.refresh(ctx);
             }
-            MainMsg::ThemeSelect(val) => {
-                let _ = crate::state::write_appearance(val, &self.snap.app.backdrop);
-                self.refresh(ctx);
+            MainMsg::ThemeSelect(idx) => {
+                const THEME_OPTIONS: [&str; 3] = ["system", "light", "dark"];
+                let Some(val) = idx.and_then(|i| THEME_OPTIONS.get(i).copied()) else {
+                    return;
+                };
+                let cur = match self.snap.app.theme.as_str() {
+                    "light" => "light",
+                    "dark" => "dark",
+                    _ => "system",
+                };
+                if cur != val {
+                    match crate::state::write_appearance(val, &self.snap.app.backdrop) {
+                        Ok((theme, _, _)) => self.snap.app.theme = theme,
+                        Err(err) => {
+                            self.error = Some(err);
+                            self.theme_revision = self.theme_revision.wrapping_add(1);
+                        }
+                    }
+                    self.refresh(ctx);
+                }
             }
             MainMsg::BackdropSelect(val) => {
-                let _ = crate::state::write_appearance(&self.snap.app.theme, val);
+                if let Err(err) = crate::state::write_appearance(&self.snap.app.theme, val) {
+                    self.error = Some(err);
+                }
                 self.refresh(ctx);
             }
             MainMsg::TrayMenuStyle(val) => {
-                let _ = crate::state::write_tray_menu_style(val);
+                match crate::state::write_tray_menu_style(val) {
+                    Ok(_) => {
+                        self.error = None;
+                        self.info = Some(
+                            "托盘菜单风格已保存，点击右侧「立即重启托盘」可即刻生效".into(),
+                        );
+                    }
+                    Err(e) => self.error = Some(e),
+                }
                 self.refresh(ctx);
+            }
+            MainMsg::RestartTrayDaemon => {
+                if self.tray_restart_in_flight {
+                    return;
+                }
+                self.error = None;
+                self.info = Some("正在重启托盘进程…".into());
+                let done = ctx.completion();
+                self.tray_restart_in_flight = win32::spawn_bg("md-ui-restart-tray", move || {
+                    use win32::TrayRestartOutcome::*;
+                    let res = crate::reactor::request_tray_restart().map(|outcome| match outcome {
+                        Replaced => "托盘进程已重启",
+                        Started => "托盘进程已启动",
+                        Recovered => "已恢复托盘，当前使用经典菜单。可再次重启以应用所选菜单风格",
+                        Pending => "暂未确认托盘交接结果，请稍后检查托盘或重试",
+                    }.into());
+                    let _ = done.complete(MainMsg::TrayRestartDone(res));
+                });
+                if !self.tray_restart_in_flight {
+                    self.info = None;
+                    self.error = Some("无法启动托盘重启工作线程，请重试".into());
+                }
             }
             MainMsg::ToggleTrayMiddleTrim(on) => {
                 match crate::reactor::set_tray_middle_trim_enabled(on) {
@@ -1307,6 +2169,11 @@ impl Component for MainWindow {
                 crate::ui::tray_menu::set_item_placement(id, placement);
                 self.refresh(ctx);
             }
+            MainMsg::ApplyCompactTrayLayout => {
+                crate::ui::tray_menu::apply_compact_layout();
+                self.info = Some("已应用精简托盘布局（保留未知旧项）".into());
+                self.refresh(ctx);
+            }
             MainMsg::DisableAllBackground => {
                 let _ = crate::features::app_profiles::set_enabled(false);
                 schedule::set_enabled(false);
@@ -1315,8 +2182,11 @@ impl Component for MainWindow {
                 let _ = crate::features::keyboard_light::set_off_on_low_battery(false);
                 let _ = crate::features::power_tuning::set_auto_saver(false, false, 0);
                 let _ = display::set_auto_rate(false);
-                self.error = None;
-                self.info = Some(t("All background triggers disabled. Hardware settings stay manual."));
+                let theme_result=crate::features::auto_theme::settings::disable_background();
+                match theme_result{
+                    Ok(())=>{self.error=None;self.info=Some(t("All background triggers disabled. Hardware settings stay manual."));}
+                    Err(e)=>{self.info=None;self.error=Some(e);}
+                }
                 self.refresh(ctx);
             }
             MainMsg::ToggleKbOffOnLock(on) => {
@@ -1481,7 +2351,7 @@ impl Component for MainWindow {
                 if let Some(p) = path_opt {
                     match backup::import_from(std::path::Path::new(&p)) {
                         Ok(n) => {
-                            self.info = Some(format!("{} ({n})", t("Restore settings")));
+                            self.info = Some(format!("{} ({n}). {}", t("Restore settings"),t("Restored automatic theme schedules need to be enabled again.")));
                             self.refresh(ctx);
                         }
                         Err(e) => self.error = Some(e),
@@ -1574,7 +2444,7 @@ impl Component for MainWindow {
                 self.run_priv_async("lid-power-on", val, ctx);
             }
             MainMsg::RebootToUefi => {
-                self.run_priv("reboot-uefi", "true", ctx);
+                self.run_priv_async("reboot-uefi", "true", ctx);
             }
             MainMsg::ResetGpuDriver => {
                 if let Err(e) = win32::reset_gpu_driver() {
@@ -1599,12 +2469,54 @@ impl Component for MainWindow {
                     self.refresh(ctx);
                 }
             }
+            MainMsg::SleepHibernateDcIdx(opt) => {
+                if let Some(idx) = opt {
+                    let secs = match idx {
+                        1 => 1800,
+                        2 => 3600,
+                        3 => 7200,
+                        _ => 0,
+                    };
+                    if secs == self.snap.power_tuning.sleep_hibernate_dc_secs {
+                        return;
+                    }
+                    if let Err(e) =
+                        crate::features::power_tuning::set_sleep_hibernate_dc_secs(secs)
+                    {
+                        self.error = Some(e);
+                    } else {
+                        self.error = None;
+                        self.refresh(ctx);
+                    }
+                }
+            }
             MainMsg::BatterySaverThreshold(pct) => {
                 if let Err(e) = crate::features::power_tuning::set_battery_saver_threshold(pct) {
                     self.error = Some(e);
                 } else {
                     self.error = None;
                     self.refresh(ctx);
+                }
+            }
+            MainMsg::BatterySaverThresholdIdx(opt) => {
+                if let Some(idx) = opt {
+                    let pct = match idx {
+                        1 => 20,
+                        2 => 30,
+                        3 => 100,
+                        _ => 0,
+                    };
+                    if pct == self.snap.power_tuning.battery_saver_threshold {
+                        return;
+                    }
+                    if let Err(e) =
+                        crate::features::power_tuning::set_battery_saver_threshold(pct)
+                    {
+                        self.error = Some(e);
+                    } else {
+                        self.error = None;
+                        self.refresh(ctx);
+                    }
                 }
             }
             MainMsg::ToggleAutoSaver(on) => {
@@ -1644,6 +2556,30 @@ impl Component for MainWindow {
                 } else {
                     self.error = None;
                     self.refresh(ctx);
+                }
+            }
+            MainMsg::AutoSaverDimDeltaIdx(opt) => {
+                if let Some(idx) = opt {
+                    let delta = match idx {
+                        1 => 15,
+                        2 => 20,
+                        3 => 30,
+                        _ => 0,
+                    };
+                    let pt = &self.snap.power_tuning;
+                    if delta == pt.auto_saver_dim_delta {
+                        return;
+                    }
+                    if let Err(e) = crate::features::power_tuning::set_auto_saver(
+                        pt.auto_saver_enabled,
+                        pt.auto_saver_disable_turbo,
+                        delta,
+                    ) {
+                        self.error = Some(e);
+                    } else {
+                        self.error = None;
+                        self.refresh(ctx);
+                    }
                 }
             }
             MainMsg::ToggleExternalOnly(on) => {
@@ -1756,7 +2692,7 @@ impl Component for MainWindow {
                                 if c == 0 {
                                     Ok("已恢复官方 OSD 与管家服务。".to_string())
                                 } else {
-                                    Err(format!("提权恢复失败 (退出码 {c})"))
+                                    Err(format!("官方组件恢复未完成，已保留恢复记录。请检查安装日志并使用原接管账户重试（退出码 {c}）"))
                                 }
                             })
                         };
@@ -1853,7 +2789,15 @@ impl Component for MainWindow {
                 }
             }
         }
-        if self.info != prev_info {
+        let notice = self.auto_theme_state.take_notice();
+        let restart_info_timer = notice.is_some();
+        if let Some((severity, message)) = notice {
+            self.info = Some(message);
+            self.info_severity = severity;
+        } else if self.info != prev_info {
+            self.info_severity = InfoBarSeverity::Informational;
+        }
+        if restart_info_timer || self.info != prev_info {
             if self.info.is_some() {
                 self.toast_seq = self.toast_seq.wrapping_add(1);
                 let seq = self.toast_seq;
@@ -1885,7 +2829,7 @@ impl Component for MainWindow {
                 } else {
                     WindowTheme::Light
                 })
-                .initial_placement(crate::ui::osd_window::centered_placement(1040.0, 740.0))
+                .initial_placement(crate::ui::osd_window::centered_placement(1040.0, 740.0).into())
                 .constraints(WindowConstraints {
                     min_width: Some(720.0),
                     min_height: Some(500.0),
@@ -1893,9 +2837,134 @@ impl Component for MainWindow {
                 }),
         );
 
+        if self.snap.0.is_none() {
+            // Keep navigation and non-hardware tool pages interactive even while hardware queries run (U01).
+            let loading_nav = vec![
+                ("home", "主页概览".into(), "\u{E80F}"),
+                ("security", t("Security Center"), "\u{EA18}"),
+                ("popup_blocker", t("Popup blocker"), "\u{F140}"),
+            ];
+            let mut menu_views = Vec::new();
+            for (id, label, glyph) in &loading_nav {
+                menu_views.push(keyed(
+                    *id,
+                    NavigationViewItem::new()
+                        .tag(*id)
+                        .content(label.clone())
+                        .icon(Icon::font(*glyph))
+                        .is_selected(nav_parent(&self.page) == *id),
+                ));
+            }
+            let page_body: View = if self.page == "popup_blocker" {
+                let mut children: Vec<View> = vec![TextBlock::new()
+                    .text(t("Popup blocker"))
+                    .font_size(28.0)
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .into()];
+                children.extend(self.popup_blocker_state.render(ctx, colors));
+                ScrollViewer::new()
+                    .content(
+                        Border::new()
+                            .padding(Thickness::new(24.0, 16.0, 24.0, 24.0))
+                            .content(StackPanel::new().spacing(12.0).children(children)),
+                    )
+                    .into()
+            } else if self.page == "security" {
+                let mut children: Vec<View> = vec![TextBlock::new()
+                    .text(t("Security Center"))
+                    .font_size(28.0)
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .into()];
+                children.extend(self.security_state.render(ctx, colors));
+                ScrollViewer::new()
+                    .content(
+                        Border::new()
+                            .padding(Thickness::new(24.0, 16.0, 24.0, 24.0))
+                            .content(StackPanel::new().spacing(12.0).children(children)),
+                    )
+                    .into()
+            } else {
+                StackPanel::new()
+                    .spacing(16.0)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children((
+                        ProgressRing::new().is_active(true).is_indeterminate(true).width(32.0).height(32.0),
+                        TextBlock::new()
+                            .text(t(if self.bootstrap_slow {
+                                "Device status is taking longer than expected. You can close this window."
+                            } else {
+                                "Loading device status…"
+                            }))
+                            .font_size(16.0)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .max_width(400.0),
+                    ))
+                    .into()
+            };
+            let title_icon: View = match Image::new().source_file(&input.logo_path) {
+                Ok(img) => img
+                    .width(18.0)
+                    .height(18.0)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .into(),
+                Err(_) => FontIcon::new()
+                    .glyph("\u{E7F8}")
+                    .font_size(14.0)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .into(),
+            };
+            let title_header = StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.0)
+                .margin(Thickness::new(4.0, 0.0, 8.0, 0.0))
+                .vertical_alignment(VerticalAlignment::Center)
+                .children((
+                    title_icon,
+                    TextBlock::new()
+                        .text("MagicDeck")
+                        .font_size(12.5)
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .vertical_alignment(VerticalAlignment::Center),
+                    TextBlock::new()
+                        .text(crate::maintenance::version::tag())
+                        .font_size(11.0)
+                        .foreground(colors.tertiary)
+                        .vertical_alignment(VerticalAlignment::Center),
+                ));
+            let nav = NavigationView::new()
+                .pane_display_mode(NavigationViewPaneDisplayMode::Left)
+                .is_settings_visible(false)
+                .is_back_button_visible(NavigationViewBackButtonVisible::Collapsed)
+                .is_pane_toggle_button_visible(false)
+                .is_pane_open(self.nav_pane_open)
+                .open_pane_length(228.0)
+                .on_is_pane_open_changed(ctx.callback(|open: bool| MainMsg::SetNavPaneOpen(open)))
+                .keyed_menu_items(menu_views)
+                .on_selected_tag_changed(
+                    ctx.callback(|tag: Option<Rc<str>>| MainMsg::NavigationSelected(tag.map(|s| s.to_string()))),
+                )
+                .content(page_body)
+                .grid_row(1);
+            let title_bar = TitleBar::new()
+                .preferred_height(WindowTitleBarHeight::Standard)
+                .is_back_button_visible(false)
+                .is_pane_toggle_button_visible(true)
+                .on_pane_toggle_requested(ctx.message(MainMsg::ToggleNavPane))
+                .left_header(title_header)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .grid_row(0);
+            return Grid::new()
+                .rows([GridLength::Auto, GridLength::Star(1.0)])
+                .children((title_bar, nav))
+                .into();
+        }
+
         let nav_items = build_nav_items(&self.snap);
         let page_title = if self.page == "system" {
             t("Settings")
+        } else if self.page == "popup_blocker" {
+            t("Popup blocker")
         } else {
             nav_items
                 .iter()
@@ -1912,7 +2981,7 @@ impl Component for MainWindow {
                     .tag(id)
                     .content(label)
                     .icon(Icon::font(glyph))
-                    .is_selected(self.page == id),
+                    .is_selected(nav_parent(&self.page) == id),
             ));
         }
         let footer_views = vec![keyed(
@@ -1925,7 +2994,19 @@ impl Component for MainWindow {
         )];
 
         let mut page_children: Vec<View> = Vec::new();
-        if self.page == "system" && self.tray_customize_open {
+        if self.page == "popup_blocker" {
+            page_children.push(
+                TextBlock::new().text(page_title).font_size(28.0)
+                    .font_weight(FontWeight::SEMI_BOLD).into(),
+            );
+            if let Some(desc) = page_description(&self.page) {
+                page_children.push(
+                    TextBlock::new().text(desc).font_size(14.0)
+                        .foreground(colors.secondary)
+                        .text_wrapping(TextWrapping::Wrap).into(),
+                );
+            }
+        } else if self.page == "system" && self.tray_customize_open {
             page_children.push(
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
@@ -2024,7 +3105,7 @@ impl Component for MainWindow {
                 InfoBar::new()
                     .is_open(true)
                     .is_closable(true)
-                    .severity(InfoBarSeverity::Informational)
+                    .severity(self.info_severity)
                     .message(info.clone())
                     .on_closed(ctx.message(MainMsg::DismissInfo)),
             ));
@@ -2042,7 +3123,8 @@ impl Component for MainWindow {
             }
         }
 
-        let mut host_children: Vec<KeyedView> = vec![keyed("page-scroll", scroll)];
+        let mut host_children: Vec<KeyedView> =
+            vec![keyed(format!("page-scroll-{}", self.page), scroll)];
         if !toast_items.is_empty() {
             host_children.push(keyed(
                 "page-toasts",
@@ -2099,7 +3181,7 @@ impl Component for MainWindow {
             .keyed_menu_items(menu_views)
             .keyed_footer_menu_items(footer_views)
             .on_selected_tag_changed(
-                ctx.callback(|tag: Option<Rc<str>>| MainMsg::Navigate(tag.map(|s| s.to_string()))),
+                ctx.callback(|tag: Option<Rc<str>>| MainMsg::NavigationSelected(tag.map(|s| s.to_string()))),
             )
             .content(content)
             .grid_row(1);
@@ -2122,37 +3204,148 @@ impl Component for MainWindow {
                 root = root.content_dialog(dialog);
             }
         }
+        if self.page == "security" {
+            if let Some(dialog) = self.security_state.confirm_dialog(ctx) {
+                root = root.content_dialog(dialog);
+            }
+        }
         root
     }
 }
 
 impl MainWindow {
-    fn on_enter_page(&mut self, ctx: &ComponentContext<Self>) {
-        if !is_sensor_page(&self.page) {
-            crate::hardware::gpu_load::release_gpu_pdh();
-        }
-        match self.page.as_str() {
-            "home" => self.popup_blocker_state.ensure_loaded(),
-            "drivers" if self.driver_catalog.is_none() && !self.drivers_loading => {
-                self.start_drivers(ctx);
-            }
-            "popup_blocker" => self.popup_blocker_state.ensure_loaded(),
-            "game_mode" => self.game_mode_state.ensure_loaded(ctx),
-            _ => {}
+    fn enqueue_charge_write(
+        &mut self,
+        ctx: &ComponentContext<Self>,
+        job: impl FnOnce() -> MainMsg + Send + 'static,
+    ) {
+        let done = ctx.completion();
+        if charge_limit::enqueue_charge(move || {
+            let _ = done.complete(job());
+        }) {
+            self.charge_writes_pending = self.charge_writes_pending.saturating_add(1);
+        } else {
+            self.error = Some(t("Could not start the charge settings task. Please try again."));
         }
     }
 
-    fn run_priv(&mut self, action: &'static str, arg: &str, ctx: &ComponentContext<Self>) -> bool {
-        match privileged::run_action(action, arg, true) {
-            Ok(()) => {
-                self.error = None;
-                self.refresh(ctx);
-                true
+    fn start_gpu_oc_worker(&mut self, ctx: &ComponentContext<Self>, core: i32, memory: i32) {
+        self.info = None;
+        let done = ctx.completion();
+        let started = submit_gpu_oc(
+            &mut self.gpu_oc_draft,
+            &mut self.gpu_oc_in_flight,
+            GpuOffsets { core, memory },
+            || {
+                win32::spawn_bg("md-ui-gpu-oc", move || {
+                    let result = privileged::run_action("gpu-oc", &format!("{core},{memory}"), true);
+                    let _ = done.complete(MainMsg::GpuOcWorkerDone {
+                        applied: (core, memory),
+                        result,
+                    });
+                })
+            },
+        );
+        self.error = (!started).then(|| "无法启动 GPU 超频工作线程，请重试".into());
+    }
+
+    fn navigate_to(&mut self, page: &str, ctx: &ComponentContext<Self>) {
+        let normalized = normalize_page(page);
+        if normalized == self.page {
+            return;
+        }
+        self.security_focus_timer.take();
+        self.page = normalized;
+        self.error = None;
+        self.info = None;
+        self.on_enter_page(ctx);
+        if let Some(domain) = domain_for_page(&self.page) {
+            self.request_domain_refresh(domain, ctx);
+        } else if refresh_on_page_entry(&self.page) {
+            self.request_snapshot(ctx, false);
+        }
+    }
+
+    fn request_domain_refresh(&mut self, domain: SnapshotDomain, ctx: &ComponentContext<Self>) {
+        self.domain_refresh_gen = self.domain_refresh_gen.wrapping_add(1);
+        let gen = self.domain_refresh_gen;
+        let done = ctx.completion();
+        win32::spawn_bg("md-ui-domain-snap", move || {
+            let start = Instant::now();
+            if domain == SnapshotDomain::System {
+                crate::maintenance::autostart::invalidate_cache();
+            } else if domain == SnapshotDomain::Performance {
+                crate::features::power_tuning::invalidate_state_cache();
             }
-            Err(e) => {
-                self.error = Some(t(&e));
-                false
+            let patch = collect_domain_patch(domain);
+            if std::env::var_os("MAGICDECK_PERF_LOG").is_some() {
+                crate::maintenance::logger::info(&format!(
+                    "domain snapshot {:?}: {} ms",
+                    domain,
+                    start.elapsed().as_millis()
+                ));
             }
+            let _ = done.complete(MainMsg::DomainPatchReady { gen, patch });
+        });
+    }
+
+    fn invalidate_popup_views(&mut self, ctx: &ComponentContext<Self>) {
+        self.security_state.invalidate_summary();
+        self.popup_detail_dirty = true;
+        if self.page == "security" {
+            self.security_state.queue_summary_refresh(ctx);
+        } else if self.page == "popup_blocker" && self.popup_reload_timer.is_none() {
+            self.popup_reload_timer = Some(ctx.set_timeout(
+                Duration::from_millis(150), MainMsg::PopupReloadDue,
+            ));
+        }
+    }
+
+    fn reload_popup_detail(&mut self) {
+        self.popup_reload_timer.take();
+        if self.popup_detail_loaded {
+            self.popup_blocker_state.reload_from_disk();
+        } else {
+            self.popup_blocker_state.ensure_loaded();
+            self.popup_detail_loaded = true;
+        }
+        self.popup_detail_dirty = false;
+    }
+
+    fn on_enter_page(&mut self, ctx: &ComponentContext<Self>) {
+        if !is_sensor_page(&self.page) {
+            crate::hardware::gpu_load::release_gpu_pdh();
+            win32::note_gpu_consumer_idle();
+        }
+        match self.page.as_str() {
+            "home" => {},
+            "security" => self.security_state.enter(ctx),
+            "auto_theme" => self.auto_theme_state.enter(),
+            "drivers" if self.driver_catalog.is_none() && !self.drivers_loading => {
+                self.start_drivers(ctx);
+            }
+            "popup_blocker" => {
+                if !self.popup_detail_loaded || self.popup_detail_dirty {
+                    self.reload_popup_detail();
+                }
+                if registry::read_hkcu_flag(registry::H_SUPER_KEY, "PopupBlocker.PendingPick")
+                    == Some(true)
+                {
+                    let _ = registry::write_hkcu_flag(
+                        registry::H_SUPER_KEY,
+                        "PopupBlocker.PendingPick",
+                        None,
+                    );
+                    let main_hwnd = MAIN_HWND.load(Ordering::SeqCst);
+                    let _ = self.popup_blocker_state.update(
+                        super::popup_blocker_page::PopupBlockerMsg::StartPicker,
+                        main_hwnd,
+                        ctx,
+                    );
+                }
+            }
+            "game_mode" => self.game_mode_state.ensure_loaded(ctx),
+            _ => {}
         }
     }
 
@@ -2160,7 +3353,7 @@ impl MainWindow {
         self.error = None;
         let arg_owned = arg.to_string();
         let done = ctx.completion();
-        std::thread::spawn(move || {
+        win32::spawn_bg("md-ui-priv", move || {
             let res = privileged::run_action(action, &arg_owned, true);
             let _ = done.complete(MainMsg::PrivDone(res));
         });
@@ -2170,22 +3363,60 @@ impl MainWindow {
         self.error = None;
         let arg_owned = arg.to_string();
         let done = ctx.completion();
-        std::thread::spawn(move || {
+        win32::spawn_bg("md-ui-priv", move || {
             let res = privileged::run_action(action, &arg_owned, true);
             let _ = done.complete(MainMsg::PrivDoneQuiet(res));
         });
     }
 
-    fn start_snapshot(ctx: &ComponentContext<Self>, with_sensors: bool) {
+    fn start_snapshot(
+        ctx: &ComponentContext<Self>,
+        snapshots: &mut RefreshQueue,
+        kind: RefreshKind,
+    ) -> bool {
         let done = ctx.completion();
-        std::thread::spawn(move || {
-            let _ = done.complete(MainMsg::SnapshotReady(collect_snapshot(with_sensors)));
-        });
+        start_queued_snapshot(snapshots, || {
+            win32::spawn_bg("md-ui-snap", move || {
+                let start = Instant::now();
+                let msg = match kind {
+                    RefreshKind::Bootstrap | RefreshKind::Full => {
+                        crate::hardware::sensors::invalidate_full_cache();
+                        crate::maintenance::autostart::invalidate_cache();
+                        crate::features::power_tuning::invalidate_state_cache();
+                        MainMsg::SnapshotReady(collect_snapshot(true))
+                    }
+                    RefreshKind::Telemetry => MainMsg::TelemetryReady(collect_live_snapshot()),
+                };
+                if std::env::var_os("MAGICDECK_PERF_LOG").is_some() {
+                    crate::maintenance::logger::info(&format!(
+                        "snapshot {:?}: {} ms", kind, start.elapsed().as_millis()
+                    ));
+                }
+                let _ = done.complete(msg);
+            })
+        })
+    }
+
+    fn request_bootstrap(&mut self, ctx: &ComponentContext<Self>, force: bool) {
+        if self.snapshots.request(force) {
+            self.sensor_timer = if Self::start_snapshot(ctx, &mut self.snapshots, RefreshKind::Bootstrap) {
+                None
+            } else {
+                Some(ctx.set_timeout(Duration::from_secs(3), MainMsg::RetryBootstrap))
+            };
+        }
+    }
+
+    fn start_refresh_snapshot(&mut self, ctx: &ComponentContext<Self>, kind: RefreshKind) {
+        if Self::start_snapshot(ctx, &mut self.snapshots, kind) && kind == RefreshKind::Full {
+            self.last_full_refresh = Instant::now();
+        }
     }
 
     fn request_snapshot(&mut self, ctx: &ComponentContext<Self>, periodic: bool) {
         if self.snapshots.request(!periodic) {
-            Self::start_snapshot(ctx, periodic);
+            let kind = choose_refresh(periodic, self.last_full_refresh.elapsed());
+            self.start_refresh_snapshot(ctx, kind);
         }
     }
 
@@ -2242,6 +3473,8 @@ impl MainWindow {
                 self.render_input_merged(ctx, c)
             }
             "cleaner" | "cleanup" => self.cleaner_state.render(ctx, c),
+            "security" => self.security_state.render(ctx, c),
+            "auto_theme" => self.auto_theme_state.render(ctx, c),
             "popup_blocker" | "popup" => self.popup_blocker_state.render(ctx, c),
             "game_mode" | "gamemode" => self.game_mode_state.render(&self.snap, ctx, c),
             "drivers" => self.render_drivers(ctx, c),
@@ -2261,7 +3494,7 @@ impl MainWindow {
                 snap: &self.snap,
                 ram_trimming: self.ram_trimming,
                 cleaner_summary: self.cleaner_state.home_summary(),
-                popup_summary: self.popup_blocker_state.home_summary(),
+                security_summary: self.security_state.home_summary(),
                 drivers_summary,
             },
             ctx,
@@ -2391,91 +3624,480 @@ impl MainWindow {
 
     fn render_charge(&self, ctx: &mut ViewContext<Self>, c: UiColors) -> Vec<View> {
         let s = &self.snap;
-        let cur = s.charge.current.as_deref().or(s.charge.chosen.as_deref());
-        let presets = vec![
+        let sel_id = s
+            .charge
+            .selected_id
+            .as_deref()
+            .or(s.charge.current.as_deref())
+            .or(s.charge.chosen.as_deref());
+        let custom_profiles = &s.charge.custom_profiles;
+        let selected_custom = sel_id
+            .and_then(|id| custom_profiles.iter().find(|p| p.id == id));
+        let custom_selected = selected_custom.is_some();
+
+        // Top battery & active charge scheme summary card
+        let active_scheme_label = if s.charge.once {
+            "单次满充至 100%（拔电自动恢复原方案）".to_string()
+        } else if let Some(p) = selected_custom {
+            format!("{} · {}–{}%", p.name, p.start, p.end)
+        } else {
+            match sel_id {
+                Some("Home") => t("Home · 40–70%"),
+                Some("Office") => t("Office · 70–90%"),
+                Some("Travel") => t("Travel · 95–100%"),
+                Some("Off") => t("Off · always 100%"),
+                _ => "未读取到硬件方案".to_string(),
+            }
+        };
+
+        let mut power_meta_parts: Vec<String> = Vec::new();
+        if s.power.charging {
+            power_meta_parts.push(t("Charging"));
+        } else if s.power.plugged_in {
+            power_meta_parts.push("已接通电源".to_string());
+        } else {
+            power_meta_parts.push(t("On battery"));
+        }
+        if let Some(w) = s.battery_watts {
+            if w.abs() >= 0.05 {
+                power_meta_parts.push(format!("{:.1} W", w.abs()));
+            }
+        }
+        if s.power.plugged_in {
+            if let Some(cw) = s.sensors.charger_watts {
+                power_meta_parts.push(format!("电源 {cw} W"));
+            }
+            if s.power.charging {
+                if let (Some(cur_pct), Some(bh), Some(w)) =
+                    (s.power.percent, &s.battery_health, s.battery_watts)
+                {
+                    let target_pct = charge_limit::effective_target_percent(
+                        s.charge.once,
+                        s.charge.current.as_deref().or(s.charge.chosen.as_deref()),
+                        Some(s.charge.custom_end),
+                        s.sensors.charge_end,
+                    );
+                    if let Some(mins) =
+                        charge_limit::estimate_charge_minutes(cur_pct, target_pct, bh.full_mwh, w)
+                    {
+                        if mins >= 60 {
+                            power_meta_parts.push(format!(
+                                "约 {} 小时 {} 分充至 {}%",
+                                mins / 60,
+                                mins % 60,
+                                target_pct
+                            ));
+                        } else if mins > 0 {
+                            power_meta_parts.push(format!("约 {mins} 分钟充至 {target_pct}%"));
+                        }
+                    }
+                }
+            }
+        }
+
+        let health_line = if let Some(bh) = &s.battery_health {
+            let full_wh = format!("{:.1}", bh.full_mwh as f64 / 1000.0);
+            let des_wh = format!("{:.1}", bh.designed_mwh as f64 / 1000.0);
+            let mut txt = format!(
+                "电池健康 {}% · {full_wh} / {des_wh} Wh",
+                bh.health_percent
+            );
+            if let Some(cycles) = bh.cycles {
+                txt.push_str(&format!(" · {cycles} 次循环"));
+            }
+            Some(txt)
+        } else {
+            None
+        };
+
+        let pct_txt = s
+            .power
+            .percent
+            .map(|v| format!("{v}%"))
+            .unwrap_or_else(|| "—".into());
+        let pct_label = TextBlock::new()
+            .text(pct_txt)
+            .font_size(15.0)
+            .font_weight(FontWeight::SEMI_BOLD)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center);
+        let pct_ring: View = if let Some(pct) = s.power.percent {
+            Grid::new()
+                .width(62.0)
+                .height(62.0)
+                .children((
+                    ProgressRing::new()
+                        .is_indeterminate(false)
+                        .minimum(0.0)
+                        .maximum(100.0)
+                        .value(pct as f64)
+                        .width(62.0)
+                        .height(62.0),
+                    pct_label,
+                ))
+                .into()
+        } else {
+            Grid::new()
+                .width(62.0)
+                .height(62.0)
+                .children((pct_label,))
+                .into()
+        };
+
+        let mut summary_lines: Vec<View> = vec![
+            TextBlock::new()
+                .text(format!("当前方案：{active_scheme_label}"))
+                .font_size(15.0)
+                .font_weight(FontWeight::SEMI_BOLD)
+                .text_wrapping(TextWrapping::Wrap)
+                .into(),
+            TextBlock::new()
+                .text(power_meta_parts.join(" · "))
+                .font_size(13.0)
+                .foreground(c.secondary)
+                .text_wrapping(TextWrapping::Wrap)
+                .into(),
+        ];
+        if let Some(hl) = health_line {
+            summary_lines.push(
+                TextBlock::new()
+                    .text(hl)
+                    .font_size(12.0)
+                    .foreground(c.tertiary)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .into(),
+            );
+        }
+        let summary_card: View = Border::new()
+            .background(Brush::Theme(ThemeBrush::CardBackground))
+            .border_brush(Brush::Theme(ThemeBrush::CardStroke))
+            .border_thickness(Thickness::uniform(1.0))
+            .corner_radius(8.0)
+            .padding(Thickness::new(18.0, 14.0, 18.0, 14.0))
+            .content(
+                Grid::new()
+                    .columns([GridLength::Star(1.0), GridLength::Auto])
+                    .column_spacing(14.0)
+                    .children((
+                        StackPanel::new()
+                            .spacing(4.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(0)
+                            .children(summary_lines),
+                        Border::new()
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(1)
+                            .content(pct_ring),
+                    )),
+            )
+            .into();
+
+        let mut presets = vec![
             choice_row(
                 &t("Home · 40–70%"),
                 Some(&t("Best for a laptop that lives on the charger: the battery stays in its gentlest range.")),
-                cur == Some("Home"),
+                !s.charge.once && sel_id == Some("Home"),
                 c,
                 ctx.message(MainMsg::ChargePreset("Home")),
             ),
             choice_row(
                 &t("Office · 70–90%"),
                 Some(&t("More charge for meetings away from the desk, still easier on the battery.")),
-                cur == Some("Office"),
+                !s.charge.once && sel_id == Some("Office"),
                 c,
                 ctx.message(MainMsg::ChargePreset("Office")),
             ),
             choice_row(
                 &t("Travel · 95–100%"),
                 Some(&t("Full battery for a day on the road.")),
-                cur == Some("Travel"),
+                !s.charge.once && sel_id == Some("Travel"),
                 c,
                 ctx.message(MainMsg::ChargePreset("Travel")),
             ),
             choice_row(
                 &t("Off · always 100%"),
                 Some(&t("No limit: the battery charges fully every time.")),
-                cur == Some("Off"),
+                !s.charge.once && sel_id == Some("Off"),
                 c,
                 ctx.message(MainMsg::ChargePreset("Off")),
             ),
         ];
 
-        let usable_once = s.charge.once
-            || matches!(
-                s.charge.chosen.as_deref(),
-                Some("Home" | "Office" | "Travel")
+        // Custom named charge schemes aligned identically with built-in rows (no double padding).
+        for p in custom_profiles {
+            let is_sel = !s.charge.once && sel_id == Some(p.id.as_str());
+            let radio: View = if is_sel {
+                Border::new()
+                    .width(18.0)
+                    .height(18.0)
+                    .corner_radius(9.0)
+                    .border_brush(c.accent)
+                    .border_thickness(Thickness::uniform(5.0))
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .grid_column(0)
+                    .into()
+            } else {
+                Border::new()
+                    .width(18.0)
+                    .height(18.0)
+                    .corner_radius(9.0)
+                    .border_brush(c.control_stroke)
+                    .border_thickness(Thickness::uniform(1.5))
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .grid_column(0)
+                    .into()
+            };
+            let row_label = format!("{} · {}–{}%", p.name, p.start, p.end);
+            let row_sub = format!("自定义方案 · 低于 {}% 开始充电，充至 {}% 停止", p.start, p.end);
+            let id_apply = p.id.clone();
+            let id_edit = p.id.clone();
+            let id_del = p.id.clone();
+            let row: View = Grid::new()
+                .columns([GridLength::Star(1.0), GridLength::Auto])
+                .column_spacing(8.0)
+                .children((
+                    Border::new()
+                        .pointer_cursor(InputSystemCursorShape::Hand)
+                        .grid_column(0)
+                        .content(
+                            Button::new()
+                                .style(ButtonStyle::Subtle)
+                                .horizontal_alignment(HorizontalAlignment::Stretch)
+                                .horizontal_content_alignment(HorizontalAlignment::Stretch)
+                                .padding(Thickness::new(18.0, 13.0, 12.0, 13.0))
+                                .on_click(ctx.message(MainMsg::ApplySavedCustomCharge(id_apply)))
+                                .content(
+                                    Grid::new()
+                                        .columns([GridLength::Auto, GridLength::Star(1.0)])
+                                        .column_spacing(14.0)
+                                        .children((
+                                            radio,
+                                            StackPanel::new()
+                                                .spacing(2.0)
+                                                .vertical_alignment(VerticalAlignment::Center)
+                                                .grid_column(1)
+                                                .children((
+                                                    TextBlock::new()
+                                                        .text(row_label)
+                                                        .font_size(14.0),
+                                                    TextBlock::new()
+                                                        .text(row_sub)
+                                                        .font_size(12.0)
+                                                        .foreground(c.secondary)
+                                                        .text_wrapping(TextWrapping::Wrap),
+                                                )),
+                                        )),
+                                ),
+                        ),
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(6.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .margin(Thickness::new(0.0, 0.0, 14.0, 0.0))
+                        .grid_column(1)
+                        .children((
+                            compact_btn(
+                                "编辑",
+                                false,
+                                true,
+                                ctx.message(MainMsg::OpenCustomChargeEditor(Some(id_edit))),
+                            ),
+                            compact_btn(
+                                "删除",
+                                false,
+                                self.charge_writes_pending == 0,
+                                ctx.message(MainMsg::DeleteCustomCharge(id_del)),
+                            ),
+                        )),
+                ))
+                .into();
+            presets.push(row);
+        }
+
+        if !self.custom_charge_editing
+            && custom_profiles.len() < charge_limit::MAX_CUSTOM_PROFILES
+        {
+            let count_hint = if custom_profiles.is_empty() {
+                format!(
+                    "可创建最多 {} 个自定义命名充电方案，与内置方案及托盘菜单同步",
+                    charge_limit::MAX_CUSTOM_PROFILES
+                )
+            } else {
+                format!(
+                    "已保存 {} / {} 个自定义方案",
+                    custom_profiles.len(),
+                    charge_limit::MAX_CUSTOM_PROFILES
+                )
+            };
+            presets.push(button_row(
+                "＋ 新建自定义充电方案",
+                Some(&count_hint),
+                "新建方案",
+                true,
+                c,
+                ctx.message(MainMsg::OpenCustomChargeEditor(None)),
+            ));
+        }
+
+        if self.custom_charge_editing {
+            let start_p = self.custom_charge_start;
+            let end_p = self.custom_charge_end;
+            let editing_existing = self.custom_charge_edit_id.as_deref().and_then(|id| {
+                custom_profiles.iter().find(|p| p.id == id)
+            });
+            let editing_active = editing_existing
+                .is_some_and(|p| sel_id == Some(p.id.as_str()));
+            let range_changed = editing_existing
+                .is_none_or(|p| p.start != start_p || p.end != end_p);
+            let editor_title = if editing_existing.is_some() {
+                "编辑自定义充电方案"
+            } else {
+                "新建自定义充电方案"
+            };
+
+            let quick_chips = StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .children((
+                    TextBlock::new()
+                        .text("常用区间：")
+                        .font_size(12.0)
+                        .foreground(c.secondary)
+                        .vertical_alignment(VerticalAlignment::Center),
+                    compact_btn(
+                        "40–80%",
+                        start_p == 40 && end_p == 80,
+                        true,
+                        ctx.message(MainMsg::CustomChargePreset { start: 40, end: 80 }),
+                    ),
+                    compact_btn(
+                        "50–80%",
+                        start_p == 50 && end_p == 80,
+                        true,
+                        ctx.message(MainMsg::CustomChargePreset { start: 50, end: 80 }),
+                    ),
+                    compact_btn(
+                        "60–85%",
+                        start_p == 60 && end_p == 85,
+                        true,
+                        ctx.message(MainMsg::CustomChargePreset { start: 60, end: 85 }),
+                    ),
+                    compact_btn(
+                        "75–95%",
+                        start_p == 75 && end_p == 95,
+                        true,
+                        ctx.message(MainMsg::CustomChargePreset { start: 75, end: 95 }),
+                    ),
+                ));
+
+            let editor_actions: View = if editing_active && !range_changed {
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(8.0)
+                    .children((
+                        Button::new()
+                            .style(ButtonStyle::Accent)
+                            .content("保存名称")
+                            .on_click(ctx.message(MainMsg::SaveCustomCharge)),
+                        Button::new()
+                            .content("取消")
+                            .on_click(ctx.message(MainMsg::CancelCustomChargeEditor)),
+                    ))
+                    .into()
+            } else if editing_active {
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(8.0)
+                    .children((
+                        Button::new()
+                            .style(ButtonStyle::Accent)
+                            .content("保存并应用")
+                            .on_click(ctx.message(MainMsg::SaveAndApplyCustomCharge)),
+                        Button::new()
+                            .content("取消")
+                            .on_click(ctx.message(MainMsg::CancelCustomChargeEditor)),
+                    ))
+                    .into()
+            } else {
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(8.0)
+                    .children((
+                        Button::new()
+                            .content("仅保存")
+                            .on_click(ctx.message(MainMsg::SaveCustomCharge)),
+                        Button::new()
+                            .style(ButtonStyle::Accent)
+                            .content("保存并启用")
+                            .on_click(ctx.message(MainMsg::SaveAndApplyCustomCharge)),
+                        Button::new()
+                            .content("取消")
+                            .on_click(ctx.message(MainMsg::CancelCustomChargeEditor)),
+                    ))
+                    .into()
+            };
+            presets.push(
+                Border::new()
+                    .padding(Thickness::new(18.0, 12.0, 18.0, 14.0))
+                    .content(
+                        StackPanel::new().spacing(10.0).children((
+                            TextBlock::new()
+                                .text(editor_title)
+                                .font_size(14.0)
+                                .font_weight(FontWeight::SEMI_BOLD),
+                            TextBox::new()
+                                .placeholder_text("方案名称（例如：工位常插电、夜间养护）")
+                                .text(self.custom_charge_name_draft.clone())
+                                .on_text_changed(ctx.callback(|v: Rc<str>| MainMsg::CustomChargeName(v.to_string()))),
+                            quick_chips,
+                            stepper_row(
+                                "开始充电阈值",
+                                Some("30% – 95%（电量低于此值时启动充电）"),
+                                &format!("{start_p}%"),
+                                start_p > 30,
+                                start_p.saturating_add(5) <= end_p && start_p < 95,
+                                c,
+                                ctx.message(MainMsg::CustomChargeStart(start_p.saturating_sub(5))),
+                                ctx.message(MainMsg::CustomChargeStart(start_p.saturating_add(5))),
+                            ),
+                            stepper_row(
+                                "停止充电阈值",
+                                Some("高于起始至少 5%，不超过 100%"),
+                                &format!("{end_p}%"),
+                                end_p > start_p.saturating_add(5) && end_p > 40,
+                                end_p < 100,
+                                c,
+                                ctx.message(MainMsg::CustomChargeEnd(end_p.saturating_sub(5))),
+                                ctx.message(MainMsg::CustomChargeEnd(end_p.saturating_add(5))),
+                            ),
+                            editor_actions,
+                        )),
+                    )
+                    .into(),
             );
+        }
+
+        if let Some(ref mismatch) = s.charge.ec_mismatch {
+            presets.push(info_row(
+                Some("\u{E7BA}"),
+                "阈值回读提示",
+                Some(mismatch),
+                None,
+                c,
+            ));
+        }
+
+        let usable_once = s.charge.once
+            || matches!(sel_id, Some("Home" | "Office" | "Travel"))
+            || custom_selected;
         let once_desc = if usable_once {
             t("A full battery this one time, for a trip. The limit comes back by itself when you unplug.")
         } else {
             t("Pick Home, Office or Travel first: this charges fully once, then goes back to that limit.")
         };
 
-        let mut bat_rows = Vec::new();
-        if let Some(bh) = &s.battery_health {
-            let full_wh = format!("{:.1}", bh.full_mwh as f64 / 1000.0);
-            let des_wh = format!("{:.1}", bh.designed_mwh as f64 / 1000.0);
-            let mut detail = tf(
-                "{0:0.0} Wh at full charge of {1:0.0} Wh designed",
-                &[&full_wh, &des_wh],
-            );
-            if let Some(cycles) = bh.cycles {
-                let cs = cycles.to_string();
-                detail.push_str(&tf("; {0} charge cycles", &[&cs]));
-            }
-            let pct_str = format!("{}%", bh.health_percent);
-            bat_rows.push(info_row(
-                Some("\u{EB51}"),
-                &t("Battery health"),
-                Some(&detail),
-                Some(&pct_str),
-                c,
-            ));
-        }
-        if self.battery_report_loading {
-            bat_rows.push(info_row(
-                Some("\u{E9F9}"),
-                &t("Battery report"),
-                Some(&t("This takes a few seconds.")),
-                None,
-                c,
-            ));
-        } else {
-            bat_rows.push(action_row(
-                Some("\u{E9F9}"),
-                &t("Battery report"),
-                Some(&t("Windows' detailed history: capacity over time, recent use and battery life, in the browser.")),
-                None,
-                c,
-                ctx.message(MainMsg::OpenBatteryReport),
-            ));
-        }
-
         let mut charge_extras = vec![toggle_row(
-            None,
+            Some("\u{E83F}"),
             &t("Charge to 100% once"),
             Some(&once_desc),
             s.charge.once,
@@ -2485,7 +4107,7 @@ impl MainWindow {
         )];
         if s.charge.turbo_supported {
             charge_extras.push(toggle_row(
-                None,
+                Some("\u{E945}"),
                 &t("Charge Turbo"),
                 Some(&t("Faster charging when supported by BIOS; generates extra heat.")),
                 s.charge.turbo_enabled,
@@ -2494,72 +4116,67 @@ impl MainWindow {
                 ctx.callback(MainMsg::ToggleChargeTurbo),
             ));
         }
+        if self.battery_report_loading {
+            charge_extras.push(info_row(
+                Some("\u{E9F9}"),
+                &t("Battery report"),
+                Some(&t("This takes a few seconds.")),
+                None,
+                c,
+            ));
+        } else {
+            charge_extras.push(action_row(
+                Some("\u{E9F9}"),
+                &t("Battery report"),
+                Some(&t("Windows' detailed history: capacity over time, recent use and battery life, in the browser.")),
+                None,
+                c,
+                ctx.message(MainMsg::OpenBatteryReport),
+            ));
+        }
 
         let pt = &s.power_tuning;
-        let sleep_rows = vec![
-            choice_row(
-                &t("Off"),
-                None,
-                pt.sleep_hibernate_dc_secs == 0,
-                c,
-                ctx.message(MainMsg::SleepHibernateDc(0)),
-            ),
-            choice_row(
-                &t("After 30 minutes"),
-                None,
-                pt.sleep_hibernate_dc_secs == 1800,
-                c,
-                ctx.message(MainMsg::SleepHibernateDc(1800)),
-            ),
-            choice_row(
-                &t("After 1 hour"),
-                None,
-                pt.sleep_hibernate_dc_secs == 3600,
-                c,
-                ctx.message(MainMsg::SleepHibernateDc(3600)),
-            ),
-            choice_row(
-                &t("After 2 hours"),
-                None,
-                pt.sleep_hibernate_dc_secs >= 7200,
-                c,
-                ctx.message(MainMsg::SleepHibernateDc(7200)),
-            ),
-        ];
+        let sleep_sel = match pt.sleep_hibernate_dc_secs {
+            0 => 0,
+            1..=1800 => 1,
+            1801..=3600 => 2,
+            _ => 3,
+        };
+        let saver_sel = match pt.battery_saver_threshold {
+            0 => 0,
+            1..=20 => 1,
+            21..=30 => 2,
+            _ => 3,
+        };
+        let dim_sel = match pt.auto_saver_dim_delta {
+            0 => 0,
+            1..=15 => 1,
+            16..=20 => 2,
+            _ => 3,
+        };
+        let auto_saver_sub =
+            t("Automatically reduces power draw on battery and restores settings on AC.");
 
-        let saver_thresh_rows = vec![
-            choice_row(
-                &t("Off"),
-                None,
-                pt.battery_saver_threshold == 0,
-                c,
-                ctx.message(MainMsg::BatterySaverThreshold(0)),
+        let power_guard_rows = vec![
+            combo_row_width(
+                &t("Sleep protection (S0 → S4 on battery)"),
+                vec![
+                    t("Off"),
+                    t("After 30 minutes"),
+                    t("After 1 hour"),
+                    t("After 2 hours"),
+                ],
+                Some(sleep_sel),
+                DYNAMIC_COMBO_MIN_WIDTH,
+                ctx.callback(MainMsg::SleepHibernateDcIdx),
             ),
-            choice_row(
-                "20%",
-                None,
-                pt.battery_saver_threshold == 20,
-                c,
-                ctx.message(MainMsg::BatterySaverThreshold(20)),
+            combo_row_width(
+                &t("Windows Battery Saver threshold"),
+                vec![t("Off"), "20%".into(), "30%".into(), t("Always")],
+                Some(saver_sel),
+                DYNAMIC_COMBO_MIN_WIDTH,
+                ctx.callback(MainMsg::BatterySaverThresholdIdx),
             ),
-            choice_row(
-                "30%",
-                None,
-                pt.battery_saver_threshold == 30,
-                c,
-                ctx.message(MainMsg::BatterySaverThreshold(30)),
-            ),
-            choice_row(
-                &t("Always"),
-                None,
-                pt.battery_saver_threshold >= 100,
-                c,
-                ctx.message(MainMsg::BatterySaverThreshold(100)),
-            ),
-        ];
-
-        let auto_saver_sub = t("Automatically reduces power draw on battery and restores settings on AC.");
-        let auto_saver_rows = vec![
             toggle_row(
                 None,
                 &t("Battery Auto-Saver"),
@@ -2578,100 +4195,28 @@ impl MainWindow {
                 c,
                 ctx.callback(MainMsg::ToggleAutoSaverTurbo),
             ),
-            choice_row(
-                &t("No brightness reduction"),
-                None,
-                pt.auto_saver_dim_delta == 0,
-                c,
-                ctx.message(MainMsg::AutoSaverDimDelta(0)),
-            ),
-            choice_row(
-                &t("Dim screen by 15%"),
-                None,
-                pt.auto_saver_dim_delta == 15,
-                c,
-                ctx.message(MainMsg::AutoSaverDimDelta(15)),
-            ),
-            choice_row(
-                &t("Dim screen by 20%"),
-                None,
-                pt.auto_saver_dim_delta == 20,
-                c,
-                ctx.message(MainMsg::AutoSaverDimDelta(20)),
-            ),
-            choice_row(
-                &t("Dim screen by 30%"),
-                None,
-                pt.auto_saver_dim_delta >= 30,
-                c,
-                ctx.message(MainMsg::AutoSaverDimDelta(30)),
+            combo_row_width(
+                "离电自动降低屏幕亮度",
+                vec![
+                    t("No brightness reduction"),
+                    t("Dim screen by 15%"),
+                    t("Dim screen by 20%"),
+                    t("Dim screen by 30%"),
+                ],
+                Some(dim_sel),
+                DYNAMIC_COMBO_MIN_WIDTH,
+                ctx.callback(MainMsg::AutoSaverDimDeltaIdx),
             ),
         ];
 
-        let start_p = self.custom_charge_start;
-        let end_p = self.custom_charge_end;
-        let custom_active = s
-            .charge
-            .current
-            .as_deref()
-            .is_some_and(|v| v.starts_with("Custom:"));
-        let custom_card = grouped_card_with_dividers(
-            vec![
-                info_row(
-                    Some("\u{E83F}"),
-                    "自定义充电范围",
-                    Some(if custom_active {
-                        "当前已激活自定义阈值区间"
-                    } else {
-                        "设置开始充电与停止充电百分比（间隔至少 5%）"
-                    }),
-                    Some(&format!("{start_p}% – {end_p}%")),
-                    c,
-                ),
-                stepper_row(
-                    "开始充电阈值",
-                    Some("电量低于该值时开始充电（30% – 95%）"),
-                    &format!("{start_p}%"),
-                    start_p > 30,
-                    start_p.saturating_add(5) <= end_p && start_p < 95,
-                    c,
-                    ctx.message(MainMsg::CustomChargeStart(start_p.saturating_sub(5))),
-                    ctx.message(MainMsg::CustomChargeStart(start_p.saturating_add(5))),
-                ),
-                stepper_row(
-                    "停止充电阈值",
-                    Some("电量达到该值时停止充电（40% – 100%）"),
-                    &format!("{end_p}%"),
-                    end_p > start_p.saturating_add(5) && end_p > 40,
-                    end_p < 100,
-                    c,
-                    ctx.message(MainMsg::CustomChargeEnd(end_p.saturating_sub(5))),
-                    ctx.message(MainMsg::CustomChargeEnd(end_p.saturating_add(5))),
-                ),
-                button_row(
-                    "应用自定义充电区间",
-                    Some("写入笔记本电池控制器并记忆当前阈值"),
-                    "应用区间",
-                    true,
-                    c,
-                    ctx.message(MainMsg::ApplyCustomCharge),
-                ),
-            ],
-            c,
-        );
-
         let mut out = vec![
+            summary_card,
+            section_title("充电保护方案"),
             grouped_card_with_dividers(presets, c),
-            custom_card,
+            section_title("快充与电池工具"),
             grouped_card_with_dividers(charge_extras, c),
-            section_title(&t("Sleep protection (S0 → S4 on battery)")),
-            grouped_card_with_dividers(sleep_rows, c),
-            section_title(&t("Windows Battery Saver threshold")),
-            grouped_card_with_dividers(saver_thresh_rows, c),
-            section_title(&t("Battery Auto-Saver")),
-            grouped_card_with_dividers(auto_saver_rows, c),
-            section_title(&t("Battery")),
-            grouped_card_with_dividers(bat_rows, c),
+            section_title("离电休眠与自动省电"),
+            grouped_card_with_dividers(power_guard_rows, c),
         ];
         if self.battery_report_loading {
             out.push(ProgressBar::new().is_indeterminate(true).into());
@@ -2705,92 +4250,124 @@ impl MainWindow {
             choice_row(&t("After 5 min"), None, kb.idle_seconds == 300, c, ctx.message(MainMsg::KbTimeout("300"))),
         ];
 
-        let sched_sub = if kb.schedule_paused {
-            "当前时段已被手动调节暂停，将在下一切换整点自动恢复".to_string()
-        } else {
-            t("Turns the keyboard light on and off at whole hours.")
-        };
-        let hours: Vec<String> = (0..24).map(|h| format!("{h:02}:00")).collect();
-        let sched_rows = vec![
-            toggle_row(
-                None,
-                &t("Enabled"),
-                Some(&sched_sub),
-                kb.schedule_enabled,
-                true,
-                c,
-                ctx.callback(MainMsg::ToggleKbSchedule),
-            ),
-            combo_row(
-                &t("Turn on at"),
-                hours.clone(),
-                Some((kb.schedule_start_hour % 24) as usize),
-                ctx.callback(MainMsg::KbScheduleStart),
-            ),
-            combo_row(
-                &t("Turn off at"),
-                hours,
-                Some((kb.schedule_end_hour % 24) as usize),
-                ctx.callback(MainMsg::KbScheduleEnd),
-            ),
-            choice_row(
-                &format!("{}: {}", t("Scheduled brightness"), t("Dim")),
-                None,
-                kb.schedule_level == "Dim",
-                c,
-                ctx.message(MainMsg::KbScheduleLevel("Dim")),
-            ),
-            choice_row(
-                &format!("{}: {}", t("Scheduled brightness"), t("Bright")),
-                None,
-                kb.schedule_level == "Bright",
-                c,
-                ctx.message(MainMsg::KbScheduleLevel("Bright")),
-            ),
-        ];
-
-        let level_labels: Vec<String> = vec![t("Off"), t("Dim"), t("Bright")];
-        let theme_idx = |lvl: &str| -> usize {
-            crate::features::keyboard_light::THEME_LEVELS
-                .iter()
-                .position(|&x| x == lvl)
-                .unwrap_or(0)
-        };
+        let lang = crate::i18n::resolved_lang();
+        let kb_auto_mode = kb_auto_mode_from_flags(kb.theme_enabled, kb.schedule_enabled);
+        let kb_auto_idx = KB_AUTO_MODE_OPTIONS
+            .iter()
+            .position(|&m| m == kb_auto_mode);
         let sys_mode_txt = if kb.system_dark_mode {
             "深色模式"
         } else {
             "浅色模式"
         };
-        let theme_sub = if kb.theme_enabled && kb.theme_paused {
-            format!("已开启（当前系统为{sys_mode_txt}）· 手动调节暂停中，下次切换深浅色时恢复")
-        } else if kb.theme_enabled {
-            format!("已开启 · 正在跟随系统（当前为{sys_mode_txt}）")
-        } else {
-            format!("根据 Windows 深色 / 浅色模式自动切换键盘背光（当前为{sys_mode_txt}，开启将关闭定时开关）")
+        let auto_sub = match kb_auto_mode {
+            KbAutoMode::Off => tr_ui(
+                "Keep keyboard backlight under manual control.",
+                "不按时间或系统主题自动调节键盘背光。",
+                "Управлять подсветкой клавиатуры только вручную.",
+            ),
+            KbAutoMode::FollowTheme => {
+                if kb.theme_paused {
+                    format!(
+                        "当前系统为{sys_mode_txt} · 手动调节暂停中，下次切换深浅色时恢复"
+                    )
+                } else {
+                    format!("根据 Windows 深色 / 浅色模式自动切换（当前为{sys_mode_txt}）")
+                }
+            }
+            KbAutoMode::Schedule => {
+                if kb.schedule_paused {
+                    "当前时段已被手动调节暂停，将在下一切换整点自动恢复".to_string()
+                } else {
+                    t("Turns the keyboard light on and off at whole hours.")
+                }
+            }
         };
-        let theme_rows = vec![
-            toggle_row(
-                None,
-                "跟随系统深浅",
-                Some(&theme_sub),
-                kb.theme_enabled,
-                kb.supported,
-                c,
-                ctx.callback(MainMsg::ToggleKbTheme),
-            ),
-            combo_row(
-                "浅色系统背光",
-                level_labels.clone(),
-                Some(theme_idx(&kb.theme_light_level)),
-                ctx.callback(MainMsg::KbThemeLight),
-            ),
-            combo_row(
-                "深色系统背光",
-                level_labels,
-                Some(theme_idx(&kb.theme_dark_level)),
-                ctx.callback(MainMsg::KbThemeDark),
-            ),
-        ];
+
+        let mut auto_rows: Vec<View> = vec![combo_row_enabled_sub(
+            &tr_ui("Automatic mode", "自动切换方式", "Режим автопереключения"),
+            Some(&auto_sub),
+            vec![
+                tr_ui("Off", "关闭", "Выкл"),
+                tr_ui(
+                    "Follow Windows theme",
+                    "跟随系统深浅",
+                    "Следовать теме Windows",
+                ),
+                tr_ui("Scheduled", "定时计划", "По расписанию"),
+            ],
+            kb_auto_idx,
+            DYNAMIC_COMBO_MIN_WIDTH,
+            kb.supported,
+            format!("kb-auto-mode-{lang}-{}", self.kb_auto_revision),
+            c,
+            ctx.callback(MainMsg::KbAutoModeSelect),
+        )];
+
+        match kb_auto_mode {
+            KbAutoMode::Off => {}
+            KbAutoMode::FollowTheme => {
+                let level_labels: Vec<String> = vec![t("Off"), t("Dim"), t("Bright")];
+                let theme_idx = |lvl: &str| -> usize {
+                    crate::features::keyboard_light::THEME_LEVELS
+                        .iter()
+                        .position(|&x| x == lvl)
+                        .unwrap_or(0)
+                };
+                auto_rows.push(combo_row_enabled(
+                    "浅色系统背光",
+                    level_labels.clone(),
+                    Some(theme_idx(&kb.theme_light_level)),
+                    DYNAMIC_COMBO_MIN_WIDTH,
+                    kb.supported,
+                    format!("kb-theme-light-{lang}"),
+                    ctx.callback(MainMsg::KbThemeLight),
+                ));
+                auto_rows.push(combo_row_enabled(
+                    "深色系统背光",
+                    level_labels,
+                    Some(theme_idx(&kb.theme_dark_level)),
+                    DYNAMIC_COMBO_MIN_WIDTH,
+                    kb.supported,
+                    format!("kb-theme-dark-{lang}"),
+                    ctx.callback(MainMsg::KbThemeDark),
+                ));
+            }
+            KbAutoMode::Schedule => {
+                let hours: Vec<String> = (0..24).map(|h| format!("{h:02}:00")).collect();
+                let sched_lvl_idx = KB_SCHEDULE_LEVELS
+                    .iter()
+                    .position(|&lvl| lvl == kb.schedule_level)
+                    .or(Some(0));
+                auto_rows.push(combo_row_enabled(
+                    &t("Turn on at"),
+                    hours.clone(),
+                    Some((kb.schedule_start_hour % 24) as usize),
+                    DYNAMIC_COMBO_MIN_WIDTH,
+                    kb.supported,
+                    format!("kb-sched-start-{lang}"),
+                    ctx.callback(MainMsg::KbScheduleStart),
+                ));
+                auto_rows.push(combo_row_enabled(
+                    &t("Turn off at"),
+                    hours,
+                    Some((kb.schedule_end_hour % 24) as usize),
+                    DYNAMIC_COMBO_MIN_WIDTH,
+                    kb.supported,
+                    format!("kb-sched-end-{lang}"),
+                    ctx.callback(MainMsg::KbScheduleEnd),
+                ));
+                auto_rows.push(combo_row_enabled(
+                    &t("Scheduled brightness"),
+                    vec![t("Dim"), t("Bright")],
+                    sched_lvl_idx,
+                    DYNAMIC_COMBO_MIN_WIDTH,
+                    kb.supported,
+                    format!("kb-sched-level-{lang}"),
+                    ctx.callback(MainMsg::KbScheduleLevelIdx),
+                ));
+            }
+        }
 
         let mut items = Vec::new();
         if !kb.supported {
@@ -2807,12 +4384,14 @@ impl MainWindow {
         }
         items.push(section_title(&t("Brightness")));
         items.push(dimmed_card(bright_rows, kb.supported, c));
-        items.push(section_title("跟随系统深浅"));
-        items.push(dimmed_card(theme_rows, kb.supported, c));
+        items.push(section_title(&tr_ui(
+            "Automatic backlight",
+            "自动背光控制",
+            "Автоподсветка",
+        )));
+        items.push(dimmed_card(auto_rows, kb.supported, c));
         items.push(section_title(&t("Turn off when idle")));
         items.push(dimmed_card(idle_rows, kb.supported, c));
-        items.push(section_title(&t("Schedule")));
-        items.push(dimmed_card(sched_rows, kb.supported, c));
         let smart_rows = vec![
             toggle_row(
                 None,
@@ -2863,54 +4442,93 @@ impl MainWindow {
                 c,
             ),
         ];
-        for (key, cur, cmd) in [
-            ("F10", hk.f10_action.as_str(), hk.f10_command.as_deref()),
-            ("F11", hk.f11_action.as_str(), hk.f11_command.as_deref()),
-            ("F12", hk.f12_action.as_str(), hk.f12_command.as_deref()),
+        let lang = crate::i18n::resolved_lang();
+        let mut action_items: Vec<String> =
+            HOTKEY_IDS.iter().map(|&(_, label)| t(label)).collect();
+        action_items.push(t("Custom"));
+
+        out.push(section_title(&t("F10 – F12 keys")));
+        let mut hk_rows: Vec<View> = Vec::new();
+        for (slot, key, cur, cmd) in [
+            (0usize, "F10", hk.f10_action.as_str(), hk.f10_command.as_deref()),
+            (1usize, "F11", hk.f11_action.as_str(), hk.f11_command.as_deref()),
+            (2usize, "F12", hk.f12_action.as_str(), hk.f12_command.as_deref()),
         ] {
             let key_supported = key == "F10" || hk.f11_f12_supported;
-            out.push(section_title(key));
-            let mut rows: Vec<View> = Vec::new();
-            if !key_supported {
-                rows.push(info_row(
-                    Some("\u{E7BA}"),
-                    &t("Hardware PrtScr / Ins key on this model."),
-                    None,
-                    None,
-                    c,
-                ));
-            }
-            for &(action, label) in HOTKEY_IDS {
-                rows.push(choice_row(
-                    &t(label),
-                    None,
-                    cur == action,
-                    c,
-                    ctx.message(MainMsg::HotkeySelect { key, action }),
-                ));
-            }
-            let custom_label = if cur == "Custom" {
-                if let Some(path) = cmd {
+            let sub = (!key_supported).then(|| t("Hardware PrtScr / Ins key on this model."));
+            hk_rows.push(combo_row_enabled_sub(
+                key,
+                sub.as_deref(),
+                action_items.clone(),
+                Some(hotkey_combo_index(cur)),
+                DYNAMIC_COMBO_MIN_WIDTH,
+                key_supported,
+                format!("hotkey-{key}-{lang}-{}", self.hotkey_revisions[slot]),
+                c,
+                ctx.callback(move |idx| MainMsg::HotkeyComboSelect { key, idx }),
+            ));
+            if key_supported && cur.eq_ignore_ascii_case("Custom") {
+                let (prog_title, prog_sub) = if let Some(path) = cmd {
                     let fname = std::path::Path::new(path)
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| path.to_string());
-                    tf("Program: {0}", &[&fname])
+                    (tf("Program: {0}", &[&fname]), Some(path))
                 } else {
-                    t("Choose a program…")
-                }
-            } else {
-                t("Choose a program…")
-            };
-            rows.push(choice_row(
-                &custom_label,
-                if cur == "Custom" { cmd } else { None },
-                cur == "Custom",
-                c,
-                ctx.message(MainMsg::HotkeyChooseProgram(key)),
-            ));
-            out.push(dimmed_card(rows, key_supported, c));
+                    (t("Choose a program…"), None)
+                };
+                let left_view: View = if let Some(path) = prog_sub {
+                    StackPanel::new()
+                        .spacing(2.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .grid_column(0)
+                        .children((
+                            TextBlock::new()
+                                .text(prog_title)
+                                .font_size(13.0)
+                                .text_wrapping(TextWrapping::Wrap),
+                            TextBlock::new()
+                                .text(path.to_string())
+                                .font_size(12.0)
+                                .foreground(c.secondary)
+                                .text_wrapping(TextWrapping::Wrap),
+                        ))
+                        .into()
+                } else {
+                    TextBlock::new()
+                        .text(prog_title)
+                        .font_size(13.0)
+                        .foreground(c.secondary)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .grid_column(0)
+                        .into()
+                };
+                hk_rows.push(
+                    Border::new()
+                        .padding(Thickness::new(18.0, 10.0, 18.0, 10.0))
+                        .content(
+                            Grid::new()
+                                .columns([GridLength::Star(1.0), GridLength::Auto])
+                                .column_spacing(12.0)
+                                .children((
+                                    left_view,
+                                    Border::new()
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .grid_column(1)
+                                        .content(hand_btn_wide(
+                                            &t("Choose a program…"),
+                                            false,
+                                            true,
+                                            0.0,
+                                            ctx.message(MainMsg::HotkeyChooseProgram(key)),
+                                        )),
+                                )),
+                        )
+                        .into(),
+                );
+            }
         }
+        out.push(grouped_card_with_dividers(hk_rows, c));
         out
     }
 
@@ -3254,21 +4872,15 @@ impl MainWindow {
                 let mut gear_btns: Vec<View> = Vec::with_capacity(5);
                 for tier in 1..=5u8 {
                     let lbl = format!("{tier}档");
-                    gear_btns.push(
-                        Border::new()
-                            .pointer_cursor(InputSystemCursorShape::Hand)
-                            .content(
-                                Button::new()
-                                    .style(if g == tier {
-                                        ButtonStyle::Accent
-                                    } else {
-                                        ButtonStyle::Default
-                                    })
-                                    .content(lbl)
-                                    .on_click(ctx.message(MainMsg::HunterGear(tier))),
-                            )
-                            .into(),
-                    );
+                    // Use hand_btn_wide so Accent -> Default keys the button by style instead of
+                    // hitting windows-reactor's SetStyle(None), which drops WinUI 3 rounded corners.
+                    gear_btns.push(hand_btn_wide(
+                        &lbl,
+                        g == tier,
+                        true,
+                        56.0,
+                        ctx.message(MainMsg::HunterGear(tier)),
+                    ));
                 }
                 let gear_row = StackPanel::new()
                     .orientation(Orientation::Horizontal)
@@ -3564,35 +5176,26 @@ impl MainWindow {
                 .spacing(8.0)
                 .margin(Thickness::new(18.0, 12.0, 18.0, 12.0))
                 .children((
-                    Border::new().pointer_cursor(InputSystemCursorShape::Hand).content(
-                        Button::new()
-                            .style(if cs.curve_preset == "quiet" {
-                                ButtonStyle::Accent
-                            } else {
-                                ButtonStyle::Default
-                            })
-                            .content(t("Quiet"))
-                            .on_click(ctx.message(MainMsg::FanPreset("quiet"))),
+                    hand_btn_wide(
+                        &t("Quiet"),
+                        cs.curve_preset == "quiet",
+                        true,
+                        0.0,
+                        ctx.message(MainMsg::FanPreset("quiet")),
                     ),
-                    Border::new().pointer_cursor(InputSystemCursorShape::Hand).content(
-                        Button::new()
-                            .style(if cs.curve_preset == "default" {
-                                ButtonStyle::Accent
-                            } else {
-                                ButtonStyle::Default
-                            })
-                            .content(t("Factory"))
-                            .on_click(ctx.message(MainMsg::FanPreset("default"))),
+                    hand_btn_wide(
+                        &t("Factory"),
+                        cs.curve_preset == "default",
+                        true,
+                        0.0,
+                        ctx.message(MainMsg::FanPreset("default")),
                     ),
-                    Border::new().pointer_cursor(InputSystemCursorShape::Hand).content(
-                        Button::new()
-                            .style(if cs.curve_preset == "cool" {
-                                ButtonStyle::Accent
-                            } else {
-                                ButtonStyle::Default
-                            })
-                            .content(t("Cool"))
-                            .on_click(ctx.message(MainMsg::FanPreset("cool"))),
+                    hand_btn_wide(
+                        &t("Cool"),
+                        cs.curve_preset == "cool",
+                        true,
+                        0.0,
+                        ctx.message(MainMsg::FanPreset("cool")),
                     ),
                 ));
             curve_rows.push(preset_btns.into());
@@ -3785,28 +5388,53 @@ impl MainWindow {
         if !oc.nvapi_supported {
             return out;
         }
-        // NVIDIA overclock — dimmed when dGPU is off
+        // NVIDIA overclock — editable offline when "Apply in Game Mode" is checked
         let oc_ok = g.is_dgpu_active();
+        let oc_editable = oc_ok || oc.apply_on_game_mode;
         let oc_busy = self.gpu_oc_in_flight;
         out.push(section_title(&t("NVIDIA overclock")));
         let saved_core = oc.core_offset_mhz;
         let saved_mem = oc.mem_offset_mhz;
-        let (core, mem) = self.gpu_oc_draft.unwrap_or((saved_core, saved_mem));
-        let draft_dirty = self.gpu_oc_draft.is_some();
+        let (core, mem) = self
+            .gpu_oc_draft
+            .value()
+            .map(|g| (g.core, g.memory))
+            .unwrap_or((saved_core, saved_mem));
+        let draft_dirty = self.gpu_oc_draft.is_dirty();
         let core_str = format!("+{core} MHz");
         let mem_str = format!("+{mem} MHz");
         let core_sub = if draft_dirty && core != saved_core {
-            format!("范围 0 至 +200 MHz（步进 25 MHz） · 当前已应用 +{saved_core} MHz")
+            format!("范围 0 至 +200 MHz（步进 25 MHz） · 当前已保存 +{saved_core} MHz")
         } else {
             t("Range 0 to +200 MHz (step 25 MHz).")
         };
         let mem_sub = if draft_dirty && mem != saved_mem {
-            format!("范围 0 至 +500 MHz（步进 50 MHz） · 当前已应用 +{saved_mem} MHz")
+            format!("范围 0 至 +500 MHz（步进 50 MHz） · 当前已保存 +{saved_mem} MHz")
         } else {
             t("Range 0 to +500 MHz (step 50 MHz).")
         };
+        let apply_title = if oc.apply_on_game_mode {
+            "保存游戏模式超频参数"
+        } else {
+            "应用超频"
+        };
+        let apply_btn = if oc.apply_on_game_mode {
+            "保存参数"
+        } else {
+            "应用超频"
+        };
         let apply_sub = if oc_busy {
             "正在下发超频参数…".to_string()
+        } else if oc.apply_on_game_mode {
+            if draft_dirty {
+                format!(
+                    "待保存：核心 +{core} MHz · 显存 +{mem} MHz（进入游戏模式自动应用，退出恢复默频）"
+                )
+            } else {
+                format!(
+                    "已保存游戏模式配置：核心 +{saved_core} MHz · 显存 +{saved_mem} MHz（桌面保持默频）"
+                )
+            }
         } else if draft_dirty {
             format!(
                 "待应用：核心 +{core} MHz · 显存 +{mem} MHz（已保存 +{saved_core} / +{saved_mem}）"
@@ -3815,7 +5443,7 @@ impl MainWindow {
             format!("当前已应用并保存：核心 +{saved_core} MHz · 显存 +{saved_mem} MHz")
         };
         let mut oc_rows = Vec::new();
-        if !oc_ok {
+        if !oc_ok && !oc.apply_on_game_mode {
             let reason = if !oc.nvapi_supported {
                 t("Not supported on this GPU.")
             } else {
@@ -3823,13 +5451,68 @@ impl MainWindow {
             };
             oc_rows.push(info_row(Some("\u{E946}"), &reason, None, None, c));
         }
+        let oc_mode_row: View = Border::new()
+            .padding(Thickness::new(18.0, 12.0, 18.0, 12.0))
+            .content(
+                StackPanel::new().spacing(10.0).children((
+                    TextBlock::new()
+                        .text("自动应用时机")
+                        .font_size(14.0)
+                        .font_weight(FontWeight::SEMI_BOLD),
+                    Border::new()
+                        .pointer_cursor(InputSystemCursorShape::Hand)
+                        .content(
+                            CheckBox::new()
+                                .is_checked(Some(oc.apply_on_game_mode))
+                                .is_enabled(oc.nvapi_supported && !oc_busy)
+                                .content(
+                                    StackPanel::new().spacing(2.0).children((
+                                        TextBlock::new()
+                                            .text("仅在游戏模式时应用超频")
+                                            .font_size(14.0),
+                                        TextBlock::new()
+                                            .text("游戏模式启动时自动下发核心/显存偏移，退出游戏自动恢复默频（桌面更凉更省电）")
+                                            .font_size(12.0)
+                                            .foreground(c.secondary)
+                                            .text_wrapping(TextWrapping::Wrap),
+                                    )),
+                                )
+                                .on_is_checked_changed(ctx.callback(|val: Option<bool>| {
+                                    MainMsg::ToggleGpuOcGameMode(val == Some(true))
+                                })),
+                        ),
+                    Border::new()
+                        .pointer_cursor(InputSystemCursorShape::Hand)
+                        .content(
+                            CheckBox::new()
+                                .is_checked(Some(oc.apply_on_boot))
+                                .is_enabled(oc.nvapi_supported && !oc_busy)
+                                .content(
+                                    StackPanel::new().spacing(2.0).children((
+                                        TextBlock::new()
+                                            .text(t("Apply overclock on startup"))
+                                            .font_size(14.0),
+                                        TextBlock::new()
+                                            .text("开机及休眠唤醒后持续保持上方超频偏移（与游戏模式按需超频互斥）")
+                                            .font_size(12.0)
+                                            .foreground(c.secondary)
+                                            .text_wrapping(TextWrapping::Wrap),
+                                    )),
+                                )
+                                .on_is_checked_changed(ctx.callback(|val: Option<bool>| {
+                                    MainMsg::ToggleGpuOcBoot(val == Some(true))
+                                })),
+                        ),
+                )),
+            )
+            .into();
         oc_rows.extend([
             stepper_row(
                 &t("Core clock offset"),
                 Some(&core_sub),
                 &core_str,
-                oc_ok && !oc_busy && core > crate::features::gpu_oc::CORE_MIN_MHZ,
-                oc_ok && !oc_busy && core < crate::features::gpu_oc::CORE_MAX_MHZ,
+                oc_editable && !oc_busy && core > crate::features::gpu_oc::CORE_MIN_MHZ,
+                oc_editable && !oc_busy && core < crate::features::gpu_oc::CORE_MAX_MHZ,
                 c,
                 ctx.message(MainMsg::GpuOcDraft {
                     core: (core - 25).max(0),
@@ -3844,8 +5527,8 @@ impl MainWindow {
                 &t("Memory clock offset"),
                 Some(&mem_sub),
                 &mem_str,
-                oc_ok && !oc_busy && mem > crate::features::gpu_oc::MEM_MIN_MHZ,
-                oc_ok && !oc_busy && mem < crate::features::gpu_oc::MEM_MAX_MHZ,
+                oc_editable && !oc_busy && mem > crate::features::gpu_oc::MEM_MIN_MHZ,
+                oc_editable && !oc_busy && mem < crate::features::gpu_oc::MEM_MAX_MHZ,
                 c,
                 ctx.message(MainMsg::GpuOcDraft {
                     core,
@@ -3857,18 +5540,18 @@ impl MainWindow {
                 }),
             ),
             button_row(
-                "应用超频",
+                apply_title,
                 Some(&apply_sub),
-                "应用超频",
-                oc_ok && !oc_busy,
+                apply_btn,
+                oc_editable && !oc_busy,
                 c,
                 ctx.message(MainMsg::GpuOcApply),
             ),
             button_row(
                 "回滚到原厂预设",
-                Some("+150 MHz 核心 · +300 MHz 显存（直接下发并保存）"),
-                "回滚到原厂预设",
-                oc_ok && !oc_busy && !(saved_core == 150 && saved_mem == 300 && !draft_dirty),
+                Some("+150 MHz 核心 · +300 MHz 显存"),
+                "原厂预设",
+                oc_editable && !oc_busy && !(saved_core == 150 && saved_mem == 300 && !draft_dirty),
                 c,
                 ctx.message(MainMsg::GpuOcClocks {
                     core: 150,
@@ -3879,21 +5562,13 @@ impl MainWindow {
                 &t("Reset overclock"),
                 Some(&t("Restore stock GPU clocks (0 / 0).")),
                 &t("Reset"),
-                oc_ok && !oc_busy && (saved_core != 0 || saved_mem != 0 || draft_dirty),
+                oc_editable && !oc_busy && (saved_core != 0 || saved_mem != 0 || draft_dirty),
                 c,
                 ctx.message(MainMsg::GpuOcClocks { core: 0, mem: 0 }),
             ),
-            toggle_row(
-                None,
-                &t("Apply overclock on startup"),
-                None,
-                oc.apply_on_boot,
-                oc_ok,
-                c,
-                ctx.callback(MainMsg::ToggleGpuOcBoot),
-            ),
+            oc_mode_row,
         ]);
-        out.push(dimmed_card(oc_rows, oc_ok, c));
+        out.push(dimmed_card(oc_rows, oc_editable, c));
 
         // Power & thermal limits — dimmed when unsupported or dGPU is off
         let pwr_ok = oc.power_limits_supported && g.is_dgpu_active();
@@ -4105,6 +5780,18 @@ impl MainWindow {
                 v.push(ProgressBar::new().is_indeterminate(true).into());
             }
 
+            if let Some(cancel) = &self.driver_download_cancel {
+                let cancelling = cancel.load(Ordering::Acquire);
+                let status_title = if cancelling { t("Cancelling download…") } else { t("Downloading…") };
+                v.push(grouped_card_with_dividers(vec![if cancelling {
+                    info_row(None, &status_title, None, None, c)
+                } else {
+                    action_row(None, &status_title, None, Some(&t("Cancel")), c,
+                        ctx.message(MainMsg::CancelDriverDownload))
+                }], c));
+                v.push(ProgressBar::new().is_indeterminate(true).into());
+            }
+
             if let Some(cat) = &self.driver_catalog {
                 if !cat.packages.is_empty() {
                     v.push(section_title(&t("Updates available")));
@@ -4113,7 +5800,14 @@ impl MainWindow {
                         .iter()
                         .take(30)
                         .map(|pkg| {
-                            let sub = format!("{} · {}", pkg.category, pkg.version);
+                            let is_zip = pkg.download_url.split(['?', '#']).next()
+                                .is_some_and(|path| path.to_ascii_lowercase().ends_with(".zip"));
+                            let sub = if is_zip {
+                                format!("{} · {} · {}", pkg.category, pkg.version, t("ZIP: no Authenticode verification"))
+                            } else { format!("{} · {}", pkg.category, pkg.version) };
+                            if self.driver_download_cancel.is_some() {
+                                return info_row(None, &pkg.title, Some(&sub), None, c);
+                            }
                             action_row(
                                 None,
                                 &pkg.title,
@@ -4421,21 +6115,21 @@ impl MainWindow {
             vec![
                 choice_row(
                     "第 1 档 · 轻量清理",
-                    Some("仅瘦身非保护进程工作集，无需管理员权限。"),
+                    Some("仅瘦身后台进程工作集，无需管理员权限。"),
                     cur_tier == 1,
                     c,
                     ctx.message(MainMsg::SetRamTrimTier(1)),
                 ),
                 choice_row(
                     "第 2 档 · 标准清理（默认）",
-                    Some("工作集瘦身 + 清理低优先级备用内存列表（推荐）。"),
+                    Some("工作集 + 系统文件/卷/注册表缓存 + 低优先级备用列表 + 内存页合并（推荐，流畅不卡顿）。"),
                     cur_tier == 2,
                     c,
                     ctx.message(MainMsg::SetRamTrimTier(2)),
                 ),
                 choice_row(
                     "第 3 档 · 深度清理",
-                    Some("包含第 2 档全部 + 清理全部备用内存列表（不刷新修改页）。"),
+                    Some("全区域深度清理：包含第 2 档全部 + 刷新修改页列表 + 清理全部备用内存列表（释放最彻底）。"),
                     cur_tier == 3,
                     c,
                     ctx.message(MainMsg::SetRamTrimTier(3)),
@@ -4514,35 +6208,26 @@ impl MainWindow {
             c,
         ));
 
-        // Theme section
-        let cur_theme = s.app.theme.as_str();
-        out.push(section_title(&t("Theme")));
-        out.push(grouped_card_with_dividers(
-            vec![
-                choice_row(
-                    &t("Same as Windows"),
-                    None,
-                    cur_theme == "system",
-                    c,
-                    ctx.message(MainMsg::ThemeSelect("system")),
-                ),
-                choice_row(
-                    &t("Light"),
-                    None,
-                    cur_theme == "light",
-                    c,
-                    ctx.message(MainMsg::ThemeSelect("light")),
-                ),
-                choice_row(
-                    &t("Dark"),
-                    None,
-                    cur_theme == "dark",
-                    c,
-                    ctx.message(MainMsg::ThemeSelect("dark")),
-                ),
-            ],
-            c,
-        ));
+        // MagicDeck's own appearance is independent of the Windows schedule.
+        let cur_theme_idx = match s.app.theme.as_str() {
+            "light" => Some(1),
+            "dark" => Some(2),
+            _ => Some(0),
+        };
+        out.push(section_title("MagicDeck"));
+        out.push(grouped_card(vec![combo_row_enabled(
+            &t("Theme"),
+            vec![t("Same as Windows"), t("Light"), t("Dark")],
+            cur_theme_idx,
+            DYNAMIC_COMBO_MIN_WIDTH,
+            true,
+            format!(
+                "app-theme-{}-{}",
+                crate::i18n::resolved_lang(),
+                self.theme_revision
+            ),
+            ctx.callback(MainMsg::ThemeSelect),
+        )]));
 
         // Window backdrop section
         let cur_backdrop = s.app.backdrop.as_str();
@@ -4646,7 +6331,7 @@ impl MainWindow {
                 action_row(
                     Some("\u{E7E8}"),
                     &t("Disable all background activity"),
-                    Some("一键关闭应用自动配置、键盘定时与电池自动省电功能。"),
+                    Some("一键关闭应用自动配置、键盘定时、电池自动省电和自动主题切换。"),
                     None,
                     c,
                     ctx.message(MainMsg::DisableAllBackground),
@@ -4836,31 +6521,35 @@ impl MainWindow {
                     .vertical_alignment(VerticalAlignment::Center)
                     .grid_column(2)
                     .children((
-                        Border::new().pointer_cursor(InputSystemCursorShape::Hand).content(
-                            Button::new()
-                                .style(if cur != TrayPlacement::Hidden {
-                                    ButtonStyle::Accent
-                                } else {
-                                    ButtonStyle::Default
-                                })
-                                .content("显示")
-                                .on_click(ctx.message(MainMsg::SetTrayPlacement {
-                                    id,
-                                    placement: TrayPlacement::Main,
-                                })),
+                        hand_btn_wide(
+                            "主菜单",
+                            cur == TrayPlacement::Main,
+                            true,
+                            0.0,
+                            ctx.message(MainMsg::SetTrayPlacement {
+                                id,
+                                placement: TrayPlacement::Main,
+                            }),
                         ),
-                        Border::new().pointer_cursor(InputSystemCursorShape::Hand).content(
-                            Button::new()
-                                .style(if cur == TrayPlacement::Hidden {
-                                    ButtonStyle::Accent
-                                } else {
-                                    ButtonStyle::Default
-                                })
-                                .content("隐藏")
-                                .on_click(ctx.message(MainMsg::SetTrayPlacement {
-                                    id,
-                                    placement: TrayPlacement::Hidden,
-                                })),
+                        hand_btn_wide(
+                            "更多",
+                            cur == TrayPlacement::More,
+                            true,
+                            0.0,
+                            ctx.message(MainMsg::SetTrayPlacement {
+                                id,
+                                placement: TrayPlacement::More,
+                            }),
+                        ),
+                        hand_btn_wide(
+                            "隐藏",
+                            cur == TrayPlacement::Hidden,
+                            true,
+                            0.0,
+                            ctx.message(MainMsg::SetTrayPlacement {
+                                id,
+                                placement: TrayPlacement::Hidden,
+                            }),
                         ),
                     ));
 
@@ -4889,11 +6578,74 @@ impl MainWindow {
             })
             .collect();
 
+        let style_is_classic = s.app.tray_menu_style == "standard";
+        let style_row = Border::new()
+            .padding(Thickness::xy(16.0, 10.0))
+            .content(
+                Grid::new()
+                    .columns([GridLength::Star(1.0), GridLength::Auto])
+                    .column_spacing(12.0)
+                    .children((
+                        StackPanel::new()
+                            .spacing(2.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .children((
+                                TextBlock::new().text("托盘菜单风格").font_size(14.0),
+                                TextBlock::new()
+                                    .text("经典（Win32 深色自适应）常驻约 10 MB 且右键秒开；现代（WinUI 3）含 XAML 渲染会增加常驻内存。切换后可点击右侧立即生效。")
+                                    .font_size(12.0)
+                                    .foreground(c.secondary)
+                                    .text_wrapping(TextWrapping::Wrap),
+                            )),
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(6.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(1)
+                            .children((
+                                hand_btn_wide(
+                                    "经典（推荐）",
+                                    style_is_classic,
+                                    true,
+                                    0.0,
+                                    ctx.message(MainMsg::TrayMenuStyle("standard")),
+                                ),
+                                hand_btn_wide(
+                                    "现代",
+                                    !style_is_classic,
+                                    true,
+                                    0.0,
+                                    ctx.message(MainMsg::TrayMenuStyle("large")),
+                                ),
+                                Button::new()
+                                    .style(ButtonStyle::Subtle)
+                                    .content("立即重启托盘")
+                                    .is_enabled(!self.tray_restart_in_flight)
+                                    .on_click(ctx.message(MainMsg::RestartTrayDaemon)),
+                            )),
+                    )),
+            )
+            .into();
+
         vec![
             grouped_card_with_dividers(rows, c),
+            grouped_card_with_dividers(
+                vec![
+                    button_row(
+                        "应用精简布局",
+                        Some("主菜单保留 6 项常用操作，刷新率、防休眠和弹窗拦截收进“更多”，不删除未知旧项"),
+                        "应用精简布局",
+                        false,
+                        c,
+                        ctx.message(MainMsg::ApplyCompactTrayLayout),
+                    ),
+                    style_row,
+                ],
+                c,
+            ),
             grouped_card(vec![info_row(
                 Some("\u{E946}"),
-                "打开主界面、实时状态、一键整理内存与退出始终显示在托盘右键菜单中。",
+                "打开主界面、一键整理内存与退出始终显示在托盘右键菜单中。",
                 None,
                 None,
                 c,
@@ -4903,6 +6655,10 @@ impl MainWindow {
 }
 
 // ---- Navigation & page helpers ----
+
+fn refresh_on_page_entry(page: &str) -> bool {
+    matches!(page, "home" | "performance" | "gpu" | "cooling" | "battery_display" | "input" | "system")
+}
 
 fn is_sensor_page(page: &str) -> bool {
     matches!(page, "home" | "performance" | "gpu" | "cooling")
@@ -4915,8 +6671,10 @@ fn normalize_page(page: &str) -> String {
         "gpu" => "gpu",
         "cooling" => "cooling",
         "battery_display" | "charge" | "display" | "awake" | "keep_awake" => "battery_display",
+        "auto_theme" | "solar" | "solarswitch" => "auto_theme",
         "input" | "keyboard" | "fn" | "hotkeys" | "touchpad" | "audio" | "sound" => "input",
         "cleaner" | "cleanup" => "cleaner",
+        "security" => "security",
         "popup_blocker" | "popup" => "popup_blocker",
         "game_mode" | "gamemode" => "game_mode",
         "drivers" => "drivers",
@@ -4924,6 +6682,27 @@ fn normalize_page(page: &str) -> String {
         _ => "home",
     }
     .to_string()
+}
+
+fn nav_parent(page: &str) -> &str {
+    page
+}
+
+/// The framework may echo programmatic parent selection changes. Preserve the
+/// actual detail route unless a different navigation destination was selected.
+fn selection_target(actual_page: &str, selected_tag: &str) -> Option<String> {
+    let target = normalize_page(selected_tag);
+    (nav_parent(actual_page) != target).then_some(target)
+}
+
+fn popup_summary_may_change(msg: &super::popup_blocker_page::PopupBlockerMsg) -> bool {
+    use super::popup_blocker_page::PopupBlockerMsg::*;
+    matches!(msg,
+        Refresh | ToggleMaster(_) | TogglePauseOneHour | ToggleHideUntriggered(_) |
+        ToggleGroupEnabled { .. } | ToggleRuleEnabled { .. } | DeleteRule(_) |
+        SaveDraft | ImportPicked(Some(_)) | BlockRecord(_) | BlockSelectedRecords |
+        ToggleRecordEnabled(_) | SetRetentionDays(_) | AddProtectedExe | RemoveProtectedExe(_)
+    )
 }
 
 fn build_nav_items(snap: &AppSnapshot) -> Vec<(&'static str, String, &'static str)> {
@@ -4940,9 +6719,11 @@ fn build_nav_items(snap: &AppSnapshot) -> Vec<(&'static str, String, &'static st
     items.push(("game_mode", "游戏模式".into(), "\u{E7FC}"));
     items.extend([
         ("battery_display", "电池与显示".into(), "\u{E83F}"),
+        ("auto_theme", match crate::i18n::resolved_lang() { "zh" => "自动切换主题", "ru" => "Автотема", _ => "Auto Theme" }.into(), "\u{E706}"),
         ("input", "输入与外设".into(), "\u{E765}"),
         ("cleaner", "磁盘清理".into(), "\u{E74D}"),
-        ("popup_blocker", "弹窗拦截".into(), "\u{F140}"),
+        ("security", t("Security Center"), "\u{EA18}"),
+        ("popup_blocker", t("Popup blocker"), "\u{F140}"),
         ("drivers", "驱动与日程".into(), "\u{E895}"),
     ]);
     items
@@ -4955,9 +6736,15 @@ fn page_description(page: &str) -> Option<String> {
         "cooling" => "传感器监控、双风扇强冷/除尘、自定义温控曲线及散热噪音排查。",
         "game_mode" => "白名单与无边框/全屏自动识别，提供狂战模式切换、无注入 ETW 帧率与顶部状态条、黑白名单管理。",
         "battery_display" => "电池养护与自定义充电区间、刷新率色彩、黑屏幕布与防休眠。",
+        "auto_theme" => match crate::i18n::resolved_lang() {
+            "zh" => "按固定时间或日出日落切换 Windows 深浅模式。",
+            "ru" => "Меняйте тему Windows по времени или по восходу и закату.",
+            _ => "Switch Windows themes at fixed times or at sunrise and sunset.",
+        },
         "input" => "Fn 锁定、F10–F12 自定义按键、键盘背光、触控板与音频控制。",
         "cleaner" => "按需勾选扫描系统与软件垃圾、WinSxS 诊断修复与冗余驱动清理。",
-        "popup_blocker" => "零轮询事件驱动弹窗拦截、按软件分组规则管理、窗口记录与截图抓窗拦截。",
+        "security" => return Some("接管 Windows 安全中心与 Defender 防护、历史隔离与弹窗规则。".into()),
+        "popup_blocker" => return Some(t("Manage application rules, window records and screenshot-based rule capture.")),
         "drivers" => "BIOS 与官方驱动检测更新及本机驱动一键备份。",
         "system" => "开机自启、电脑管家接管策略、外观主题、托盘定制与诊断。",
         _ => return None,
@@ -4978,9 +6765,83 @@ pub(super) fn is_dgpu_inactive(state: &str) -> bool {
         || state.eq_ignore_ascii_case("not_present")
 }
 
-
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gpu_worker_spawn_failure_preserves_draft_and_allows_retry() {
+        use super::{submit_gpu_oc, Draft, GpuOffsets};
+        let mut draft = Draft::default();
+        let applied = GpuOffsets { core: 10, memory: 20 };
+        let edited = GpuOffsets { core: 30, memory: 50 };
+        draft.observe_applied(applied);
+        draft.edit(edited);
+        let before = draft.clone();
+        let mut in_flight = false;
+
+        assert!(!submit_gpu_oc(&mut draft, &mut in_flight, edited, || false));
+        assert_eq!(draft, before);
+        assert!(!in_flight);
+        assert!(!draft.awaiting_readback());
+
+        assert!(submit_gpu_oc(&mut draft, &mut in_flight, edited, || true));
+        assert!(in_flight && draft.awaiting_readback());
+        assert!(draft.observe_applied(edited));
+        assert!(!draft.is_dirty());
+    }
+
+    #[test]
+    fn snapshot_spawn_failure_releases_initial_and_followup_reservations() {
+        use super::{start_queued_snapshot, RefreshQueue};
+        let mut queue = RefreshQueue::default();
+        assert!(queue.request(false));
+        assert!(!start_queued_snapshot(&mut queue, || false));
+
+        assert!(queue.request(true));
+        assert!(start_queued_snapshot(&mut queue, || true));
+        assert!(!queue.request(true));
+        assert!(queue.finish());
+        assert!(!start_queued_snapshot(&mut queue, || false));
+
+        assert!(queue.request(true));
+        assert!(start_queued_snapshot(&mut queue, || true));
+        assert!(!queue.finish());
+    }
+
+    #[test]
+    fn security_routes_preserve_legacy_navigation_and_parent() {
+        use super::{nav_parent, normalize_page, selection_target};
+        assert_eq!(normalize_page("security"), "security");
+        assert_eq!(normalize_page("popup"), "popup_blocker");
+        assert_eq!(normalize_page("popup_blocker"), "popup_blocker");
+        assert_eq!(nav_parent("popup_blocker"), "popup_blocker");
+        assert_eq!(nav_parent("security"), "security");
+        assert_eq!(nav_parent("cleaner"), "cleaner");
+        assert_eq!(normalize_page("invented"), "home");
+        assert_eq!(normalize_page("cleanup"), "cleaner");
+        assert_eq!(normalize_page("gamemode"), "game_mode");
+        assert_eq!(selection_target("popup_blocker", "popup_blocker"), None);
+        assert_eq!(selection_target("popup_blocker", "security"), Some("security".into()));
+        assert_eq!(selection_target("security", "security"), None);
+        assert_eq!(selection_target("popup_blocker", "home"), Some("home".into()));
+        assert_eq!(selection_target("popup_blocker", "cleanup"), Some("cleaner".into()));
+    }
+
+    #[test]
+    fn popup_summary_invalidates_on_persistence_not_draft_edits() {
+        use super::popup_summary_may_change;
+        use crate::ui::popup_blocker_page::{DraftField, PopupBlockerMsg::*};
+        for msg in [Refresh, ToggleMaster(true), TogglePauseOneHour, SaveDraft,
+                    DeleteRule("r".into()), BlockSelectedRecords, ImportPicked(Some("rules.json".into())),
+                    ToggleHideUntriggered(true), ToggleRecordEnabled(false), AddProtectedExe] {
+            assert!(popup_summary_may_change(&msg));
+        }
+        for msg in [OpenNewRule, EditDraft(DraftField::DisplayName("draft".into())),
+                    CancelDraft, SearchRecords("example".into()), ToggleGroupExpanded("app".into()),
+                    ImportPicked(None), ClearAllRecords] {
+            assert!(!popup_summary_may_change(&msg));
+        }
+    }
+
     #[test]
     fn maps_charge_target_percent_with_once_override() {
         use crate::features::charge_limit::effective_target_percent;
@@ -5004,5 +6865,28 @@ mod tests {
         // Trickle charge below 1.5 W or zero capacity => None
         assert_eq!(estimate_charge_minutes(50, 100, 75_000, 0.8), None);
         assert_eq!(estimate_charge_minutes(50, 100, 0, 45.0), None);
+    }
+
+    #[test]
+    fn maps_hotkey_and_kb_auto_combo_indices() {
+        use super::{
+            hotkey_combo_index, hotkey_key_slot, kb_auto_mode_from_flags, KbAutoMode, HOTKEY_IDS,
+            KB_AUTO_MODE_OPTIONS,
+        };
+        assert_eq!(hotkey_combo_index("Nothing"), 0);
+        assert_eq!(hotkey_combo_index("Snipping"), 9);
+        assert_eq!(hotkey_combo_index("Custom"), HOTKEY_IDS.len());
+        assert_eq!(hotkey_combo_index("custom"), HOTKEY_IDS.len());
+        assert_eq!(hotkey_combo_index("Unknown"), 0);
+        assert_eq!(hotkey_key_slot("F10"), Some(0));
+        assert_eq!(hotkey_key_slot("F11"), Some(1));
+        assert_eq!(hotkey_key_slot("F12"), Some(2));
+        assert_eq!(hotkey_key_slot("F9"), None);
+
+        assert_eq!(kb_auto_mode_from_flags(false, false), KbAutoMode::Off);
+        assert_eq!(kb_auto_mode_from_flags(true, false), KbAutoMode::FollowTheme);
+        assert_eq!(kb_auto_mode_from_flags(false, true), KbAutoMode::Schedule);
+        assert_eq!(kb_auto_mode_from_flags(true, true), KbAutoMode::FollowTheme);
+        assert_eq!(KB_AUTO_MODE_OPTIONS, [KbAutoMode::Off, KbAutoMode::FollowTheme, KbAutoMode::Schedule]);
     }
 }

@@ -101,24 +101,42 @@ fn curl_get(url: &str) -> Result<String, String> {
 }
 
 fn winhttp_get_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    winhttp_get_to_writer(url, &mut bytes, false, None)?;
+    Ok(bytes)
+}
+
+/// The same validated transport serves small metadata/updater requests and
+/// streamed driver packages. The latter additionally enforce the final URL.
+fn winhttp_get_to_writer(
+    url: &str,
+    writer: &mut impl std::io::Write,
+    trusted_driver: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<u64, String> {
+    use super::http_body::check_cancelled;
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Networking::WinHttp::{
         WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
-        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-        WinHttpSendRequest, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WinHttpQueryHeaders, WinHttpQueryOption, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetTimeouts, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_QUERY_STATUS_CODE, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_OPTION_URL,
     };
 
+    check_cancelled(cancel)?;
     let wurl = HSTRING::from(url);
     let mut host_buf = [0u16; 256];
-    let mut path_buf = [0u16; 2048];
+    let mut path_buf = [0u16; 4096];
+    let mut extra_buf = [0u16; 4096];
     let mut comps = URL_COMPONENTS {
         dwStructSize: std::mem::size_of::<URL_COMPONENTS>() as u32,
         lpszHostName: windows::core::PWSTR(host_buf.as_mut_ptr()),
         dwHostNameLength: host_buf.len() as u32,
         lpszUrlPath: windows::core::PWSTR(path_buf.as_mut_ptr()),
         dwUrlPathLength: path_buf.len() as u32,
+        lpszExtraInfo: windows::core::PWSTR(extra_buf.as_mut_ptr()),
+        dwExtraInfoLength: extra_buf.len() as u32,
         ..Default::default()
     };
 
@@ -127,7 +145,12 @@ fn winhttp_get_bytes(url: &str) -> Result<Vec<u8>, String> {
             .map_err(|e| format!("WinHttpCrackUrl failed: {e}"))?;
     }
     let host = String::from_utf16_lossy(&host_buf[..comps.dwHostNameLength as usize]);
-    let path = String::from_utf16_lossy(&path_buf[..comps.dwUrlPathLength as usize]);
+    let mut path = String::from_utf16_lossy(&path_buf[..comps.dwUrlPathLength as usize]);
+    if path.is_empty() {
+        path.push('/');
+    }
+    let extra = String::from_utf16_lossy(&extra_buf[..comps.dwExtraInfoLength as usize]);
+    path.push_str(extra.split('#').next().unwrap_or(""));
     let is_https = comps.nScheme.0 == 2; // INTERNET_SCHEME_HTTPS
 
     unsafe {
@@ -140,6 +163,12 @@ fn winhttp_get_bytes(url: &str) -> Result<Vec<u8>, String> {
         );
         if session.is_null() {
             return Err("WinHttpOpen failed".into());
+        }
+        // Cancellation is cooperative and never closes a request from another
+        // thread. Bound blocking network phases for all WinHTTP callers.
+        if let Err(e) = WinHttpSetTimeouts(session, 15_000, 15_000, 30_000, 30_000) {
+            let _ = WinHttpCloseHandle(session);
+            return Err(format!("Failed to configure download timeouts: {e}"));
         }
 
         let whost = HSTRING::from(host);
@@ -170,54 +199,84 @@ fn winhttp_get_bytes(url: &str) -> Result<Vec<u8>, String> {
             return Err("WinHttpOpenRequest failed".into());
         }
 
-        let ok = WinHttpSendRequest(req, None, None, 0, 0, 0).is_ok()
-            && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok();
-        if !ok {
-            let _ = WinHttpCloseHandle(req);
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
-            return Err("WinHTTP request failed".into());
-        }
-
-        let mut status_code = 0u32;
-        let mut status_len = std::mem::size_of::<u32>() as u32;
-        if WinHttpQueryHeaders(
-            req,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some(&mut status_code as *mut u32 as *mut _),
-            &mut status_len,
-            std::ptr::null_mut(),
-        )
-        .is_ok()
-            && !(200..300).contains(&status_code)
-        {
-            let _ = WinHttpCloseHandle(req);
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
-            return Err(format!("HTTP {status_code}"));
-        }
-
-        let mut data = Vec::new();
-        loop {
-            let mut avail = 0u32;
-            if WinHttpQueryDataAvailable(req, &mut avail).is_err() || avail == 0 {
-                break;
+        let result = (|| {
+            check_cancelled(cancel)?;
+            let sent = WinHttpSendRequest(req, None, None, 0, 0, 0);
+            check_cancelled(cancel)?;
+            sent.map_err(|e| format!("HTTP request failed: {e}"))?;
+            let received = WinHttpReceiveResponse(req, std::ptr::null_mut());
+            check_cancelled(cancel)?;
+            received.map_err(|e| format!("HTTP response failed: {e}"))?;
+            let mut status_code = 0u32;
+            let mut status_len = std::mem::size_of::<u32>() as u32;
+            WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status_code as *mut u32 as *mut _),
+                &mut status_len,
+                std::ptr::null_mut(),
+            )
+            .map_err(|e| format!("HTTP status query failed: {e}"))?;
+            // This function requests entire objects; an unrequested 206 is not success.
+            if !(200..300).contains(&status_code) || status_code == 206 {
+                return Err(format!("HTTP {status_code}"));
             }
-            let mut chunk = vec![0u8; avail as usize];
-            let mut read = 0u32;
-            if WinHttpReadData(req, chunk.as_mut_ptr() as *mut _, avail, &mut read).is_err()
-                || read == 0
-            {
-                break;
-            }
-            data.extend_from_slice(&chunk[..read as usize]);
-        }
 
+            if trusted_driver {
+                // WinHTTP normally follows redirects. Re-check where this package
+                // actually comes from before receiving any of its body.
+                let mut final_url = vec![0u16; 8192];
+                let mut size = std::mem::size_of_val(final_url.as_slice()) as u32;
+                WinHttpQueryOption(
+                    req,
+                    WINHTTP_OPTION_URL,
+                    Some(final_url.as_mut_ptr() as *mut _),
+                    &mut size,
+                )
+                .map_err(|e| format!("Final driver URL query failed: {e}"))?;
+                let end = final_url.iter().position(|&c| c == 0).unwrap_or(final_url.len());
+                if !is_trusted_driver_url(&String::from_utf16_lossy(&final_url[..end])) {
+                    return Err("Refused untrusted driver redirect.".into());
+                }
+            }
+
+            // Content-Length is not required by HTTP (e.g. chunked responses),
+            // but an actual header query error must not masquerade as absence.
+            // Use the decimal string rather than NUMBER (which is only u32).
+            let mut content_length = [0u16; 64];
+            let mut length_bytes = std::mem::size_of_val(&content_length) as u32;
+            let expected = match WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_CONTENT_LENGTH,
+                PCWSTR::null(),
+                Some(content_length.as_mut_ptr() as *mut _),
+                &mut length_bytes,
+                std::ptr::null_mut(),
+            ) {
+                Ok(()) => {
+                    let end = content_length.iter().position(|&c| c == 0).unwrap_or(content_length.len());
+                    Some(String::from_utf16_lossy(&content_length[..end]).trim().parse::<u64>()
+                        .map_err(|_| "Invalid HTTP Content-Length".to_string())?)
+                }
+                // HRESULT_FROM_WIN32(ERROR_WINHTTP_HEADER_NOT_FOUND = 12150).
+                Err(e) if e.code().0 as u32 == 0x8007_2f76 => None,
+                Err(e) => return Err(format!("HTTP Content-Length query failed: {e}")),
+            };
+
+            super::http_body::copy_http_body(writer, expected, |buffer| {
+                check_cancelled(cancel)?;
+                let mut read = 0u32;
+                let result = WinHttpReadData(req, buffer.as_mut_ptr() as *mut _, buffer.len() as u32, &mut read);
+                check_cancelled(cancel)?;
+                result.map_err(|e| format!("HTTP body read failed: {e}"))?;
+                Ok(read as usize)
+            })
+        })();
         let _ = WinHttpCloseHandle(req);
         let _ = WinHttpCloseHandle(conn);
         let _ = WinHttpCloseHandle(session);
-        Ok(data)
+        result
     }
 }
 
@@ -639,14 +698,17 @@ fn is_trusted_driver_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
-    let host = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains(['@', '\\'])
+        || authority.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((host, "443")) => host,
+        Some(_) => return false,
+        None => authority,
+    }.to_ascii_lowercase();
     const ALLOWED_SUFFIXES: &[&str] = &[
         ".hihonor.com",
         ".hihonorcloud.com",
@@ -691,7 +753,9 @@ fn safe_package_filename(title: &str, url: &str) -> String {
 pub fn verify_authenticode_signature(path: &std::path::Path) -> Result<(), String> {
     use windows::core::GUID;
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
 
     #[repr(C)]
     struct WintrustFileInfo {
@@ -736,8 +800,12 @@ pub fn verify_authenticode_signature(path: &std::path::Path) -> Result<(), Strin
 
     unsafe {
         let lib = win32::LibGuard(
-            LoadLibraryW(windows::core::w!("wintrust.dll"))
-                .map_err(|e| format!("wintrust.dll unavailable: {e}"))?,
+            LoadLibraryExW(
+                windows::core::w!("wintrust.dll"),
+                None,
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+            .map_err(|e| format!("wintrust.dll unavailable: {e}"))?,
         );
         let proc_addr = GetProcAddress(lib.as_raw(), windows::core::s!("WinVerifyTrust"))
             .ok_or_else(|| "WinVerifyTrust export missing".to_string())?;
@@ -775,26 +843,223 @@ pub fn verify_authenticode_signature(path: &std::path::Path) -> Result<(), Strin
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn download_package(url: &str, title: &str) -> Result<String, String> {
+    download_package_cancelable(url, title, &std::sync::atomic::AtomicBool::new(false))
+}
+
+pub fn download_package_cancelable(
+    url: &str,
+    title: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<String, String> {
+    let target = stage_driver_download(url, title, cancel)?;
+    let target_str = target.to_string_lossy().to_string();
+    super::http_body::check_cancelled(Some(cancel))
+        .map_err(|e| format!("{e}; package saved at {target_str} without opening"))?;
+    win32::open_shell_target(&target_str)
+        .map_err(|err| format!("Driver package saved at {target_str}, but could not open: {err}"))?;
+    Ok(target_str)
+}
+
+/// Complete the existing HTTPS/trusted-host, byte count, disk flush, and
+/// Authenticode (non-ZIP) transaction before any detection event or opening.
+fn stage_driver_download(
+    url: &str,
+    title: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<std::path::PathBuf, String> {
+    super::http_body::check_cancelled(Some(cancel))?;
     if !is_trusted_driver_url(url) {
         return Err("Refused untrusted driver download URL.".to_string());
     }
-    let dir = std::env::temp_dir().join("MagicDeckDrivers");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create temp dir: {e}"))?;
     let filename = safe_package_filename(title, url);
-    let target = dir.join(&filename);
-    let target_str = target.to_string_lossy().to_string();
-
-    let bytes = winhttp_get_bytes(url)?;
-    std::fs::write(&target, &bytes).map_err(|e| format!("Failed to save driver: {e}"))?;
-    if !filename.ends_with(".zip") {
-        if let Err(err) = verify_authenticode_signature(&target) {
-            let _ = std::fs::remove_file(&target);
-            return Err(err);
-        }
+    // Retain the existing MagicDeckDrivers parent so the built-in uninstall
+    // cleanup still covers completed downloads. Refuse a substituted junction
+    // or symlink rather than writing driver packages through it.
+    let dir = std::env::temp_dir().join("MagicDeckDrivers");
+    match std::fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("Failed to create driver download directory: {e}")),
     }
-    let _ = win32::open_shell_target(&target_str);
-    Ok(target_str)
+    let meta = std::fs::symlink_metadata(&dir)
+        .map_err(|e| format!("Failed to inspect driver download directory: {e}"))?;
+    if !meta.is_dir() || crate::native::fs_safe::is_reparse_meta(&meta) {
+        return Err("Unsafe driver download directory".into());
+    }
+    super::http_body::stage_verified_download_cancelable(
+        &dir,
+        &filename,
+        cancel,
+        |file| winhttp_get_to_writer(url, file, true, Some(cancel)),
+        |path| {
+            if filename.ends_with(".zip") {
+                // Preserve the existing ZIP policy; it has no Authenticode check.
+                // The trusted HTTPS source and completed-body checks still apply.
+                Ok(())
+            } else {
+                verify_authenticode_signature(path)
+            }
+        },
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadStatus {
+    Opened,
+    /// No match in the limited loaded rules, not a security verdict.
+    OpenedAfterRuleCheck,
+    SavedCancelled,
+    SavedDeferred,
+    SavedOptOut,
+    SavedAlreadyAttempted,
+    SavedScanIncomplete,
+    SavedRuleMatch,
+    SavedFileChanged,
+    SavedOpenFailed,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadOutcome {
+    pub path: String,
+    pub status: DownloadStatus,
+}
+
+// Only use this for our freshly published target, never a path from a watcher,
+// IPC input or untrusted settings. Reject UNC/device and reparse ancestry.
+fn safe_final_path(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    if !path.is_absolute()
+        || !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    path.ancestors().all(|part| {
+        std::fs::symlink_metadata(part).is_ok_and(|meta|
+            !crate::native::fs_safe::is_reparse_meta(&meta)
+                && if part == path { meta.is_file() } else { meta.is_dir() })
+    })
+}
+
+// Hold the real ancestor directories until shell-open returns. Reject reparse
+// metadata from each opened handle and deny DELETE sharing (rename/swap).
+fn lock_download_ancestors(path: &std::path::Path) -> Option<Vec<std::fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let mut ancestors: Vec<_> = path.ancestors().skip(1)
+        .filter(|p| p.has_root() && p.parent().is_some()).collect();
+    ancestors.reverse();
+    let mut held = Vec::with_capacity(ancestors.len());
+    for dir in ancestors {
+        let guard = std::fs::OpenOptions::new().read(true).access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir).ok()?;
+        let meta = guard.metadata().ok()?;
+        if !meta.is_dir() || crate::native::fs_safe::is_reparse_meta(&meta) {
+            return None;
+        }
+        held.push(guard);
+    }
+    Some(held)
+}
+
+fn lock_download_file(target: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+    std::fs::OpenOptions::new().read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(target)
+}
+
+/// Explicitly opt-in Defender scan of the file completed by a user-requested download.
+/// No bundled rule engine, directory watcher, timer or resident scans. Deferred/failed
+/// checks leave the verified package saved; they never trigger later launch.
+pub fn download_package_with_detection(
+    url: &str,
+    title: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    enabled: &std::sync::atomic::AtomicBool,
+) -> Result<DownloadOutcome, String> {
+    use std::sync::atomic::Ordering;
+    let enabled_at_start = enabled.load(Ordering::Acquire);
+    let target = stage_driver_download(url, title, cancel)?;
+    let path = target.to_str().ok_or("Driver package saved but path is not representable")?.to_owned();
+    let status = if cancel.load(Ordering::Acquire) {
+        DownloadStatus::SavedCancelled
+    } else if enabled.load(Ordering::Acquire) {
+        detect_then_open(&target, &path, cancel, enabled)
+    } else if enabled_at_start {
+        // Opt-out during a transfer doesn't bypass a requested check and launch.
+        DownloadStatus::SavedOptOut
+    } else if win32::open_shell_target(&path).is_ok() {
+        // Default off: existing trusted download behavior remains unchanged.
+        DownloadStatus::Opened
+    } else {
+        DownloadStatus::SavedOpenFailed
+    };
+    Ok(DownloadOutcome { path, status })
+}
+
+fn detect_then_open(
+    target: &std::path::Path,
+    path: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    enabled: &std::sync::atomic::AtomicBool,
+) -> DownloadStatus {
+    use super::security::defender::{scan_file_sync, ScanOutcome};
+    use std::sync::atomic::Ordering;
+    use DownloadStatus::*;
+
+    if !safe_final_path(target) {
+        return SavedFileChanged;
+    }
+    let Some(_ancestor_guards) = lock_download_ancestors(target) else {
+        return SavedFileChanged;
+    };
+    let lock = match lock_download_file(target) {
+        Ok(file) => file,
+        Err(_) => return SavedFileChanged,
+    };
+    let meta = match lock.metadata() {
+        Ok(meta) if meta.is_file() && !crate::native::fs_safe::is_reparse_meta(&meta) => meta,
+        _ => return SavedFileChanged,
+    };
+    let Some((_identity_handle, stamp, 1)) =
+        crate::native::fs_safe::open_regular_file(target, false) else { return SavedFileChanged };
+    if stamp.size != meta.len() {
+        return SavedFileChanged;
+    }
+    // Re-verify the signed file under the read-only lock, closing the gap
+    // between the staging verification and the final path. ZIP deliberately
+    // retains the existing separate "no Authenticode check" policy.
+    if !path.to_ascii_lowercase().ends_with(".zip") && verify_authenticode_signature(target).is_err() {
+        return SavedScanIncomplete;
+    }
+
+    let status = match scan_file_sync(target, cancel) {
+        ScanOutcome::Clean { .. } => OpenedAfterRuleCheck,
+        ScanOutcome::ThreatsFound { .. } => return SavedRuleMatch,
+        ScanOutcome::Cancelled { .. } => return SavedCancelled,
+        ScanOutcome::Unavailable(_) | ScanOutcome::Failed(_) => SavedScanIncomplete,
+    };
+    if cancel.load(Ordering::Acquire) { return SavedCancelled; }
+    if !enabled.load(Ordering::Acquire) { return SavedOptOut; }
+    if status != OpenedAfterRuleCheck { return status; }
+    if !safe_final_path(target)
+        || crate::native::fs_safe::open_regular_file(target, false)
+            .is_none_or(|(_, current, links)| current != stamp || links != 1)
+        || lock.metadata().is_err()
+    {
+        return SavedFileChanged;
+    }
+    if win32::open_shell_target(path).is_ok() { OpenedAfterRuleCheck } else { SavedOpenFailed }
 }
 
 /// Restores backed-up drivers from `backup_dir` using `pnputil.exe /add-driver <dir>\*.inf /subdirs /install`.
@@ -809,12 +1074,18 @@ pub fn restore_drivers_from_dir(backup_dir: &std::path::Path) -> Result<(usize, 
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.is_dir() {
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if crate::native::fs_safe::is_reparse_meta(&meta) {
+                    continue;
+                }
+                if meta.is_dir() {
                     stack.push(p);
-                } else if p
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("inf"))
+                } else if meta.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("inf"))
                 {
                     inf_count += 1;
                 }
@@ -825,7 +1096,7 @@ pub fn restore_drivers_from_dir(backup_dir: &std::path::Path) -> Result<(usize, 
         return Err("No .inf driver packages found in the selected folder.".to_string());
     }
     let pattern = backup_dir.join("*.inf");
-    let out = std::process::Command::new("pnputil.exe")
+    let out = std::process::Command::new(win32::system32_exe("pnputil.exe"))
         .args([
             "/add-driver",
             &pattern.to_string_lossy(),
@@ -851,7 +1122,7 @@ pub fn restore_drivers_from_dir(backup_dir: &std::path::Path) -> Result<(usize, 
 
 pub fn run_backup_local(dest_dir: &str) -> Result<(), String> {
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("Create dir failed: {e}"))?;
-    let status = std::process::Command::new("pnputil.exe")
+    let status = std::process::Command::new(win32::system32_exe("pnputil.exe"))
         .args(["/export-driver", "*", dest_dir])
         .creation_flags(CREATE_NO_WINDOW)
         .status()
@@ -922,7 +1193,7 @@ fn extract_oem_inf(line: &str) -> Option<(String, Option<String>)> {
 }
 
 fn count_oem_drivers() -> usize {
-    let Ok(out) = std::process::Command::new("pnputil.exe")
+    let Ok(out) = std::process::Command::new(win32::system32_exe("pnputil.exe"))
         .args(["/enum-drivers"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -964,7 +1235,7 @@ fn ensure_writable_backup_dir(preferred: std::path::PathBuf) -> Result<std::path
 /// Returns `true` if a new backup was started, `false` if one is already running.
 pub fn start_backup_async(preferred_dir: std::path::PathBuf) -> bool {
     {
-        let mut guard = BACKUP_STATUS.lock().unwrap();
+        let mut guard = BACKUP_STATUS.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(*guard, DriverBackupStatus::Running { .. }) {
             return false;
         }
@@ -976,17 +1247,21 @@ pub fn start_backup_async(preferred_dir: std::path::PathBuf) -> bool {
         };
     }
 
-    std::thread::spawn(move || {
+    if !crate::native::win32::spawn_bg("md-drv-backup", move || {
         let result = run_backup_streaming(preferred_dir);
         {
-            let mut guard = BACKUP_STATUS.lock().unwrap();
+            let mut guard = BACKUP_STATUS.lock().unwrap_or_else(|e| e.into_inner());
             *guard = match result {
                 Ok((dir, exported)) => DriverBackupStatus::Done { dir, exported },
                 Err(e) => DriverBackupStatus::Error(e),
             };
         }
         crate::reactor::notify_refresh();
-    });
+    }) {
+        let mut guard = BACKUP_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = DriverBackupStatus::Error("Failed to start driver backup worker thread".into());
+        return false;
+    }
     true
 }
 
@@ -996,7 +1271,7 @@ fn run_backup_streaming(preferred_dir: std::path::PathBuf) -> Result<(String, us
 
     let total = count_oem_drivers();
     {
-        let mut guard = BACKUP_STATUS.lock().unwrap();
+        let mut guard = BACKUP_STATUS.lock().unwrap_or_else(|e| e.into_inner());
         if let DriverBackupStatus::Running { total: ref mut t, .. } = *guard {
             *t = total;
         }
@@ -1005,7 +1280,7 @@ fn run_backup_streaming(preferred_dir: std::path::PathBuf) -> Result<(String, us
     let dest = ensure_writable_backup_dir(preferred_dir)?;
     let dest_str = dest.to_string_lossy().to_string();
 
-    let mut child = std::process::Command::new("pnputil.exe")
+    let mut child = std::process::Command::new(win32::system32_exe("pnputil.exe"))
         .args(["/export-driver", "*", &dest_str])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1118,6 +1393,10 @@ mod backup_tests {
         assert!(is_trusted_driver_url("https://update.dbankcdn.com/download/chipset.exe"));
         assert!(!is_trusted_driver_url("http://update.platform.hihonorcloud.com/pkg/bios.exe"));
         assert!(!is_trusted_driver_url("https://evil-hihonor.com/malware.exe"));
+        assert!(!is_trusted_driver_url("https://honor.com:pw@evil.example/malware.exe"));
+        assert!(!is_trusted_driver_url("https://honor.com\\@evil.example/malware.exe"));
+        assert!(!is_trusted_driver_url("https://honor.com:80/malware.exe"));
+        assert!(is_trusted_driver_url("https://update.dbankcdn.com:443/driver.exe"));
         assert!(!is_trusted_driver_url("file:///C:/Windows/System32/cmd.exe"));
         assert!(!is_trusted_driver_url(""));
     }
@@ -1155,6 +1434,57 @@ mod backup_tests {
         let _ = std::fs::create_dir_all(&empty);
         assert!(restore_drivers_from_dir(&empty).is_err());
         let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn rule_check_lock_allows_read_but_denies_write_delete_and_rename() {
+        // Harmless fixture, never a downloaded executable or opened with ShellExecute.
+        // Unique private temporary directory; fixture cleanup runs on panic as well.
+        use std::io::Read;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "md-driver-rule-lock-{}-{nonce}", std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let fixture = Fixture(root);
+        let nested = fixture.0.join("download");
+        std::fs::create_dir(&nested).unwrap();
+        let target = nested.join("sample.txt");
+        std::fs::write(&target, b"harmless synthetic fixture").unwrap();
+        assert!(safe_final_path(&target));
+        let moved = nested.join("rename.txt");
+        let renamed_parent = fixture.0.join("rename-download");
+
+        {
+            let _guards = lock_download_ancestors(&target).expect("lock real local ancestors");
+            let _lock = lock_download_file(&target).expect("lock completed file");
+
+            let mut reader = lock_download_file(&target).expect("scanner read sharing compatible");
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"harmless synthetic fixture");
+
+            assert!(std::fs::OpenOptions::new().write(true).open(&target).is_err());
+            assert!(std::fs::rename(&target, &moved).is_err());
+            assert!(std::fs::remove_file(&target).is_err());
+            assert!(std::fs::rename(&nested, &renamed_parent).is_err());
+            assert!(target.is_file());
+            assert!(!moved.exists());
+            assert!(!renamed_parent.exists());
+        }
+
+        // Lock release proves failures above are not permissions/filesystem artifacts.
+        std::fs::write(&target, b"new contents").unwrap();
+        std::fs::rename(&target, &moved).unwrap();
+        std::fs::remove_file(&moved).unwrap();
+        std::fs::rename(&nested, &renamed_parent).unwrap();
     }
 
     #[test]

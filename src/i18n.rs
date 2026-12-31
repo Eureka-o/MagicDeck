@@ -51,18 +51,40 @@ pub fn t(key: &str) -> String {
 }
 
 pub fn tf(key: &str, args: &[&str]) -> String {
-    let mut out = t(key);
-    for (idx, val) in args.iter().enumerate() {
-        let simple = format!("{{{idx}}}");
-        out = out.replace(&simple, val);
-        // Also handle C# format specifiers like {0:0.0} or {0:X}
-        let prefix = format!("{{{idx}:");
-        while let Some(start) = out.find(&prefix) {
-            if let Some(end_rel) = out[start..].find('}') {
-                out.replace_range(start..=start + end_rel, val);
-            } else {
-                break;
+    let tmpl = t(key);
+    let bytes = tmpl.as_bytes();
+    let mut out = String::with_capacity(tmpl.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
             }
+            if j > i + 1 && j < bytes.len() {
+                let close = match bytes[j] {
+                    b'}' => Some(j),
+                    b':' => tmpl[j + 1..].find('}').map(|rel| j + 1 + rel),
+                    _ => None,
+                };
+                if let Some(end) = close {
+                    if let Ok(idx) = tmpl[i + 1..j].parse::<usize>() {
+                        if let Some(val) = args.get(idx) {
+                            out.push_str(val);
+                            i = end + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push('{');
+            i += 1;
+        } else if let Some(rel) = tmpl[i..].find('{') {
+            out.push_str(&tmpl[i..i + rel]);
+            i += rel;
+        } else {
+            out.push_str(&tmpl[i..]);
+            break;
         }
     }
     out
@@ -162,6 +184,12 @@ mod tests {
         assert_eq!(tf("{0} / {1}", &["10", "20"]), "10 / 20");
         assert_eq!(tf("No placeholders", &["ignored"]), "No placeholders");
         assert_eq!(tf("Unclosed {0:fmt", &["x"]), "Unclosed {0:fmt");
+        assert_eq!(tf("{0} / {1}", &["{1}", "X"]), "{1} / X");
+        assert_eq!(tf("{0}", &["{0}"]), "{0}");
+        assert_eq!(tf("{0:0.0}", &["{0:0.0}"]), "{0:0.0}");
+        assert_eq!(tf("{0} {1}", &["{0:fmt}", "ok"]), "{0:fmt} ok");
+        assert_eq!(tf("{0} {2}", &["a"]), "a {2}");
+        assert_eq!(tf("功率 {0:0.0} 瓦", &["12.5"]), "功率 12.5 瓦");
     }
 
     #[test]

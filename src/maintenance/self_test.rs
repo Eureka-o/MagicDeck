@@ -122,6 +122,12 @@ pub fn run() -> i32 {
     check("Direct2D & OSD masks", &|| {
         let d2d = D2dContext::new()?;
         let w = d2d.measure_width("MagicDeck Self-Test", 14.0, true);
+        let cached_width = d2d.measure_width("MagicDeck Self-Test", 14.0, true);
+        let _ = d2d.measure_height("MagicDeck Self-Test", 40.0, 14.0, true);
+        let after_wrap = d2d.measure_width("MagicDeck Self-Test", 14.0, true);
+        if w != cached_width || w != after_wrap {
+            return Err("text format cache changed measurement after another style".into());
+        }
         if !(w > 10.0 && w.is_finite()) {
             return Err(format!("invalid text width {w}"));
         }
@@ -151,6 +157,31 @@ pub fn run() -> i32 {
             json.len(),
             snap.app.elevated
         ))
+    });
+
+    check("Live telemetry preserves settings", &|| {
+        let mut snap = state::collect_snapshot(false);
+        let before = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
+        snap.apply_live(state::collect_live_snapshot());
+        let after = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
+        for key in ["charge","keyboard","hotkeys","touchpad","performance","powerTuning","appProfiles","pcManagerCompat","gpuMux","gpuOc","cooling","app"] {
+            if before.get(key).is_none() || before.get(key) != after.get(key) { return Err(format!("live telemetry changed {key}")); }
+        }
+        Ok("live data merged without replacing existing settings".into())
+    });
+
+    check("Security Center provider query", &|| {
+        // Windows Server may not provide WSC; unavailable is a legitimate
+        // result, never evidence that antivirus is healthy.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::features::security::query_av_health());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(health) => Ok(format!("Windows provider result: {health:?}")),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok("Windows provider timed out; UI handles this as unavailable".into()),
+            Err(e) => Err(format!("provider worker ended unexpectedly: {e}")),
+        }
     });
 
     check("Wi-Fi adapter (native)", &|| {

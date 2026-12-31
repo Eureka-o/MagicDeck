@@ -3,16 +3,15 @@ use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_List_SizeW,
-    CM_Get_DevNode_Status, CM_Locate_DevNodeW, CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
-    CM_LOCATE_DEVNODE_NORMAL, CR_BUFFER_SMALL, CR_SUCCESS,
+    CM_Get_DevNode_Status, CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_List_SizeW,
+    CM_Locate_DevNodeW, CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_LOCATE_DEVNODE_NORMAL,
+    CR_BUFFER_SMALL, CR_SUCCESS,
 };
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
-    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
-    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO,
-    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_PATH_INFO,
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
@@ -20,7 +19,9 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
     HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetHidGuid, HidD_GetPreparsedData,
     HidP_GetCaps, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS,
 };
-use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, LUID};
+use windows::Win32::Foundation::{
+    CloseHandle, FreeLibrary, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, LUID,
+};
 
 /// RAII wrapper for dynamically loaded DLL handles (`FreeLibrary` on drop).
 pub struct LibGuard(pub HMODULE);
@@ -34,7 +35,7 @@ impl LibGuard {
 
 impl Drop for LibGuard {
     fn drop(&mut self) {
-        if !self.0.0.is_null() {
+        if !self.0 .0.is_null() {
             unsafe {
                 let _ = FreeLibrary(self.0);
             }
@@ -45,17 +46,14 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
 use windows::Win32::Graphics::Gdi::{
-    ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_UPDATEREGISTRY, DEVMODEW,
+    ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_TYPE, CDS_UPDATEREGISTRY, DEVMODEW,
     DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS,
 };
-use windows::Win32::Security::{
-    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
-};
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, WriteFile,
     FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
@@ -65,16 +63,20 @@ use windows::Win32::System::Power::{
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcessToken, SetProcessMitigationPolicy, ProcessImageLoadPolicy,
-    ProcessRedirectionTrustPolicy,
+    GetCurrentProcess, OpenProcessToken, ProcessImageLoadPolicy, ProcessRedirectionTrustPolicy,
+    SetProcessMitigationPolicy,
 };
+use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use super::registry;
 
 fn to_wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 pub fn apply_process_hardening(elevated: bool, restrict_dlls: bool) {
@@ -372,7 +374,7 @@ pub fn read_battery_health() -> Option<BatteryHealth> {
     let paths = device_interface_paths(&GUID_DEVICE_BATTERY);
     for path in paths {
         let wpath = to_wide(&path);
-        let handle = unsafe {
+        let Ok(handle) = (unsafe {
             CreateFileW(
                 PCWSTR(wpath.as_ptr()),
                 0x80000000, // GENERIC_READ
@@ -382,8 +384,9 @@ pub fn read_battery_health() -> Option<BatteryHealth> {
                 FILE_ATTRIBUTE_NORMAL,
                 None,
             )
-        }
-        .ok()?;
+        }) else {
+            continue;
+        };
         if handle == INVALID_HANDLE_VALUE {
             continue;
         }
@@ -404,10 +407,16 @@ pub fn read_battery_health() -> Option<BatteryHealth> {
             .is_ok()
         };
         if !tag_ok || tag == 0 {
-            unsafe { let _ = CloseHandle(handle); }
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
             continue;
         }
-        let query = BatteryQueryInfo { tag, level: 0, at_rate: 0 };
+        let query = BatteryQueryInfo {
+            tag,
+            level: 0,
+            at_rate: 0,
+        };
         let mut info = BatteryInformation::default();
         let info_ok = unsafe {
             DeviceIoControl(
@@ -422,14 +431,17 @@ pub fn read_battery_health() -> Option<BatteryHealth> {
             )
             .is_ok()
         };
-        unsafe { let _ = CloseHandle(handle); }
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
         if info_ok
             && info.designed_capacity > 0
             && info.designed_capacity != u32::MAX
             && info.full_charged_capacity > 0
             && info.full_charged_capacity != u32::MAX
         {
-            let pct = ((info.full_charged_capacity as f64 / info.designed_capacity as f64) * 100.0).round() as u32;
+            let pct = ((info.full_charged_capacity as f64 / info.designed_capacity as f64) * 100.0)
+                .round() as u32;
             let cycles = if info.cycle_count == 0 || info.cycle_count == u32::MAX {
                 None
             } else {
@@ -540,10 +552,14 @@ pub fn list_present_hid() -> Vec<HidDeviceInfo> {
                 if unsafe { HidP_GetCaps(preparsed, &mut caps) } == HIDP_STATUS_SUCCESS {
                     has_caps = true;
                 }
-                unsafe { let _ = HidD_FreePreparsedData(preparsed); }
+                unsafe {
+                    let _ = HidD_FreePreparsedData(preparsed);
+                }
             }
         }
-        unsafe { let _ = CloseHandle(handle); }
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
         if ok && has_caps {
             out.push(HidDeviceInfo {
                 path,
@@ -578,7 +594,9 @@ pub fn write_hid_output_report(path: &str, report: &[u8]) -> Result<(), String> 
     }
     let mut written = 0u32;
     let res = unsafe { WriteFile(handle, Some(report), Some(&mut written), None) };
-    unsafe { let _ = CloseHandle(handle); }
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
     res.map_err(|e| format!("HID write failed: {e}"))?;
     if written as usize != report.len() {
         return Err(format!("Short HID write: {written} / {}", report.len()));
@@ -590,7 +608,9 @@ pub fn devnode_problem_of(instance_id: &str) -> Option<u32> {
     use windows::Win32::Devices::DeviceAndDriverInstallation::{CM_DEVNODE_STATUS_FLAGS, CM_PROB};
     let wid = to_wide(instance_id);
     let mut devinst = 0u32;
-    if unsafe { CM_Locate_DevNodeW(&mut devinst, PCWSTR(wid.as_ptr()), CM_LOCATE_DEVNODE_NORMAL) } != CR_SUCCESS {
+    if unsafe { CM_Locate_DevNodeW(&mut devinst, PCWSTR(wid.as_ptr()), CM_LOCATE_DEVNODE_NORMAL) }
+        != CR_SUCCESS
+    {
         return None;
     }
     let mut status = CM_DEVNODE_STATUS_FLAGS(0);
@@ -616,10 +636,10 @@ pub fn read_cpu_load_percent() -> Option<u8> {
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
     if unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.is_err() {
-        return *LAST_PCT.lock().unwrap();
+        return *LAST_PCT.lock().unwrap_or_else(|e| e.into_inner());
     }
     let cur = (ft_to_u64(idle), ft_to_u64(kernel), ft_to_u64(user));
-    let mut prev = PREV.lock().unwrap();
+    let mut prev = PREV.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((pi, pk, pu)) = *prev {
         let di = cur.0.saturating_sub(pi);
         let dk = cur.1.saturating_sub(pk);
@@ -627,21 +647,26 @@ pub fn read_cpu_load_percent() -> Option<u8> {
         let total = dk.saturating_add(du);
         if total > 0 {
             let busy = total.saturating_sub(di);
-            let pct = ((busy as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u8;
+            let pct = ((busy as f64 / total as f64) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u8;
             *prev = Some(cur);
-            let mut last = LAST_PCT.lock().unwrap();
+            let mut last = LAST_PCT.lock().unwrap_or_else(|e| e.into_inner());
             *last = Some(pct);
             return Some(pct);
         }
     } else {
         *prev = Some(cur);
     }
-    *LAST_PCT.lock().unwrap()
+    *LAST_PCT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn total_ram_gb() -> Option<u32> {
     let mut kb: u64 = 0;
-    if unsafe { windows::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory(&mut kb) }.is_ok()
+    if unsafe {
+        windows::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory(&mut kb)
+    }
+    .is_ok()
         && kb > 0
     {
         let gb = (kb as f64 / (1024.0 * 1024.0)).round() as u32;
@@ -673,7 +698,16 @@ pub fn total_fixed_storage_text() -> Option<String> {
             continue;
         }
         let mut total_number_of_bytes = 0u64;
-        if unsafe { GetDiskFreeSpaceExW(PCWSTR(wdrv.as_ptr()), None, Some(&mut total_number_of_bytes), None) }.is_ok() {
+        if unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(wdrv.as_ptr()),
+                None,
+                Some(&mut total_number_of_bytes),
+                None,
+            )
+        }
+        .is_ok()
+        {
             total_bytes = total_bytes.saturating_add(total_number_of_bytes);
         }
     }
@@ -701,7 +735,8 @@ type NvmlGetPower = unsafe extern "C" fn(*mut std::ffi::c_void, *mut u32) -> i32
 type NvmlGetClock = unsafe extern "C" fn(*mut std::ffi::c_void, u32, *mut u32) -> i32;
 type NvmlGetUtil = unsafe extern "C" fn(*mut std::ffi::c_void, *mut NvmlUtilization) -> i32;
 type NvmlGetMemoryInfo = unsafe extern "C" fn(*mut std::ffi::c_void, *mut NvmlMemory) -> i32;
-type NvmlGetFieldValues = unsafe extern "C" fn(*mut std::ffi::c_void, i32, *mut NvmlFieldValue) -> i32;
+type NvmlGetFieldValues =
+    unsafe extern "C" fn(*mut std::ffi::c_void, i32, *mut NvmlFieldValue) -> i32;
 
 const NVML_FI_DEV_MEMORY_TEMP: u32 = 82;
 const NVML_VALUE_TYPE_UNSIGNED_INT: u32 = 1;
@@ -819,6 +854,67 @@ pub fn shutdown_nvml_idle() {
             shutdown_nvml_locked(&mut st, true);
         }
     }
+}
+
+/// Schedules a single cancellable idle check after `NVML_IDLE_UNLOAD` so NVML is reliably
+/// unloaded when GPU consumers (such as HUD or dashboard pages) go idle, without waking a sleeping dGPU.
+pub fn note_gpu_consumer_idle() {
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    struct NvmlIdleCtrl {
+        deadline: Option<Instant>,
+        running: bool,
+    }
+
+    static CTRL: OnceLock<(Mutex<NvmlIdleCtrl>, Condvar)> = OnceLock::new();
+    let pair = CTRL.get_or_init(|| {
+        (
+            Mutex::new(NvmlIdleCtrl {
+                deadline: None,
+                running: false,
+            }),
+            Condvar::new(),
+        )
+    });
+    let mut guard = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+    guard.deadline = Some(Instant::now() + NVML_IDLE_UNLOAD + Duration::from_secs(2));
+    if !guard.running {
+        guard.running = true;
+        if std::thread::Builder::new()
+            .name("md-nvml-idle".into())
+            .spawn(move || loop {
+                let wait_dur = {
+                    let mut g = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        match g.deadline {
+                            None => {
+                                g = pair.1.wait(g).unwrap_or_else(|e| e.into_inner());
+                            }
+                            Some(dl) => {
+                                let now = Instant::now();
+                                if now >= dl {
+                                    g.deadline = None;
+                                    break None;
+                                }
+                                break Some(dl.saturating_duration_since(now));
+                            }
+                        }
+                    }
+                };
+                if let Some(dur) = wait_dur {
+                    let g = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = pair.1.wait_timeout(g, dur);
+                    continue;
+                }
+                shutdown_nvml_idle();
+            })
+            .is_err()
+        {
+            guard.running = false;
+        }
+    }
+    pair.1.notify_one();
 }
 
 /// Cleanly shuts down and unloads NVML while blocking further queries during dGPU sleep
@@ -1021,15 +1117,20 @@ pub fn read_nvidia_gpu_temp() -> Option<i32> {
                 .ok()
                 .and_then(|hmod| {
                     let guard = LibGuard(hmod);
-                    let init_ptr = GetProcAddress(guard.as_raw(), windows::core::s!("nvmlInit_v2"))?;
+                    let init_ptr =
+                        GetProcAddress(guard.as_raw(), windows::core::s!("nvmlInit_v2"))?;
                     let get_handle_ptr = GetProcAddress(
                         guard.as_raw(),
                         windows::core::s!("nvmlDeviceGetHandleByIndex_v2"),
                     )?;
-                    let get_temp_ptr =
-                        GetProcAddress(guard.as_raw(), windows::core::s!("nvmlDeviceGetTemperature"))?;
-                    let get_power_ptr =
-                        GetProcAddress(guard.as_raw(), windows::core::s!("nvmlDeviceGetPowerUsage"));
+                    let get_temp_ptr = GetProcAddress(
+                        guard.as_raw(),
+                        windows::core::s!("nvmlDeviceGetTemperature"),
+                    )?;
+                    let get_power_ptr = GetProcAddress(
+                        guard.as_raw(),
+                        windows::core::s!("nvmlDeviceGetPowerUsage"),
+                    );
                     let get_clock_ptr =
                         GetProcAddress(guard.as_raw(), windows::core::s!("nvmlDeviceGetClockInfo"));
                     let get_util_ptr = GetProcAddress(
@@ -1057,7 +1158,7 @@ pub fn read_nvidia_gpu_temp() -> Option<i32> {
                         get_mem: get_mem_ptr.map(|p| std::mem::transmute(p)),
                         get_field_values: get_fields_ptr.map(|p| std::mem::transmute(p)),
                     };
-                    let raw_hmod = guard.0.0 as usize;
+                    let raw_hmod = guard.0 .0 as usize;
                     std::mem::forget(guard); // Owned by NvmlSession; freed inside shutdown_nvml_locked(_, true).
                     Some((raw_hmod, fns))
                 })
@@ -1231,7 +1332,11 @@ pub struct BuiltInDisplay {
 pub fn find_builtin_display() -> Option<BuiltInDisplay> {
     let mut path_count = 0u32;
     let mut mode_count = 0u32;
-    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) }.0 != 0 {
+    if unsafe {
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+    }
+    .0 != 0
+    {
         return None;
     }
     let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
@@ -1264,7 +1369,11 @@ pub fn find_builtin_display() -> Option<BuiltInDisplay> {
         };
         if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } == 0 {
             let gdi = String::from_utf16_lossy(
-                source.viewGdiDeviceName.split(|&c| c == 0).next().unwrap_or(&[]),
+                source
+                    .viewGdiDeviceName
+                    .split(|&c| c == 0)
+                    .next()
+                    .unwrap_or(&[]),
             );
             Some(BuiltInDisplay {
                 gdi_name: gdi,
@@ -1314,7 +1423,11 @@ pub fn display_rates() -> (Option<u32>, Vec<u32>) {
         dmSize: std::mem::size_of::<DEVMODEW>() as u16,
         ..Default::default()
     };
-    let current = if unsafe { EnumDisplaySettingsW(PCWSTR(wgdi.as_ptr()), ENUM_CURRENT_SETTINGS, &mut cur_mode) }.as_bool() {
+    let current = if unsafe {
+        EnumDisplaySettingsW(PCWSTR(wgdi.as_ptr()), ENUM_CURRENT_SETTINGS, &mut cur_mode)
+    }
+    .as_bool()
+    {
         Some(cur_mode.dmDisplayFrequency)
     } else {
         None
@@ -1329,11 +1442,23 @@ pub fn display_rates() -> (Option<u32>, Vec<u32>) {
             dmSize: std::mem::size_of::<DEVMODEW>() as u16,
             ..Default::default()
         };
-        if !unsafe { EnumDisplaySettingsW(PCWSTR(wgdi.as_ptr()), windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(idx), &mut mode) }.as_bool() {
+        if !unsafe {
+            EnumDisplaySettingsW(
+                PCWSTR(wgdi.as_ptr()),
+                windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(idx),
+                &mut mode,
+            )
+        }
+        .as_bool()
+        {
             break;
         }
-        let same_res = cur_w == 0 || cur_h == 0 || (mode.dmPelsWidth == cur_w && mode.dmPelsHeight == cur_h);
-        if same_res && mode.dmDisplayFrequency >= 40 && !available.contains(&mode.dmDisplayFrequency) {
+        let same_res =
+            cur_w == 0 || cur_h == 0 || (mode.dmPelsWidth == cur_w && mode.dmPelsHeight == cur_h);
+        if same_res
+            && mode.dmDisplayFrequency >= 40
+            && !available.contains(&mode.dmDisplayFrequency)
+        {
             available.push(mode.dmDisplayFrequency);
         }
         idx += 1;
@@ -1347,14 +1472,16 @@ pub fn display_rates() -> (Option<u32>, Vec<u32>) {
     (current, available)
 }
 
-pub fn set_display_refresh_rate(hz: u32) -> Result<(), String> {
+fn set_display_refresh_rate_with_flags(hz: u32, persist_registry: bool) -> Result<(), String> {
     let panel = find_builtin_display().ok_or_else(|| "Built-in display not found".to_string())?;
     let wgdi = to_wide(&panel.gdi_name);
     let mut mode = DEVMODEW {
         dmSize: std::mem::size_of::<DEVMODEW>() as u16,
         ..Default::default()
     };
-    if !unsafe { EnumDisplaySettingsW(PCWSTR(wgdi.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool() {
+    if !unsafe { EnumDisplaySettingsW(PCWSTR(wgdi.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) }
+        .as_bool()
+    {
         return Err("Failed to query current display settings".into());
     }
     if mode.dmDisplayFrequency == hz {
@@ -1362,19 +1489,36 @@ pub fn set_display_refresh_rate(hz: u32) -> Result<(), String> {
     }
     mode.dmDisplayFrequency = hz;
     mode.dmFields = DM_DISPLAYFREQUENCY;
+    let flags = if persist_registry {
+        CDS_UPDATEREGISTRY
+    } else {
+        CDS_TYPE(0)
+    };
     let res = unsafe {
         ChangeDisplaySettingsExW(
             PCWSTR(wgdi.as_ptr()),
             Some(&mode),
             HWND::default(),
-            CDS_UPDATEREGISTRY,
+            flags,
             None,
         )
     };
     if res.0 != 0 {
-        return Err(format!("ChangeDisplaySettingsExW refused rate {hz} Hz (code {})", res.0));
+        return Err(format!(
+            "ChangeDisplaySettingsExW refused rate {hz} Hz (code {})",
+            res.0
+        ));
     }
     Ok(())
+}
+
+pub fn set_display_refresh_rate(hz: u32) -> Result<(), String> {
+    set_display_refresh_rate_with_flags(hz, true)
+}
+
+/// Switches refresh rate temporarily without writing `CDS_UPDATEREGISTRY`.
+pub fn set_display_refresh_rate_ephemeral(hz: u32) -> Result<(), String> {
+    set_display_refresh_rate_with_flags(hz, false)
 }
 
 pub fn is_hdr_active() -> bool {
@@ -1402,19 +1546,83 @@ pub fn is_hdr_active() -> bool {
     unsafe { DisplayConfigGetDeviceInfo(&mut info.header) == 0 && (info.flags & 0b110) == 0b010 }
 }
 
-// ---- Windows Power Overlay (PowrProf) ----
+// ---- Windows Power Overlay & Scheme Management (PowrProf) ----
 
+pub const BALANCED_SCHEME_GUID: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
 const GUID_EFFICIENCY: GUID = GUID::from_u128(0x961cc777_2547_4f9d_8174_7d86181b8a7a);
 const GUID_BALANCED_PLAN: GUID = GUID::from_u128(0x381b4222_f694_41f0_9685_ff5bb260df2e);
 const GUID_PERFORMANCE: GUID = GUID::from_u128(0xded574b5_45a0_4f42_8737_46345c09c238);
+
+pub fn format_guid(g: &GUID) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7],
+    )
+}
+
+pub fn parse_guid(raw: &str) -> Option<GUID> {
+    let hex: String = raw
+        .trim()
+        .trim_matches(|c| c == '{' || c == '}')
+        .chars()
+        .filter(|c| *c != '-')
+        .collect();
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let d1 = u32::from_str_radix(&hex[0..8], 16).ok()?;
+    let d2 = u16::from_str_radix(&hex[8..12], 16).ok()?;
+    let d3 = u16::from_str_radix(&hex[12..16], 16).ok()?;
+    let mut d4 = [0u8; 8];
+    for i in 0..8 {
+        d4[i] = u8::from_str_radix(&hex[16 + i * 2..18 + i * 2], 16).ok()?;
+    }
+    Some(GUID::from_values(d1, d2, d3, d4))
+}
+
+pub fn get_active_power_scheme_guid() -> Option<String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::System::Power::PowerGetActiveScheme;
+    unsafe {
+        let mut ptr: *mut GUID = null_mut();
+        if PowerGetActiveScheme(None, &mut ptr).is_err() || ptr.is_null() {
+            return None;
+        }
+        let s = format_guid(&*ptr);
+        let _ = LocalFree(HLOCAL(ptr as *mut _));
+        Some(s)
+    }
+}
+
+pub fn is_balanced_scheme_active() -> bool {
+    get_active_power_scheme_guid()
+        .as_deref()
+        .is_some_and(|g| g.eq_ignore_ascii_case(BALANCED_SCHEME_GUID))
+}
 
 pub fn get_power_overlay_mode() -> Option<&'static str> {
     type FnGetOverlay = unsafe extern "system" fn(*mut GUID) -> u32;
     let wlib = to_wide("powrprof.dll");
     let lib = LibGuard(
-        unsafe { LoadLibraryExW(PCWSTR(wlib.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()?,
+        unsafe { LoadLibraryExW(PCWSTR(wlib.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+            .ok()?,
     );
-    let ptr = unsafe { GetProcAddress(lib.as_raw(), windows::core::s!("PowerGetEffectiveOverlayScheme")) }?;
+    let ptr = unsafe {
+        GetProcAddress(
+            lib.as_raw(),
+            windows::core::s!("PowerGetEffectiveOverlayScheme"),
+        )
+    }?;
     let func: FnGetOverlay = unsafe { std::mem::transmute(ptr) };
     let mut guid = GUID::zeroed();
     if unsafe { func(&mut guid) } != 0 {
@@ -1439,13 +1647,20 @@ pub fn set_power_overlay_mode(mode: &str) -> Result<(), String> {
         unsafe { LoadLibraryExW(PCWSTR(wlib.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
             .map_err(|e| format!("powrprof.dll load failed: {e}"))?,
     );
-    let ptr = unsafe { GetProcAddress(lib.as_raw(), windows::core::s!("PowerSetActiveOverlayScheme")) }
-        .ok_or_else(|| "PowerSetActiveOverlayScheme not found".to_string())?;
+    let ptr = unsafe {
+        GetProcAddress(
+            lib.as_raw(),
+            windows::core::s!("PowerSetActiveOverlayScheme"),
+        )
+    }
+    .ok_or_else(|| "PowerSetActiveOverlayScheme not found".to_string())?;
     let func: FnSetOverlay = unsafe { std::mem::transmute(ptr) };
     // Windows 11 power overlays (Efficiency / Balanced / Performance) only take effect when
     // the base power plan is the standard Balanced plan; OEM plans like "HONOR Performance"
     // cause PowerSetActiveOverlayScheme to be ignored. Switch base plan to Balanced first.
-    let _ = unsafe { PowerSetActiveScheme(None, Some(&GUID_BALANCED_PLAN)) };
+    if !is_balanced_scheme_active() {
+        let _ = unsafe { PowerSetActiveScheme(None, Some(&GUID_BALANCED_PLAN)) };
+    }
     let guid = match mode.to_ascii_lowercase().as_str() {
         "efficiency" => GUID_EFFICIENCY,
         "performance" => GUID_PERFORMANCE,
@@ -1484,7 +1699,9 @@ impl SingleInstanceGuard {
         let wname = to_wide(name);
         let handle = unsafe { CreateMutexW(None, true, PCWSTR(wname.as_ptr())) }.ok()?;
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            unsafe { let _ = CloseHandle(handle); }
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
             return None;
         }
         Some(Self(handle))
@@ -1507,7 +1724,13 @@ pub fn is_single_instance_running(mutex_name: &str) -> bool {
     use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
 
     let wname = to_wide(mutex_name);
-    match unsafe { OpenMutexW(SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000), false, PCWSTR(wname.as_ptr())) } {
+    match unsafe {
+        OpenMutexW(
+            SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
+            false,
+            PCWSTR(wname.as_ptr()),
+        )
+    } {
         Ok(h) => {
             unsafe {
                 let _ = CloseHandle(h);
@@ -1518,24 +1741,117 @@ pub fn is_single_instance_running(mutex_name: &str) -> bool {
     }
 }
 
-pub fn acquire_single_instance(mutex_name: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SingleInstanceStatus {
+    Acquired,
+    AlreadyRunning,
+    Error,
+}
+
+pub fn acquire_single_instance_status(mutex_name: &str) -> SingleInstanceStatus {
     use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
 
     let wname = to_wide(mutex_name);
     let Ok(h) = (unsafe { CreateMutexW(None, false, PCWSTR(wname.as_ptr())) }) else {
-        return true;
+        return SingleInstanceStatus::Error;
     };
     let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     if already {
         unsafe {
             let _ = CloseHandle(h);
         }
-        false
+        SingleInstanceStatus::AlreadyRunning
     } else {
         // Intentionally keep mutex handle alive for the lifetime of the process
         let _ = h;
-        true
+        SingleInstanceStatus::Acquired
+    }
+}
+
+pub fn acquire_single_instance(mutex_name: &str) -> bool {
+    matches!(
+        acquire_single_instance_status(mutex_name),
+        SingleInstanceStatus::Acquired
+    )
+}
+
+/// Quotes a single CLI argument using Windows `CommandLineToArgvW` / MSVC CRT rules.
+pub fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '"'))
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Resolves `<SystemRoot>\System32\<exe>`, falling back to `C:\Windows\System32\<exe>`.
+pub fn system32_exe(exe: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(exe)
+}
+
+/// Resolves `<SystemRoot>\System32\WindowsPowerShell\v1.0\powershell.exe`.
+pub fn system32_powershell() -> std::path::PathBuf {
+    system32_exe("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
+/// Joins CLI arguments with exact Windows command-line escaping.
+pub fn join_win_args<S: AsRef<str>>(args: &[S]) -> String {
+    let mut out = String::new();
+    for (idx, a) in args.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(&quote_win_arg(a.as_ref()));
+    }
+    out
+}
+
+/// Spawns a named background thread without panicking/aborting on OS thread creation failure.
+pub fn spawn_bg<F>(name: &str, f: F) -> bool
+where
+    F: FnOnce() + Send + 'static,
+{
+    match std::thread::Builder::new().name(name.into()).spawn(f) {
+        Ok(_) => true,
+        Err(e) => {
+            crate::maintenance::logger::warn(&format!("Failed to spawn thread {name}: {e}"));
+            false
+        }
     }
 }
 
@@ -1598,6 +1914,337 @@ impl Drop for OwnedHandlesGuard {
                     let _ = CloseHandle(HANDLE(raw as *mut _));
                 }
             }
+        }
+    }
+}
+
+pub(crate) const TRAY_INSTANCE_MUTEX: &str = "Local\\MagicDeckSingleInstance";
+pub(crate) const TRAY_RESTART_EVENT: &str = "Local\\MagicDeckRestartTrayV1";
+pub(crate) use tray_restart::{
+    TrayRestartAttempt, TrayRestartLaunchError, TrayRestartOutcome, TrayRestartReady,
+    TrayRestartRequest,
+};
+
+mod tray_restart {
+    use std::io;
+    use std::mem::size_of;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::process::{Child, Command};
+    use std::ptr::null;
+    use windows_sys::core::{w, PCWSTR};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
+        FILE_MAP_WRITE, PAGE_READWRITE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, OpenEventW, OpenProcess, SetEvent, WaitForMultipleObjects,
+        EVENT_MODIFY_STATE, INFINITE,
+    };
+
+    const SLOT: PCWSTR = w!("Local\\MagicDeckTrayRestartRequestV1");
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const ID_SIZE: usize = size_of::<u128>();
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum TrayRestartAttempt {
+        Replace,
+        Start,
+        Recover,
+    }
+
+    impl TrayRestartAttempt {
+        pub(crate) fn parse(value: &str) -> Option<Self> {
+            match value {
+                "replace" => Some(Self::Replace),
+                "start" => Some(Self::Start),
+                "recover" => Some(Self::Recover),
+                _ => None,
+            }
+        }
+
+        fn arg(self) -> &'static str {
+            match self {
+                Self::Replace => "replace",
+                Self::Start => "start",
+                Self::Recover => "recover",
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum TrayRestartOutcome {
+        Replaced,
+        Started,
+        Recovered,
+        Pending,
+    }
+
+    pub(crate) enum TrayRestartLaunchError {
+        Failed(io::Error),
+        Unconfirmed(io::Error),
+    }
+
+    pub(crate) struct TrayRestartReady(OwnedHandle);
+
+    impl TrayRestartReady {
+        pub(crate) fn signal(self) -> io::Result<()> {
+            signal(&self.0)
+        }
+    }
+
+    /// The exclusive mapping carries only the request ID. Its lifetime covers the UI
+    /// observer and the supervisor so a second request cannot race the same shutdown.
+    pub(crate) struct TrayRestartRequest {
+        _slot: OwnedHandle,
+        id: u128,
+        armed: OwnedHandle,
+        commit: OwnedHandle,
+        primary_ready: OwnedHandle,
+        recovery_ready: OwnedHandle,
+        replaced: OwnedHandle,
+        recovered: OwnedHandle,
+        failed: OwnedHandle,
+    }
+
+    impl TrayRestartRequest {
+        pub(crate) fn create() -> Result<Self, String> {
+            let raw = unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    null(),
+                    PAGE_READWRITE,
+                    0,
+                    ID_SIZE as u32,
+                    SLOT,
+                )
+            };
+            let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            let slot = owned(raw).map_err(|e| format!("无法创建托盘交接请求：{e}"))?;
+            if already_exists {
+                return Err("已有托盘交接正在进行，请稍后重试".into());
+            }
+            let id = unsafe { windows::Win32::System::Com::CoCreateGuid() }
+                .map_err(|e| format!("无法生成托盘交接请求标识：{e}"))?
+                .to_u128();
+            let request =
+                Self::events(slot, id, true).map_err(|e| format!("无法创建托盘交接事件：{e}"))?;
+            let view = unsafe {
+                MapViewOfFile(request._slot.as_raw_handle(), FILE_MAP_WRITE, 0, 0, ID_SIZE)
+            };
+            if view.Value.is_null() {
+                return Err(format!(
+                    "无法写入托盘交接请求：{}",
+                    io::Error::last_os_error()
+                ));
+            }
+            unsafe {
+                view.Value.cast::<u128>().write_volatile(id);
+                UnmapViewOfFile(view);
+            }
+            Ok(request)
+        }
+
+        pub(crate) fn open(expected_id: Option<&str>) -> io::Result<Self> {
+            let slot = owned(unsafe { OpenFileMappingW(FILE_MAP_READ, 0, SLOT) })?;
+            let view = unsafe { MapViewOfFile(slot.as_raw_handle(), FILE_MAP_READ, 0, 0, ID_SIZE) };
+            if view.Value.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let id = unsafe {
+                let id = view.Value.cast::<u128>().read_volatile();
+                UnmapViewOfFile(view);
+                id
+            };
+            if id == 0
+                || expected_id
+                    .is_some_and(|expected| u128::from_str_radix(expected, 16).ok() != Some(id))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Tray restart request ID mismatch",
+                ));
+            }
+            Self::events(slot, id, false)
+        }
+
+        fn events(slot: OwnedHandle, id: u128, create: bool) -> io::Result<Self> {
+            let event = |suffix| {
+                let name =
+                    super::to_wide(&format!("Local\\MagicDeckTrayRestartV1-{id:032x}-{suffix}"));
+                if create {
+                    let raw = unsafe { CreateEventW(null(), 1, 0, name.as_ptr()) };
+                    let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+                    let handle = owned(raw)?;
+                    if already_exists {
+                        return Err(io::Error::from_raw_os_error(ERROR_ALREADY_EXISTS as i32));
+                    }
+                    Ok(handle)
+                } else {
+                    owned(unsafe { OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, 0, name.as_ptr()) })
+                }
+            };
+            Ok(Self {
+                _slot: slot,
+                id,
+                armed: event("armed")?,
+                commit: event("commit")?,
+                primary_ready: event("primary-ready")?,
+                recovery_ready: event("recovery-ready")?,
+                replaced: event("replaced")?,
+                recovered: event("recovered")?,
+                failed: event("failed")?,
+            })
+        }
+
+        pub(crate) fn start_supervisor(&self, predecessor: Option<u32>) -> io::Result<Child> {
+            Command::new(std::env::current_exe()?)
+                .arg("--tray-restart-supervisor")
+                .arg(format!("{:032x}", self.id))
+                .arg(predecessor.unwrap_or(0).to_string())
+                .spawn()
+        }
+
+        pub(crate) fn hand_off(&self) -> io::Result<()> {
+            let mut supervisor = self.start_supervisor(Some(std::process::id()))?;
+            wait_for_child_signal(&mut supervisor, &self.armed, 3_500)?;
+            signal(&self.commit)
+        }
+
+        pub(crate) fn wait_for_predecessor(&self, pid: u32) -> io::Result<()> {
+            let predecessor = owned(unsafe { OpenProcess(SYNCHRONIZE, 0, pid) })?;
+            signal(&self.armed)?;
+            let decision = wait(
+                &[
+                    self.failed.as_raw_handle(),
+                    self.commit.as_raw_handle(),
+                    predecessor.as_raw_handle(),
+                ],
+                INFINITE,
+            )?;
+            if decision != Some(1) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Tray handoff was cancelled",
+                ));
+            }
+            // The old process may be in hardware cleanup for an arbitrary duration.
+            // Only its actual exit allows a replacement to attempt the tray mutex.
+            wait(&[predecessor.as_raw_handle()], INFINITE)?;
+            Ok(())
+        }
+
+        pub(crate) fn launch_and_wait(
+            &self,
+            attempt: TrayRestartAttempt,
+        ) -> Result<(), TrayRestartLaunchError> {
+            let exe = std::env::current_exe().map_err(TrayRestartLaunchError::Failed)?;
+            let mut child = Command::new(exe)
+                .arg("--tray-restart")
+                .arg(format!("{:032x}", self.id))
+                .arg(attempt.arg())
+                .spawn()
+                .map_err(TrayRestartLaunchError::Failed)?;
+            let ready = match attempt {
+                TrayRestartAttempt::Recover => &self.recovery_ready,
+                _ => &self.primary_ready,
+            };
+            wait_for_child_signal(&mut child, ready, INFINITE).map_err(|e| {
+                // A clean exit before readiness is a quit request. Recovery is
+                // safe only after confirmed startup failure and process exit.
+                if matches!(child.try_wait(), Ok(Some(status)) if !status.success()) {
+                    TrayRestartLaunchError::Failed(e)
+                } else {
+                    TrayRestartLaunchError::Unconfirmed(e)
+                }
+            })
+        }
+
+        pub(crate) fn into_ready(self, attempt: TrayRestartAttempt) -> TrayRestartReady {
+            TrayRestartReady(match attempt {
+                TrayRestartAttempt::Recover => self.recovery_ready,
+                _ => self.primary_ready,
+            })
+        }
+
+        pub(crate) fn report(&self, result: Option<TrayRestartAttempt>) -> io::Result<()> {
+            signal(match result {
+                Some(TrayRestartAttempt::Recover) => &self.recovered,
+                Some(_) => &self.replaced,
+                None => &self.failed,
+            })
+        }
+
+        pub(crate) fn wait_for_outcome(
+            &self,
+            supervisor: Option<&Child>,
+        ) -> Result<TrayRestartOutcome, String> {
+            let mut handles = vec![
+                self.failed.as_raw_handle(),
+                self.recovered.as_raw_handle(),
+                self.replaced.as_raw_handle(),
+            ];
+            if let Some(child) = supervisor {
+                handles.push(child.as_raw_handle());
+            }
+            match wait(&handles, 30_000).map_err(|e| format!("无法确认托盘交接结果：{e}"))?
+            {
+                Some(0) => Err("托盘交接失败，请重试".into()),
+                Some(1) => Ok(TrayRestartOutcome::Recovered),
+                Some(2) if supervisor.is_some() => Ok(TrayRestartOutcome::Started),
+                Some(2) => Ok(TrayRestartOutcome::Replaced),
+                Some(_) => Err("托盘交接进程提前退出，请重试".into()),
+                None => Ok(TrayRestartOutcome::Pending),
+            }
+        }
+    }
+
+    fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
+        if handle.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+        }
+    }
+
+    fn signal(event: &OwnedHandle) -> io::Result<()> {
+        if unsafe { SetEvent(event.as_raw_handle()) } != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn wait(handles: &[HANDLE], timeout_ms: u32) -> io::Result<Option<usize>> {
+        let count = handles.len() as u32;
+        let result = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, timeout_ms) };
+        match result {
+            WAIT_TIMEOUT => Ok(None),
+            n if (WAIT_OBJECT_0..WAIT_OBJECT_0 + count).contains(&n) => {
+                Ok(Some((n - WAIT_OBJECT_0) as usize))
+            }
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    fn wait_for_child_signal(
+        child: &mut Child,
+        event: &OwnedHandle,
+        timeout_ms: u32,
+    ) -> io::Result<()> {
+        match wait(&[child.as_raw_handle(), event.as_raw_handle()], timeout_ms)? {
+            Some(1) if child.try_wait()?.is_none() => Ok(()),
+            Some(_) => Err(io::Error::other(format!(
+                "Tray child exited before handoff was confirmed: {:?}",
+                child.try_wait()?
+            ))),
+            None => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Tray child did not acknowledge handoff",
+            )),
         }
     }
 }
@@ -1689,7 +2336,9 @@ pub fn is_chinese_ui() -> bool {
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        unsafe { let _ = CloseHandle(self.0); }
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
     }
 }
 
@@ -1711,6 +2360,10 @@ pub fn get_built_in_display_info() -> Option<DisplayInfo> {
 
 pub fn set_built_in_refresh_rate(hz: u32) -> Result<(), String> {
     set_display_refresh_rate(hz)
+}
+
+pub fn set_built_in_refresh_rate_ephemeral(hz: u32) -> Result<(), String> {
+    set_display_refresh_rate_ephemeral(hz)
 }
 
 pub fn apps_use_light_theme() -> bool {
@@ -1787,7 +2440,9 @@ where
     F: FnOnce(&windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume) -> Result<T, String>,
 {
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-    use windows::Win32::Media::Audio::{eCapture, eConsole, IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::Media::Audio::{
+        eCapture, eConsole, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
@@ -1824,8 +2479,7 @@ pub fn is_default_mic_muted() -> Option<bool> {
 
 pub fn set_default_mic_muted(muted: bool) -> Result<bool, String> {
     with_default_mic_volume(|vol| {
-        unsafe { vol.SetMute(muted, null_mut()) }
-            .map_err(|e| format!("SetMute failed: {e}"))?;
+        unsafe { vol.SetMute(muted, null_mut()) }.map_err(|e| format!("SetMute failed: {e}"))?;
         Ok(muted)
     })
 }
@@ -1836,13 +2490,18 @@ pub fn toggle_default_mic_mute() -> Result<bool, String> {
             .map_err(|e| format!("GetMute failed: {e}"))?
             .as_bool();
         let next = !current;
-        unsafe { vol.SetMute(next, null_mut()) }
-            .map_err(|e| format!("SetMute failed: {e}"))?;
+        unsafe { vol.SetMute(next, null_mut()) }.map_err(|e| format!("SetMute failed: {e}"))?;
         Ok(next)
     })
 }
 
-pub fn run_elevated_self(args: &str) -> Result<u32, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElevatedRunOutcome {
+    Exited(u32),
+    UnconfirmedNoHandle,
+}
+
+pub fn run_elevated_self_checked(args: &str) -> Result<ElevatedRunOutcome, String> {
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 
@@ -1866,7 +2525,7 @@ pub fn run_elevated_self(args: &str) -> Result<u32, String> {
         .map_err(|_| "UAC prompt was cancelled or failed to start".to_string())?;
 
     if sei.hProcess.is_invalid() || sei.hProcess.0.is_null() {
-        return Ok(0);
+        return Ok(ElevatedRunOutcome::UnconfirmedNoHandle);
     }
 
     unsafe {
@@ -1874,15 +2533,32 @@ pub fn run_elevated_self(args: &str) -> Result<u32, String> {
         let mut code = 1u32;
         let _ = GetExitCodeProcess(sei.hProcess, &mut code);
         let _ = CloseHandle(sei.hProcess);
-        Ok(code)
+        Ok(ElevatedRunOutcome::Exited(code))
+    }
+}
+
+pub fn run_elevated_self(args: &str) -> Result<u32, String> {
+    match run_elevated_self_checked(args)? {
+        ElevatedRunOutcome::Exited(code) => Ok(code),
+        ElevatedRunOutcome::UnconfirmedNoHandle => {
+            Err("Elevated helper process handle was unavailable; result unconfirmed".into())
+        }
     }
 }
 
 const IDLE_TRIM_WS_THRESHOLD_BYTES: usize = 24 * 1024 * 1024;
 const IDLE_TRIM_PRESSURE_WS_BYTES: usize = 16 * 1024 * 1024;
+const IDLE_TRIM_PRESERVE_WS_BYTES: usize = 128 * 1024 * 1024;
 const IDLE_TRIM_COOLDOWN_MS: u64 = 60_000;
-static LAST_IDLE_TRIM_TICK_MS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static LAST_IDLE_TRIM_TICK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRESERVE_WORKING_SET: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Keeps warm WinUI 3 / XAML / DWrite working-set pages resident in Reactor tray mode
+/// so right-click menus stay responsive instead of re-faulting evicted pages.
+pub fn set_preserve_working_set(preserve: bool) {
+    PRESERVE_WORKING_SET.store(preserve, std::sync::atomic::Ordering::SeqCst);
+}
 
 pub fn current_working_set_bytes() -> Option<usize> {
     use windows_sys::Win32::System::ProcessStatus::{
@@ -1899,7 +2575,11 @@ pub fn current_working_set_bytes() -> Option<usize> {
     }
 }
 
-fn should_idle_trim(ws_bytes: Option<usize>, mem_load_pct: Option<u8>, elapsed_ms: Option<u64>) -> bool {
+fn should_idle_trim(
+    ws_bytes: Option<usize>,
+    mem_load_pct: Option<u8>,
+    elapsed_ms: Option<u64>,
+) -> bool {
     if elapsed_ms.is_some_and(|ms| ms < IDLE_TRIM_COOLDOWN_MS) {
         return false;
     }
@@ -1911,30 +2591,61 @@ fn should_idle_trim(ws_bytes: Option<usize>, mem_load_pct: Option<u8>, elapsed_m
     ws_bytes.is_some_and(|ws| ws > threshold)
 }
 
+fn should_idle_trim_with_policy(
+    ws_bytes: Option<usize>,
+    mem_load_pct: Option<u8>,
+    elapsed_ms: Option<u64>,
+    preserve_ws: bool,
+) -> bool {
+    if !preserve_ws {
+        return should_idle_trim(ws_bytes, mem_load_pct, elapsed_ms);
+    }
+    if elapsed_ms.is_some_and(|ms| ms < IDLE_TRIM_COOLDOWN_MS) {
+        return false;
+    }
+    mem_load_pct.is_some_and(|p| p >= 90)
+        && ws_bytes.is_some_and(|ws| ws > IDLE_TRIM_PRESERVE_WS_BYTES)
+}
+
 /// Empties unused working-set pages once via `SetProcessWorkingSetSizeEx(-1, -1)`
 /// (same effect as `EmptyWorkingSet`, without redundant `HeapCompact` or duplicate call).
 pub fn trim_working_set() {
+    trim_working_set_inner(true);
+}
+
+fn trim_working_set_inner(free_com_libraries: bool) {
     use windows::Win32::System::Com::CoFreeUnusedLibrariesEx;
     use windows::Win32::System::Memory::SetProcessWorkingSetSizeEx;
     unsafe {
-        CoFreeUnusedLibrariesEx(0, 0);
+        if free_com_libraries {
+            CoFreeUnusedLibrariesEx(0, 0);
+        }
         let proc = GetCurrentProcess();
         let _ = SetProcessWorkingSetSizeEx(proc, usize::MAX, usize::MAX, Default::default());
     }
 }
 
-/// Conditionally releases idle NVML resources and empties own working set only when
+/// Conditionally releases idle NVML/NVAPI resources and empties own working set only when
 /// above threshold and past cooldown (decoupled from EcoQoS mode changes).
 pub fn trim_idle_memory() {
+    if crate::features::app_profiles::is_game_session_active() {
+        return;
+    }
     shutdown_nvml_idle();
-    crate::hardware::gpu_load::release_gpu_pdh();
+    crate::features::gpu_oc::unload_nvapi();
+    let preserve_ws = PRESERVE_WORKING_SET.load(std::sync::atomic::Ordering::Relaxed);
     let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
     let prev = LAST_IDLE_TRIM_TICK_MS.load(std::sync::atomic::Ordering::Relaxed);
     let elapsed = (prev != 0).then(|| now.saturating_sub(prev));
     let mem_load = read_ram_stats().map(|(pct, _, _)| pct);
-    if should_idle_trim(current_working_set_bytes(), mem_load, elapsed) {
+    let will_trim =
+        should_idle_trim_with_policy(current_working_set_bytes(), mem_load, elapsed, preserve_ws);
+    if !preserve_ws || will_trim {
+        crate::hardware::gpu_load::release_gpu_pdh();
+    }
+    if will_trim {
         LAST_IDLE_TRIM_TICK_MS.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
-        trim_working_set();
+        trim_working_set_inner(!preserve_ws);
     }
 }
 
@@ -1958,7 +2669,8 @@ pub fn focus_hwnd(hwnd_raw: isize) {
             0
         };
         let cur_tid = GetCurrentThreadId();
-        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
         if attached {
@@ -1967,25 +2679,63 @@ pub fn focus_hwnd(hwnd_raw: isize) {
     }
 }
 
-/// Enables/disables Windows 11 EcoQoS (Efficiency Mode) for the current process.
-pub fn set_efficiency_mode(eco: bool) {
+static SELF_THROTTLE_STATE: std::sync::Mutex<(bool, bool)> = std::sync::Mutex::new((false, false));
+
+fn apply_self_power_throttling(eco: bool, timer_opt_out: bool) -> bool {
     use windows::Win32::System::Threading::{
         ProcessPowerThrottling, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     };
-    let state = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        StateMask: if eco { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+    const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+    let state = if timer_opt_out {
+        PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        }
+    } else {
+        PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: if eco {
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            } else {
+                0
+            },
+        }
     };
     unsafe {
-        let _ = SetProcessInformation(
+        SetProcessInformation(
             GetCurrentProcess(),
             ProcessPowerThrottling,
             &state as *const _ as *const _,
             std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-        );
+        )
+        .is_ok()
     }
+}
+
+/// Enables/disables Windows 11 EcoQoS (Efficiency Mode) for the current process.
+pub fn set_efficiency_mode(eco: bool) {
+    let mut st = SELF_THROTTLE_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    st.0 = eco;
+    let _ = apply_self_power_throttling(st.0, st.1);
+}
+
+/// Opts the current process in or out of Win11 22H2+ timer-resolution throttling without
+/// clobbering the tray's desired EcoQoS state.
+pub fn set_timer_resolution_opt_out(opt_out: bool) -> bool {
+    let mut st = SELF_THROTTLE_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ok = apply_self_power_throttling(st.0, opt_out);
+    if ok {
+        st.1 = opt_out;
+    }
+    ok
 }
 
 /// Ensures the process runs at `NORMAL_PRIORITY_CLASS` (e.g. overriding Task Scheduler's default Below Normal).
@@ -2054,9 +2804,23 @@ pub fn get_lid_keep_running() -> (bool, bool) {
         }
         let mut ac = 1u32;
         let mut dc = 1u32;
-        let _ = PowerReadACValueIndex(None, Some(scheme_ptr), Some(&sub_buttons), Some(&lid_action), &mut ac);
-        let _ = PowerReadDCValueIndex(None, Some(scheme_ptr), Some(&sub_buttons), Some(&lid_action), &mut dc);
-        let _ = windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(scheme_ptr as *mut _));
+        let _ = PowerReadACValueIndex(
+            None,
+            Some(scheme_ptr),
+            Some(&sub_buttons),
+            Some(&lid_action),
+            &mut ac,
+        );
+        let _ = PowerReadDCValueIndex(
+            None,
+            Some(scheme_ptr),
+            Some(&sub_buttons),
+            Some(&lid_action),
+            &mut dc,
+        );
+        let _ = windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(
+            scheme_ptr as *mut _,
+        ));
         (ac == 0, dc == 0)
     }
 }
@@ -2080,7 +2844,9 @@ pub fn set_lid_keep_running(on_battery: bool, keep_running: bool) -> Result<(), 
             PowerWriteACValueIndex(None, scheme_ptr, Some(&sub_buttons), Some(&lid_action), val).0
         };
         let _ = PowerSetActiveScheme(None, Some(scheme_ptr));
-        let _ = windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(scheme_ptr as *mut _));
+        let _ = windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(
+            scheme_ptr as *mut _,
+        ));
         if err != 0 {
             return Err(format!("PowerWrite lid action failed: {err}"));
         }
@@ -2188,7 +2954,6 @@ pub fn pick_program_file(title: &str) -> Option<String> {
     }
     result
 }
-
 
 /// Opens a native Windows Save dialog for exporting MagicDeck settings.
 pub fn pick_save_settings_file(title: &str, default_name: &str) -> Option<String> {
@@ -2419,6 +3184,7 @@ pub fn pick_icc_file(title: &str) -> Option<String> {
     }
     result
 }
+
 pub fn reboot_system() -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -2442,7 +3208,10 @@ pub fn reboot_to_uefi() -> Result<(), String> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
-            format!("shutdown /r /fw failed with code {:?}", output.status.code())
+            format!(
+                "shutdown /r /fw failed with code {:?}",
+                output.status.code()
+            )
         } else {
             stderr
         });
@@ -2453,8 +3222,8 @@ pub fn reboot_to_uefi() -> Result<(), String> {
 /// Triggers Windows graphics driver reset (`Win+Ctrl+Shift+B`) to recover HDMI/USB-C audio or display glitches.
 pub fn reset_gpu_driver() -> Result<(), String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-        VK_B, VK_LCONTROL, VK_LSHIFT, VK_LWIN,
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_B,
+        VK_LCONTROL, VK_LSHIFT, VK_LWIN,
     };
 
     let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
@@ -2463,7 +3232,11 @@ pub fn reset_gpu_driver() -> Result<(), String> {
             ki: KEYBDINPUT {
                 wVk: vk,
                 wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    Default::default()
+                },
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -2516,7 +3289,11 @@ pub fn trigger_win_v() -> Result<(), String> {
             ki: KEYBDINPUT {
                 wVk: vk,
                 wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    Default::default()
+                },
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -2542,10 +3319,7 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     extern "system" {
         fn OpenClipboard(hwnd_new_owner: *mut std::ffi::c_void) -> i32;
         fn EmptyClipboard() -> i32;
-        fn SetClipboardData(
-            format: u32,
-            hmem: *mut std::ffi::c_void,
-        ) -> *mut std::ffi::c_void;
+        fn SetClipboardData(format: u32, hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
         fn CloseClipboard() -> i32;
     }
     #[link(name = "kernel32")]
@@ -2619,6 +3393,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_and_formats_power_scheme_guids() {
+        let g = parse_guid("{381B4222-F694-41F0-9685-FF5BB260DF2E}").unwrap();
+        assert_eq!(format_guid(&g), BALANCED_SCHEME_GUID);
+        assert!(parse_guid("not-a-guid").is_none());
+        assert!(parse_guid("381b4222").is_none());
+    }
+
+    #[test]
     fn parses_cm_power_data_for_d0_and_d3cold() {
         let mut buf = [0u8; 56];
         buf[0..4].copy_from_slice(&56u32.to_le_bytes());
@@ -2642,12 +3424,52 @@ mod tests {
         // Unknown WS -> skip conservatively
         assert!(!should_idle_trim(None, Some(50), None));
         // Inside 60s cooldown -> skip even when WS is large
-        assert!(!should_idle_trim(Some(64 * 1024 * 1024), Some(90), Some(30_000)));
+        assert!(!should_idle_trim(
+            Some(64 * 1024 * 1024),
+            Some(90),
+            Some(30_000)
+        ));
         // Normal memory pressure: 24 MiB threshold
         assert!(!should_idle_trim(Some(20 * 1024 * 1024), Some(50), None));
-        assert!(should_idle_trim(Some(25 * 1024 * 1024), Some(50), Some(60_000)));
+        assert!(should_idle_trim(
+            Some(25 * 1024 * 1024),
+            Some(50),
+            Some(60_000)
+        ));
         // High memory pressure (>=80%): 16 MiB threshold
         assert!(!should_idle_trim(Some(15 * 1024 * 1024), Some(85), None));
         assert!(should_idle_trim(Some(20 * 1024 * 1024), Some(85), None));
+        // Preserved WinUI working set skips normal trimming and only trims under extreme pressure
+        assert!(!should_idle_trim_with_policy(
+            Some(64 * 1024 * 1024),
+            Some(85),
+            Some(120_000),
+            true
+        ));
+        assert!(!should_idle_trim_with_policy(
+            Some(140 * 1024 * 1024),
+            Some(80),
+            Some(120_000),
+            true
+        ));
+        assert!(should_idle_trim_with_policy(
+            Some(140 * 1024 * 1024),
+            Some(92),
+            Some(120_000),
+            true
+        ));
+    }
+
+    #[test]
+    fn win_arg_quoting_preserves_spaces_quotes_and_trailing_backslashes() {
+        assert_eq!(quote_win_arg("plain"), "plain");
+        assert_eq!(quote_win_arg(""), "\"\"");
+        assert_eq!(quote_win_arg("hello world"), "\"hello world\"");
+        assert_eq!(quote_win_arg("C:\\My Folder\\"), "\"C:\\My Folder\\\\\"");
+        assert_eq!(quote_win_arg("a\"b"), "\"a\\\"b\"");
+        assert_eq!(
+            join_win_args(&["--set-backup-drivers", "D:\\My Backups\\"]),
+            "--set-backup-drivers \"D:\\My Backups\\\\\""
+        );
     }
 }

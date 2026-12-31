@@ -198,7 +198,7 @@ pub(super) fn select_stale_oem_infs(
 }
 
 pub(super) fn scan_stale_oem_drivers(sys_root: &Path) -> OemDriverScanResult {
-    let Ok(drv_out) = Command::new("pnputil.exe")
+    let Ok(drv_out) = Command::new(crate::native::win32::system32_exe("pnputil.exe"))
         .args(["/enum-drivers"])
         .stdin(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
@@ -253,7 +253,7 @@ pub(super) fn scan_stale_oem_drivers(sys_root: &Path) -> OemDriverScanResult {
     flush_entry(&mut cur_oem, &mut cur_orig, &mut cur_ver);
 
     let mut bound_infs = HashSet::new();
-    if let Ok(dev_out) = Command::new("pnputil.exe")
+    if let Ok(dev_out) = Command::new(crate::native::win32::system32_exe("pnputil.exe"))
         .args(["/enum-devices", "/drivers"])
         .stdin(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
@@ -528,7 +528,7 @@ pub(super) fn delete_pnp_drivers_batch(
             on_step((idx + 1) as u64, deleted);
             continue;
         }
-        let out = Command::new("pnputil.exe")
+        let out = Command::new(crate::native::win32::system32_exe("pnputil.exe"))
             .args(["/delete-driver", oem])
             .stdin(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)

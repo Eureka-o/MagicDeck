@@ -1,6 +1,7 @@
 pub mod battery;
 pub mod fs_safe;
 pub mod hardening;
+pub(crate) mod named_mutex;
 pub mod pnp;
 pub mod privileges;
 pub mod registry;

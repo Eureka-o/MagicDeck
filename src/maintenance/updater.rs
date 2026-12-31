@@ -17,25 +17,24 @@ pub struct ReleaseCheck {
     pub is_newer: bool,
 }
 
-fn parse_version_tuple(raw: &str) -> Option<(u32, u32, u32)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let core = trimmed.split(['-', '+', ' ']).next()?;
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts
-        .next()
-        .and_then(|p| p.parse::<u32>().ok())
-        .unwrap_or(0);
-    let patch = parts
-        .next()
-        .and_then(|p| p.parse::<u32>().ok())
-        .unwrap_or(0);
-    Some((major, minor, patch))
+fn parse_release_version(raw: &str) -> Option<semver::Version> {
+    let trimmed = raw.trim();
+    let normalized = trimmed.strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V')).unwrap_or(trimmed);
+    semver::Version::parse(normalized).ok()
 }
 
+fn stable_release_version(raw: &str) -> Option<semver::Version> {
+    let version = parse_release_version(raw)?;
+    version.pre.is_empty().then_some(version)
+}
+
+/// The updater stays on the existing stable release channel (/releases/latest).
+/// A prerelease current version can upgrade to a stable version of the same core.
+/// Beta-to-beta updates require a deliberate manual download, not implicit opt-in.
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
-    match (parse_version_tuple(current), parse_version_tuple(candidate)) {
-        (Some(cur), Some(cand)) => cand > cur,
+    match (parse_release_version(current), stable_release_version(candidate)) {
+        (Some(cur), Some(cand)) => cand.cmp_precedence(&cur).is_gt(),
         _ => false,
     }
 }
@@ -58,7 +57,7 @@ pub fn extract_tag_from_releases_html(html: &str) -> Option<String> {
             .find(|c: char| matches!(c, '"' | '\'' | '?' | '#' | '/' | '<' | '>' | ' ' | '\r' | '\n'))
             .unwrap_or(rest.len());
         let candidate = rest[..end].trim();
-        if parse_version_tuple(candidate).is_some() {
+        if stable_release_version(candidate).is_some() {
             return Some(candidate.to_string());
         }
         offset = start;
@@ -77,10 +76,18 @@ fn fetch_latest_release_info() -> Result<(String, String, Option<String>, Option
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                // The stable endpoint should never offer a draft/prerelease.
+                // Reject an inconsistent response rather than opting into a beta.
+                if parsed["draft"].as_bool() != Some(false)
+                    || parsed["prerelease"].as_bool() != Some(false)
+                    || stable_release_version(latest_tag).is_none()
+                {
+                    return Err("Latest release endpoint did not return a published stable release".into());
+                }
                 let release_url = parsed["html_url"]
                     .as_str()
                     .map(str::trim)
-                    .filter(|s| s.starts_with("https://"))
+                    .filter(|s| is_safe_release_page_url(s))
                     .unwrap_or(GITHUB_RELEASES_PAGE)
                     .to_string();
                 let mut exe_url = None;
@@ -158,7 +165,7 @@ pub fn cached_available_update() -> Option<(String, String)> {
         return None;
     }
     let url = registry::read_hkcu_string(registry::H_SUPER_KEY, "App.LatestReleaseUrl")
-        .filter(|s| s.starts_with("https://"))
+        .filter(|s| is_safe_release_page_url(s))
         .unwrap_or_else(|| GITHUB_RELEASES_PAGE.to_string());
     Some((tag, url))
 }
@@ -166,6 +173,10 @@ pub fn cached_available_update() -> Option<(String, String)> {
 pub fn maybe_check_weekly_in_background() {
     // Background update polling is opt-in only once official release tags are published.
     let _ = WEEKLY_INTERVAL_SECS;
+}
+
+fn is_safe_release_page_url(url: &str) -> bool {
+    url.starts_with("https://github.com/Eureka-o/MagicDeck/")
 }
 
 pub fn is_safe_release_url(url: &str) -> bool {
@@ -350,6 +361,15 @@ pub fn download_and_apply_update() -> Result<String, String> {
     ));
     std::fs::create_dir(&stage_dir)
         .map_err(|e| format!("Failed to create staging directory: {e}"))?;
+    struct StageDirGuard(Option<std::path::PathBuf>);
+    impl Drop for StageDirGuard {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.take() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+    let mut stage_guard = StageDirGuard(Some(stage_dir.clone()));
     let tmp_exe = stage_dir.join(format!("MagicDeck-update-{safe_tag}.exe"));
     {
         use std::io::Write;
@@ -390,6 +410,8 @@ pub fn download_and_apply_update() -> Result<String, String> {
             return Err("Could not launch downloaded installer".into());
         }
     }
+    // Keep staging dir alive so the elevated installer process can execute from it.
+    stage_guard.0 = None;
     Ok(latest_tag)
 }
 
@@ -420,11 +442,18 @@ mod tests {
         assert!(is_newer_version("0.1.0", "v1.0.0"));
         assert!(is_newer_version("1.0.0", "v1.0.1"));
         assert!(is_newer_version("1.0.9", "1.1.0"));
-        assert!(is_newer_version("1.0.0", "v1.2.0-beta.1"));
+        assert!(!is_newer_version("1.0.0", "v1.2.0-beta.1"));
         assert!(!is_newer_version("1.0.0", "v1.0.0"));
         assert!(!is_newer_version("1.2.0", "v1.1.9"));
         assert!(!is_newer_version("1.0.0", "latest"));
         assert!(!is_newer_version("1.0.0", ""));
+        assert!(is_newer_version("0.9.0-beta.3", "v0.9.0"));
+        assert!(!is_newer_version("0.9.0-beta.3", "v0.9.0-beta.4"));
+        assert!(!is_newer_version("0.9.0", "v0.9.1-beta.3"));
+        assert!(!is_newer_version("0.9.0-beta.3", "v0.8.0"));
+        assert!(!is_newer_version("0.9.0+one", "v0.9.0+two"));
+        assert!(!is_newer_version("0.9.0", "v0.10"));
+        assert!(!is_newer_version("0.9.0", "v0.10.0-malformed_1"));
     }
 
     #[test]
@@ -437,6 +466,13 @@ mod tests {
         assert!(!is_safe_release_url("javascript:alert(1)"));
         assert!(!is_safe_release_url("https://evil.example.com/MagicDeck.exe"));
         assert!(!is_safe_release_url(""));
+        assert!(is_safe_release_page_url(GITHUB_RELEASES_PAGE));
+        assert!(is_safe_release_page_url(
+            "https://github.com/Eureka-o/MagicDeck/releases/tag/v0.9.0"
+        ));
+        assert!(!is_safe_release_page_url(
+            "https://github.com/other/repo/releases/latest"
+        ));
     }
 
     #[test]
@@ -481,5 +517,8 @@ mod tests {
         let canonical = r#"<link rel="canonical" href="https://github.com/Eureka-o/MagicDeck/releases/tag/v0.5.1">"#;
         assert_eq!(extract_tag_from_releases_html(canonical).as_deref(), Some("v0.5.1"));
         assert_eq!(extract_tag_from_releases_html("<html>no tag</html>"), None);
+        let prerelease = r#"<a href="/Eureka-o/MagicDeck/releases/tag/v1.0.0-beta.3">beta</a><a href="/Eureka-o/MagicDeck/releases/tag/v0.9.0">stable</a>"#;
+        assert_eq!(extract_tag_from_releases_html(prerelease).as_deref(), Some("v0.9.0"));
+        assert_eq!(extract_tag_from_releases_html(r#"<a href="/Eureka-o/MagicDeck/releases/tag/v1.0.0-beta.3">beta</a>"#), None);
     }
 }

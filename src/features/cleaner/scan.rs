@@ -6,11 +6,22 @@ use crate::features::cleaner::catalog::{
 pub fn scan_selected_disk_cleanup_with_progress(
     is_elevated: bool,
     selected_ids: &[String],
+    on_progress: impl FnMut(u8, &str),
+    on_rule_done: impl FnMut(&CleanItemReport),
+) -> DiskCleanScanReport {
+    clear_cancel();
+    scan_selected_prepared(is_elevated, selected_ids, on_progress, on_rule_done)
+}
+
+/// Single-flight caller clears cancellation before returning its worker permit.
+/// Do not reset it here: a cancellation between dispatch and startup is real.
+pub(crate) fn scan_selected_prepared(
+    is_elevated: bool,
+    selected_ids: &[String],
     mut on_progress: impl FnMut(u8, &str),
     mut on_rule_done: impl FnMut(&CleanItemReport),
 ) -> DiskCleanScanReport {
     let selected_set: HashSet<&str> = selected_ids.iter().map(String::as_str).collect();
-    clear_cancel();
     let want = |id: &str| !is_cancel_requested() && selected_set.contains(id);
     let total_steps = selected_set.len().max(1);
     on_progress(2, "正在准备按选中项扫描...");
@@ -742,9 +753,6 @@ pub fn scan_selected_disk_cleanup_with_progress(
             ("dev_go_build", Some("GOCACHE"), local_app_data.join("go-build")),
             ("dev_electron", Some("ELECTRON_CACHE"), local_app_data.join(r"electron\Cache")),
         ];
-        if Path::new(r"D:\DirMove\DevCache\pnpm-store").is_dir() {
-            dev_specs.push(("dev_pnpm_d", None, PathBuf::from(r"D:\DirMove\DevCache\pnpm-store")));
-        }
         let mut p_dev = Vec::new();
         let mut seen_dev_files = HashSet::new();
         let mut s_dev = WalkStats::default();
@@ -866,7 +874,7 @@ pub fn scan_selected_disk_cleanup_with_progress(
         report_step!("系统缩略图与图标缓存");
     }
 
-    // 3.3 浏览器与 WebView2 缓存 (支持安全跨盘目录联接)
+    // 3.3 浏览器与 WebView2 缓存
     if want("chromium_webcache") {
         let mut web_dirs = Vec::new();
         let whitelist = [
@@ -1633,3 +1641,4 @@ pub(super) fn collect_stale_old_updater_binaries(local_app_data: &Path) -> Vec<P
     }
     out
 }
+

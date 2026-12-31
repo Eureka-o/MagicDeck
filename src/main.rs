@@ -1,5 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(not(feature = "ui-winui"))]
+compile_error!("MagicDeck requires the ui-winui feature");
+
+pub mod runtime;
+pub mod app;
 pub mod features;
 pub mod hardware;
 pub mod i18n;
@@ -15,6 +20,17 @@ use native::{hardening, win32};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--auto-theme-action") {
+        let code = args
+            .get(1)
+            .and_then(|raw| crate::features::auto_theme::notify::parse_request(raw))
+            .and_then(|(action, target)| {
+                crate::features::auto_theme::notify::enqueue_action(action, target).ok()
+            })
+            .map(|()| 0)
+            .unwrap_or(2);
+        std::process::exit(code);
+    }
     if args.first().is_some_and(|a| a == "--version" || a == "-V") {
         win32::attach_parent_console();
         println!("MagicDeck {}", maintenance::version::display_version());
@@ -24,20 +40,14 @@ fn main() {
     let _ = hardening::apply(elevated);
     win32::ensure_normal_priority();
     logger::init(elevated, &args);
-    std::panic::set_hook(Box::new(|info| {
-        let loc = info
-            .location()
-            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-            .unwrap_or_else(|| "unknown".into());
-        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
-            (*s).to_string()
-        } else if let Some(s) = info.payload().downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "unknown panic payload".to_string()
-        };
-        logger::error(&format!("PANIC at {loc}: {payload}"));
-    }));
+
+    if args.first().is_some_and(|arg| arg == "--tray-restart" || arg == "--tray-restart-supervisor") {
+        if let Err(e) = run_tray_restart_command(&args) {
+            logger::error(&e);
+            std::process::exit(1);
+        }
+        return;
+    }
 
     if let Some(first) = args.first() {
         if first == "--install" {
@@ -49,8 +59,15 @@ fn main() {
                 Some(v) => v == "1",
                 None => crate::features::pc_manager_compat::read_mode() == "full",
             };
+            let norm = format!(
+                "{},{},{}",
+                if start { 1 } else { 0 },
+                if rec { 1 } else { 0 },
+                if disable_oem { 1 } else { 0 }
+            );
             if !win32::is_elevated() {
-                match win32::run_elevated_self(&format!("--install {opts}")) {
+                let cmdline = win32::join_win_args(&["--install", &norm]);
+                match win32::run_elevated_self(&cmdline) {
                     Ok(code) => std::process::exit(code as i32),
                     Err(e) => {
                         eprintln!("Error: {e}");
@@ -71,8 +88,10 @@ fn main() {
             let mut parts = opts.split(',');
             let keep = parts.next().unwrap_or("0") == "1";
             let reset = parts.next().unwrap_or("0") == "1";
+            let norm = format!("{},{}", if keep { 1 } else { 0 }, if reset { 1 } else { 0 });
             if !win32::is_elevated() {
-                match win32::run_elevated_self(&format!("--uninstall {opts}")) {
+                let cmdline = win32::join_win_args(&["--uninstall", &norm]);
+                match win32::run_elevated_self(&cmdline) {
                     Ok(code) => std::process::exit(code as i32),
                     Err(e) => {
                         eprintln!("Error: {e}");
@@ -84,16 +103,32 @@ fn main() {
                 Ok(()) => std::process::exit(0),
                 Err(e) => {
                     eprintln!("Uninstall error: {e}");
+                    if e.starts_with("卸载已中止") {
+                        std::process::exit(installer::EXIT_OEM_RESTORE_REQUIRED as i32);
+                    }
                     std::process::exit(1);
                 }
             }
         }
         if let Some(name) = first.strip_prefix("--set-") {
+            if args.len() > 2 {
+                eprintln!("Error: unexpected extra arguments for --set-{name}");
+                std::process::exit(2);
+            }
             let value = args.get(1).map(String::as_str).unwrap_or("");
-            match privileged::run_local(name, value) {
-                Ok(()) => std::process::exit(0),
+            match privileged::run_local_detailed(name, value) {
+                Ok(privileged::PrivilegedOutcome::Applied) => std::process::exit(0),
+                Ok(privileged::PrivilegedOutcome::AppliedNeedsReboot) => {
+                    std::process::exit(privileged::EXIT_CODE_OK_REBOOT_NEEDED as i32)
+                }
+                Ok(privileged::PrivilegedOutcome::Unconfirmed) => {
+                    std::process::exit(privileged::EXIT_CODE_UNCONFIRMED as i32)
+                }
                 Err(err) => {
                     eprintln!("Error: {err}");
+                    if native::wmi::is_result_unknown(&err) {
+                        std::process::exit(privileged::EXIT_CODE_UNCONFIRMED as i32);
+                    }
                     std::process::exit(1);
                 }
             }
@@ -167,44 +202,46 @@ fn main() {
     if installer::is_installed_copy() {
         let _ = std::fs::remove_file(installer::install_dir().join("MagicDeck.exe.old"));
         if start_in_tray {
-            let mut acquired = win32::acquire_single_instance("Local\\MagicDeckSingleInstance");
-            if !acquired {
-                // During an update (especially from an older build), wait up to ~5s for the previous
-                // instance to release its mutex before giving up.
-                for _ in 0..35 {
-                    std::thread::sleep(std::time::Duration::from_millis(150));
-                    if win32::acquire_single_instance("Local\\MagicDeckSingleInstance") {
-                        acquired = true;
-                        break;
-                    }
+            match acquire_tray_instance() {
+                win32::SingleInstanceStatus::Acquired => {
+                    reactor::run(reactor::LaunchMode::Tray);
+                    return;
+                }
+                win32::SingleInstanceStatus::AlreadyRunning => {
+                    logger::info("Another tray instance is already running; exiting");
+                    std::process::exit(0);
+                }
+                win32::SingleInstanceStatus::Error => {
+                    logger::error("Failed to create tray single-instance mutex; aborting startup");
+                    std::process::exit(1);
                 }
             }
-            if !acquired {
-                logger::info("Another tray instance is already running; exiting");
-                std::process::exit(0);
-            }
-            reactor::run(reactor::LaunchMode::Tray);
-            return;
         }
 
         if window_mode {
             if !elevated && !args.iter().any(|a| a == "--no-elevate") {
-                let joined = args.join(" ");
+                let joined = win32::join_win_args(&args);
                 if win32::spawn_elevated_self(&joined) {
                     std::process::exit(0);
                 }
             }
-            if let Some(ref p) = window_page {
-                let _ = crate::native::registry::write_hkcu_string(
-                    crate::native::registry::H_SUPER_KEY,
-                    "App.PendingPage",
-                    Some(p),
-                );
-            }
-            if !win32::acquire_single_instance("Local\\MagicDeckUiSingleInstance") {
-                logger::info("UI window already open; focusing existing window");
-                win32::signal_show_event("Local\\MagicDeckUiShow");
-                std::process::exit(0);
+            match win32::acquire_single_instance_status("Local\\MagicDeckUiSingleInstance") {
+                win32::SingleInstanceStatus::Acquired => {}
+                win32::SingleInstanceStatus::AlreadyRunning => {
+                    logger::info("UI window already open; focusing existing window");
+                    if let Err(err) = runtime::launch::write_pending_page(window_page.as_deref()) {
+                        logger::warn(&err);
+                    }
+                    if !runtime::launch::signal_ui_show_with_retry() {
+                        logger::warn("UI show event unavailable");
+                        std::process::exit(1);
+                    }
+                    std::process::exit(0);
+                }
+                win32::SingleInstanceStatus::Error => {
+                    logger::error("Failed to create UI single-instance mutex; exiting");
+                    std::process::exit(1);
+                }
             }
             reactor::run(reactor::LaunchMode::Window(window_page));
             return;
@@ -212,12 +249,10 @@ fn main() {
 
         // Standard launch (Start Menu / Desktop shortcut / post-install):
         // Ask running tray daemon to open `--window` cleanly (inherits tray elevation, 0 UAC).
-        if win32::is_single_instance_running("Local\\MagicDeckSingleInstance") {
-            let _ = crate::native::registry::write_hkcu_string(
-                crate::native::registry::H_SUPER_KEY,
-                "App.PendingPage",
-                None,
-            );
+        if win32::is_single_instance_running(win32::TRAY_INSTANCE_MUTEX) {
+            if let Err(err) = runtime::launch::write_pending_page(None) {
+                logger::warn(&err);
+            }
             if !win32::signal_show_event("Local\\MagicDeckUiShow") {
                 win32::signal_show_event("Local\\MagicDeckShow");
             }
@@ -225,7 +260,7 @@ fn main() {
         }
 
         if !elevated && !args.iter().any(|a| a == "--no-elevate") {
-            let joined = args.join(" ");
+            let joined = win32::join_win_args(&args);
             if win32::spawn_elevated_self(&joined) {
                 std::process::exit(0);
             }
@@ -233,14 +268,58 @@ fn main() {
 
         // Tray isn't running yet: start background tray daemon first, then open MainWindow cleanly.
         let _ = win32::spawn_self("--tray");
-        if !win32::acquire_single_instance("Local\\MagicDeckUiSingleInstance") {
-            win32::signal_show_event("Local\\MagicDeckUiShow");
+        if win32::acquire_single_instance_status("Local\\MagicDeckUiSingleInstance")
+            != win32::SingleInstanceStatus::Acquired
+        {
+            let _ = runtime::launch::write_pending_page(None);
+            if !runtime::launch::signal_ui_show_with_retry() {
+                logger::warn("UI show event unavailable");
+                std::process::exit(1);
+            }
             std::process::exit(0);
         }
         reactor::run(reactor::LaunchMode::Window(None));
-    } else if !win32::acquire_single_instance("Local\\MagicDeckSetupInstance") {
+    } else if win32::acquire_single_instance_status("Local\\MagicDeckSetupInstance")
+        != win32::SingleInstanceStatus::Acquired
+    {
         std::process::exit(0);
     } else {
         reactor::run(reactor::LaunchMode::Setup);
+    }
+}
+
+fn acquire_tray_instance() -> win32::SingleInstanceStatus {
+    // Preserve the short mutex retry for ordinary update/autostart races. An
+    // actual handoff already waited on the exact retiring process before launch.
+    let mut status = win32::acquire_single_instance_status(win32::TRAY_INSTANCE_MUTEX);
+    for _ in 0..40 {
+        if status != win32::SingleInstanceStatus::AlreadyRunning {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        status = win32::acquire_single_instance_status(win32::TRAY_INSTANCE_MUTEX);
+    }
+    status
+}
+
+fn run_tray_restart_command(args: &[String]) -> Result<(), String> {
+    let [command, id, mode] = args else {
+        return Err("Invalid tray handoff arguments".into());
+    };
+    if !installer::is_installed_copy() {
+        return Err("Tray handoff requires the installed executable".into());
+    }
+    let request = win32::TrayRestartRequest::open(Some(id))
+        .map_err(|e| format!("Tray handoff request unavailable: {e}"))?;
+    if command == "--tray-restart-supervisor" {
+        let predecessor = mode.parse::<u32>().map_err(|_| "Invalid tray predecessor PID")?;
+        return reactor::supervise_tray_restart(request, predecessor);
+    }
+
+    let attempt = win32::TrayRestartAttempt::parse(mode).ok_or("Invalid tray handoff attempt")?;
+    match acquire_tray_instance() {
+        win32::SingleInstanceStatus::Acquired => reactor::run_tray_restart(attempt, request.into_ready(attempt)),
+        win32::SingleInstanceStatus::AlreadyRunning => Err("Tray handoff lost the single-instance mutex to another tray".into()),
+        win32::SingleInstanceStatus::Error => Err("Failed to create tray single-instance mutex during handoff".into()),
     }
 }

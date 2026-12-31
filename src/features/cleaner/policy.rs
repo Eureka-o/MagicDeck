@@ -2,12 +2,22 @@ use super::*;
 
 pub fn is_excluded_path(path: &Path) -> bool {
     let lower = path.to_string_lossy().to_ascii_lowercase();
-    if lower.contains("\\system32\\driverstore\\temp\\") || lower.ends_with("\\system32\\driverstore\\temp") {
-        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-        if !matches!(ext.as_str(), "sys" | "dll" | "exe" | "inf" | "cat") {
-            return false;
-        }
-    }
+    let has_parent_dir = lower.contains("..\\")
+        || lower.contains("../")
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+    let exempt_driverstore_temp = !has_parent_dir
+        && (lower.contains("\\system32\\driverstore\\temp\\")
+            || lower.ends_with("\\system32\\driverstore\\temp"))
+        && !matches!(
+            path.extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str(),
+            "sys" | "dll" | "exe" | "inf" | "cat"
+        );
     const PROTECTED_FRAGMENTS: &[&str] = &[
         "\\package cache",
         "\\nvidia\\ngx",
@@ -37,7 +47,10 @@ pub fn is_excluded_path(path: &Path) -> bool {
         "\\.git\\",
         "\\node_modules\\",
     ];
-    if PROTECTED_FRAGMENTS.iter().any(|f| lower.contains(f)) {
+    if PROTECTED_FRAGMENTS
+        .iter()
+        .any(|f| !(exempt_driverstore_temp && *f == "\\system32\\") && lower.contains(f))
+    {
         return true;
     }
     if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
@@ -612,4 +625,17 @@ pub(super) fn find_running_blocker(running: &HashSet<String>, watch_procs: &[&st
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn driverstore_temp_exemption_keeps_traversal_and_filename_guards() {
+        assert!(!is_excluded_path(Path::new(r"C:\Windows\System32\DriverStore\Temp\foo.tmp")));
+        assert!(is_excluded_path(Path::new(r"C:\Windows\System32\DriverStore\Temp\bar.sys")));
+        assert!(is_excluded_path(Path::new(r"C:\Windows\System32\DriverStore\Temp\foo.lock")));
+        assert!(is_excluded_path(Path::new(r"C:\Windows\System32\DriverStore\Temp\..\..\config\SAM")));
+    }
 }

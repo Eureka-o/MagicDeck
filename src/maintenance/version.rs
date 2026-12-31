@@ -39,12 +39,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn semver_has_three_numeric_components() {
-        let parts: Vec<&str> = SEMVER.split('.').collect();
-        assert_eq!(parts.len(), 3, "CARGO_PKG_VERSION should be X.Y.Z");
-        for p in parts {
-            assert!(p.parse::<u16>().is_ok(), "non-numeric SemVer segment: {p}");
-        }
+    fn semver_has_valid_pe_numeric_core() {
+        let v = semver::Version::parse(SEMVER).expect("valid Cargo SemVer");
+        assert!(v.build.is_empty());
+        assert!(u16::try_from(v.major).is_ok());
+        assert!(u16::try_from(v.minor).is_ok());
+        assert!(u16::try_from(v.patch).is_ok());
     }
 
     #[test]
@@ -55,24 +55,16 @@ mod tests {
     }
 
     #[test]
-    fn rc_manifest_and_installer_match_cargo_version() {
-        let mut parts = SEMVER.split('.');
-        let maj = parts.next().unwrap();
-        let min = parts.next().unwrap();
-        let pat = parts.next().unwrap();
-        let dot4 = format!("{SEMVER}.0");
-        let comma4 = format!("{maj},{min},{pat},0");
-
+    fn rc_manifest_match_cargo_version() {
+        let v = semver::Version::parse(SEMVER).unwrap();
+        let dot4 = format!("{}.{}.{}.0", v.major, v.minor, v.patch);
+        let comma4 = format!("{},{},{},0", v.major, v.minor, v.patch);
         let rc = include_str!("../../app.rc");
         assert!(rc.contains(&format!("FILEVERSION {comma4}")));
         assert!(rc.contains(&format!("PRODUCTVERSION {comma4}")));
         assert!(rc.contains(&format!("\"FileVersion\", \"{dot4}\\0\"")));
         assert!(rc.contains(&format!("\"ProductVersion\", \"{SEMVER}\\0\"")));
-
         let manifest = include_str!("../../app.manifest");
         assert!(manifest.contains(&format!("version=\"{dot4}\"")));
-
-        let nsi = include_str!("../../installer/MagicDeck.nsi");
-        assert!(nsi.contains(&format!("!define APP_VERSION \"{SEMVER}\"")));
     }
 }

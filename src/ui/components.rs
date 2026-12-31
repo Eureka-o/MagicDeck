@@ -184,7 +184,10 @@ pub(super) fn toggle_row(
             .spacing(2.0)
             .vertical_alignment(VerticalAlignment::Center)
             .children((
-                TextBlock::new().text(title.to_string()).font_size(14.0),
+                TextBlock::new()
+                    .text(title.to_string())
+                    .font_size(14.0)
+                    .text_wrapping(TextWrapping::Wrap),
                 TextBlock::new()
                     .text(sub.to_string())
                     .font_size(12.0)
@@ -196,6 +199,7 @@ pub(super) fn toggle_row(
         TextBlock::new()
             .text(title.to_string())
             .font_size(14.0)
+            .text_wrapping(TextWrapping::Wrap)
             .vertical_alignment(VerticalAlignment::Center)
             .into()
     };
@@ -233,6 +237,7 @@ pub(super) fn toggle_row(
                         .grid_column(1)
                         .content(
                             ToggleSwitch::new()
+                                .automation_name(title)
                                 .is_on(is_on)
                                 .is_enabled(enabled)
                                 .on_content("")
@@ -416,21 +421,64 @@ pub(super) fn info_row(
         .into()
 }
 
+pub(super) const DYNAMIC_COMBO_MIN_WIDTH: f64 = 96.0;
+
 pub(super) fn combo_row(
     title: &str,
     items: Vec<String>,
     selected: Option<usize>,
     on_changed: Callback<Option<usize>>,
 ) -> View {
-    combo_row_width(title, items, selected, 140.0, on_changed)
+    combo_row_width(title, items, selected, DYNAMIC_COMBO_MIN_WIDTH, on_changed)
 }
 
-#[allow(dead_code)]
 pub(super) fn combo_row_width(
     title: &str,
     items: Vec<String>,
     selected: Option<usize>,
-    combo_width: f64,
+    min_width: f64,
+    on_changed: Callback<Option<usize>>,
+) -> View {
+    let key = format!("{title}\u{1e}{}", items.join("\u{1f}"));
+    Border::new()
+        .padding(Thickness::new(18.0, 10.0, 18.0, 10.0))
+        .content(
+            Grid::new()
+                .columns([GridLength::Star(1.0), GridLength::Auto])
+                .column_spacing(16.0)
+                .children((
+                    TextBlock::new()
+                        .text(title.to_string())
+                        .font_size(14.0)
+                        .text_wrapping(TextWrapping::Wrap)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .grid_column(0),
+                    Grid::new()
+                        .grid_column(1)
+                        .horizontal_alignment(HorizontalAlignment::Right)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .keyed_children([keyed(
+                            key,
+                            ComboBox::new()
+                                .min_width(min_width)
+                                .horizontal_alignment(HorizontalAlignment::Right)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .items_source(items)
+                                .selected_index(selected)
+                                .on_selection_changed(on_changed),
+                        )]),
+                )),
+        )
+        .into()
+}
+
+pub(super) fn combo_row_enabled(
+    title: &str,
+    items: Vec<String>,
+    selected: Option<usize>,
+    min_width: f64,
+    enabled: bool,
+    key: String,
     on_changed: Callback<Option<usize>>,
 ) -> View {
     Border::new()
@@ -443,15 +491,91 @@ pub(super) fn combo_row_width(
                     TextBlock::new()
                         .text(title.to_string())
                         .font_size(14.0)
+                        .text_wrapping(TextWrapping::Wrap)
                         .vertical_alignment(VerticalAlignment::Center)
                         .grid_column(0),
-                    ComboBox::new()
-                        .width(combo_width)
+                    Grid::new()
+                        .grid_column(1)
                         .horizontal_alignment(HorizontalAlignment::Right)
-                        .items_source(items)
-                        .selected_index(selected)
-                        .on_selection_changed(on_changed)
-                        .grid_column(1),
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .keyed_children([keyed(
+                            key,
+                            ComboBox::new()
+                                .min_width(min_width)
+                                .is_enabled(enabled)
+                                .horizontal_alignment(HorizontalAlignment::Right)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .items_source(items)
+                                .selected_index(selected)
+                                .on_selection_changed(on_changed),
+                        )]),
+                )),
+        )
+        .into()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn combo_row_enabled_sub(
+    title: &str,
+    secondary: Option<&str>,
+    items: Vec<String>,
+    selected: Option<usize>,
+    min_width: f64,
+    enabled: bool,
+    key: String,
+    c: UiColors,
+    on_changed: Callback<Option<usize>>,
+) -> View {
+    let left: View = if let Some(sub) = secondary {
+        StackPanel::new()
+            .spacing(2.0)
+            .vertical_alignment(VerticalAlignment::Center)
+            .grid_column(0)
+            .children((
+                TextBlock::new()
+                    .text(title.to_string())
+                    .font_size(14.0)
+                    .text_wrapping(TextWrapping::Wrap),
+                TextBlock::new()
+                    .text(sub.to_string())
+                    .font_size(12.0)
+                    .foreground(c.secondary)
+                    .text_wrapping(TextWrapping::Wrap),
+            ))
+            .into()
+    } else {
+        TextBlock::new()
+            .text(title.to_string())
+            .font_size(14.0)
+            .text_wrapping(TextWrapping::Wrap)
+            .vertical_alignment(VerticalAlignment::Center)
+            .grid_column(0)
+            .into()
+    };
+
+    Border::new()
+        .padding(Thickness::new(18.0, 10.0, 18.0, 10.0))
+        .content(
+            Grid::new()
+                .columns([GridLength::Star(1.0), GridLength::Auto])
+                .column_spacing(16.0)
+                .children((
+                    left,
+                    Grid::new()
+                        .grid_column(1)
+                        .horizontal_alignment(HorizontalAlignment::Right)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .keyed_children([keyed(
+                            key,
+                            ComboBox::new()
+                                .min_width(min_width)
+                                .is_enabled(enabled)
+                                .horizontal_alignment(HorizontalAlignment::Right)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .items_source(items)
+                                .selected_index(selected)
+                                .on_selection_changed(on_changed),
+                        )]),
                 )),
         )
         .into()
@@ -504,10 +628,12 @@ fn quick_tile_card(
                                 .children((
                                     TextBlock::new()
                                         .text(label.to_string())
+                                        .text_wrapping(TextWrapping::Wrap)
                                         .font_size(13.0)
                                         .foreground(c.secondary),
                                     TextBlock::new()
                                         .text(value.to_string())
+                                        .text_wrapping(TextWrapping::Wrap)
                                         .font_size(15.0)
                                         .font_weight(FontWeight::SEMI_BOLD),
                                 )),
@@ -590,10 +716,12 @@ pub(super) fn hw_cell(
         .children((
             TextBlock::new()
                 .text(title.to_string())
+                .text_wrapping(TextWrapping::Wrap)
                 .font_size(13.0)
                 .foreground(c.secondary),
             TextBlock::new()
                 .text(value.to_string())
+                .text_wrapping(TextWrapping::Wrap)
                 .font_size(16.0)
                 .font_weight(FontWeight::SEMI_BOLD),
         ));
@@ -793,26 +921,58 @@ pub(super) fn keyed_action_btn(
 }
 
 pub(super) fn compact_btn(label: &str, accent: bool, enabled: bool, on_click: Callback<()>) -> View {
-    hand_wrap(
-        Button::new()
-            .style(if accent {
-                ButtonStyle::Accent
-            } else {
-                ButtonStyle::Default
-            })
-            .min_width(0.0)
-            .height(28.0)
-            .padding(Thickness::xy(9.0, 0.0))
-            .is_enabled(enabled)
-            .content(
-                TextBlock::new()
-                    .text(label.to_string())
-                    .font_size(12.0)
-                    .vertical_alignment(VerticalAlignment::Center),
-            )
-            .on_click(on_click),
-    )
-    .into()
+    // Key by style so Accent -> Default never hits windows-reactor's `SetStyle(None)` which drops
+    // WinUI 3's implicit rounded DefaultButtonStyle corners.
+    let style_key = if accent { "b-acc" } else { "b-def" };
+    let btn: View = Button::new()
+        .style(if accent {
+            ButtonStyle::Accent
+        } else {
+            ButtonStyle::Default
+        })
+        .min_width(0.0)
+        .height(28.0)
+        .padding(Thickness::xy(9.0, 0.0))
+        .is_enabled(enabled)
+        .content(
+            TextBlock::new()
+                .text(label.to_string())
+                .font_size(12.0)
+                .vertical_alignment(VerticalAlignment::Center),
+        )
+        .on_click(on_click)
+        .into();
+    hand_wrap(Grid::new().keyed_children([keyed(style_key, btn)])).into()
+}
+
+pub(super) fn hand_btn_tooltip(
+    label: &str,
+    tooltip: Option<&str>,
+    accent: bool,
+    enabled: bool,
+    min_w: f64,
+    on_click: Callback<()>,
+) -> View {
+    // Key by style so Accent -> Default never hits windows-reactor's `SetStyle(None)` which drops
+    // WinUI 3's implicit rounded DefaultButtonStyle corners.
+    let style_key = if accent { "b-acc" } else { "b-def" };
+    let btn = Button::new()
+        .style(if accent {
+            ButtonStyle::Accent
+        } else {
+            ButtonStyle::Default
+        })
+        .min_width(min_w)
+        .height(32.0)
+        .is_enabled(enabled)
+        .content(label.to_string())
+        .on_click(on_click);
+    let view: View = if let Some(tip) = tooltip {
+        btn.tooltip(tip)
+    } else {
+        btn.into()
+    };
+    hand_wrap(Grid::new().keyed_children([keyed(style_key, view)])).into()
 }
 
 pub(super) fn hand_btn_wide(
@@ -822,26 +982,7 @@ pub(super) fn hand_btn_wide(
     min_w: f64,
     on_click: Callback<()>,
 ) -> View {
-    // Key by style so Accent -> Default never hits windows-reactor's `SetStyle(None)` which drops
-    // WinUI 3's implicit rounded DefaultButtonStyle corners.
-    let style_key = if accent { "b-acc" } else { "b-def" };
-    hand_wrap(
-        Grid::new().keyed_children([keyed(
-            style_key,
-            Button::new()
-                .style(if accent {
-                    ButtonStyle::Accent
-                } else {
-                    ButtonStyle::Default
-                })
-                .min_width(min_w)
-                .height(32.0)
-                .is_enabled(enabled)
-                .content(label.to_string())
-                .on_click(on_click),
-        )]),
-    )
-    .into()
+    hand_btn_tooltip(label, None, accent, enabled, min_w, on_click)
 }
 
 pub fn format_bytes(bytes: u64) -> String {

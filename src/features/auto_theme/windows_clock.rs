@@ -1,0 +1,17 @@
+//! Windows dynamic date-specific DST, recovered from previous checked implementation.
+use super::schedule::{CivilClock,CivilDate,LocalMapping,ScheduleError};
+use windows_sys::Win32::{Foundation::{FILETIME,SYSTEMTIME},System::{Time::*,SystemInformation::GetSystemTimeAsFileTime}};
+const EPOCH:i64=11_644_473_600_000;const MIN:i64=60_000;const ERR:ScheduleError=ScheduleError::CivilTimeUnavailable;
+fn to_ms(f:FILETIME)->Result<i64,ScheduleError>{i64::try_from(((u64::from(f.dwHighDateTime)<<32)|u64::from(f.dwLowDateTime))/10000).ok().and_then(|n|n.checked_sub(EPOCH)).ok_or(ERR)}
+fn ft(ms:i64)->Result<FILETIME,ScheduleError>{let n=ms.checked_add(EPOCH).and_then(|m|u64::try_from(m).ok()).and_then(|m|m.checked_mul(10000)).ok_or(ERR)?;Ok(FILETIME{dwLowDateTime:n as u32,dwHighDateTime:(n>>32)as u32})}
+fn st_ms(st:&SYSTEMTIME)->Result<i64,ScheduleError>{let mut f:FILETIME=unsafe{std::mem::zeroed()};if unsafe{SystemTimeToFileTime(st,&mut f)}==0{return Err(ERR)}to_ms(f)}
+fn ms_st(ms:i64)->Result<SYSTEMTIME,ScheduleError>{let f=ft(ms)?;let mut st:SYSTEMTIME=unsafe{std::mem::zeroed()};if unsafe{FileTimeToSystemTime(&f,&mut st)}==0{return Err(ERR)}Ok(st)}
+pub fn now_utc_ms()->Result<i64,ScheduleError>{let mut f:FILETIME=unsafe{std::mem::zeroed()};unsafe{GetSystemTimeAsFileTime(&mut f)};to_ms(f)}
+pub struct WindowsClock(DYNAMIC_TIME_ZONE_INFORMATION);impl WindowsClock{
+pub fn capture()->Result<Self,ScheduleError>{let mut z:DYNAMIC_TIME_ZONE_INFORMATION=unsafe{std::mem::zeroed()};if unsafe{GetDynamicTimeZoneInformation(&mut z)}==u32::MAX{return Err(ERR)}Ok(Self(z))}
+fn local(&self,t:i64)->Result<SYSTEMTIME,ScheduleError>{let utc=ms_st(t)?;let mut l:SYSTEMTIME=unsafe{std::mem::zeroed()};if unsafe{SystemTimeToTzSpecificLocalTimeEx(&self.0,&utc,&mut l)}==0{return Err(ERR)}Ok(l)}
+fn candidates(&self,w:i64,biases:&[i32])->Result<Vec<i64>,ScheduleError>{let mut r=Vec::new();for &b in biases{let t=w.checked_add(i64::from(b)*MIN).ok_or(ERR)?;if st_ms(&self.local(t)?)?==w{r.push(t)}}r.sort_unstable();r.dedup();Ok(r)}
+fn biases(&self,y:u16)->Result<Vec<i32>,ScheduleError>{let mut r=Vec::new();for y in [y.checked_sub(1),Some(y),y.checked_add(1)].into_iter().flatten(){let mut q:TIME_ZONE_INFORMATION=unsafe{std::mem::zeroed()};if unsafe{GetTimeZoneInformationForYear(y,&self.0,&mut q)}==0{return Err(ERR)}for d in [q.StandardBias,q.DaylightBias]{let b=q.Bias.checked_add(d).ok_or(ERR)?;if b.unsigned_abs()>1440{return Err(ERR)}r.push(b)}}r.sort_unstable();r.dedup();Ok(r)}}
+impl CivilClock for WindowsClock{fn local_date(&self,t:i64)->Result<CivilDate,ScheduleError>{let s=self.local(t)?;Ok(CivilDate{year:i32::from(s.wYear),month:u32::from(s.wMonth),day:u32::from(s.wDay)})}
+fn map_local_minute(&self,d:CivilDate,m:u16)->Result<LocalMapping,ScheduleError>{if m>=1440{return Err(ERR)}let s=SYSTEMTIME{wYear:u16::try_from(d.year).map_err(|_|ERR)?,wMonth:u16::try_from(d.month).map_err(|_|ERR)?,wDay:u16::try_from(d.day).map_err(|_|ERR)?,wDayOfWeek:0,wHour:m/60,wMinute:m%60,wSecond:0,wMilliseconds:0};let w=st_ms(&s)?;let b=self.biases(s.wYear)?;
+match self.candidates(w,&b)?.as_slice(){[one]=>Ok(LocalMapping::Single(*one)),[first,last]=>Ok(LocalMapping::Fold{earlier_utc_ms:*first,later_utc_ms:*last}),[]=>{for step in 1..=1440{let mut hi=w.checked_add(step*MIN).ok_or(ERR)?;if !self.candidates(hi,&b)?.is_empty(){let mut lo=hi-MIN;while hi-lo>1{let mid=lo+(hi-lo)/2;if self.candidates(mid,&b)?.is_empty(){lo=mid}else{hi=mid}}return Ok(LocalMapping::Gap{first_valid_utc_ms:*self.candidates(hi,&b)?.first().ok_or(ERR)?})}}Err(ERR)},_=>Err(ERR)}}}

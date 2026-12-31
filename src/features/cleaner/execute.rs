@@ -27,9 +27,19 @@ pub fn execute_disk_cleanup(
 pub fn execute_disk_cleanup_with_progress(
     cmd: &DiskCleanExecuteCmd,
     is_elevated: bool,
-    mut on_progress: impl FnMut(u8, &str),
+    on_progress: impl FnMut(u8, &str),
 ) -> Result<DiskCleanExecuteResult, String> {
     clear_cancel();
+    execute_prepared(cmd, is_elevated, on_progress)
+}
+
+/// Caller owns a single-flight permit and initialized cancellation before dispatch.
+pub(crate) fn execute_prepared(
+    cmd: &DiskCleanExecuteCmd,
+    is_elevated: bool,
+    mut on_progress: impl FnMut(u8, &str),
+) -> Result<DiskCleanExecuteResult, String> {
+    if is_cancel_requested() { return Err("Cleanup cancelled before start".into()); }
     let _write_guard = ActiveWriteGuard::enter();
     let sys_drive = std::env::var_os("SystemDrive")
         .map(|s| PathBuf::from(format!("{}\\", s.to_string_lossy().trim_end_matches('\\'))))
@@ -378,3 +388,4 @@ pub fn execute_disk_cleanup_with_progress(
         other => Err(format!("无效清理操作: {other}")),
     }
 }
+

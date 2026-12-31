@@ -8,9 +8,13 @@ use crate::features::app_profiles::{
     GameModeConfig, GameSessionRecord, HudStyle, OptimizationProfile, ProcessHistoryEntry,
     ProcessPolicy, RunningProcessInfo, HUD_FONT_OPTIONS, HUD_REFRESH_OPTIONS,
 };
+use crate::features::game_tuning::{self, XboxCaptureStatus};
 use crate::native::win32;
 use crate::state::AppSnapshot;
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use windows_reactor::*;
 
@@ -44,6 +48,7 @@ pub enum ProfileFieldEdit {
     ForceEnglishIme(bool),
     KeepAwake(bool),
     LockWinKey(bool),
+    XboxOnDemandMode(Option<usize>),
 }
 
 #[derive(Clone)]
@@ -55,6 +60,13 @@ pub enum GameModeMsg {
         sessions: Vec<GameSessionRecord>,
         running: Vec<RunningProcessInfo>,
         live: ActiveGameStatus,
+        xbox_status: XboxCaptureStatus,
+    },
+    XboxQuickWake,
+    XboxQuickHibernate(u8),
+    XboxActionDone {
+        toast: String,
+        status: XboxCaptureStatus,
     },
     ToggleEnabled(bool),
     ToggleAutoFullscreen(bool),
@@ -148,6 +160,36 @@ pub enum GameModeMsg {
     ClearSessions,
 }
 
+#[derive(Clone, Copy)]
+struct CachedUnifiedRowIdx {
+    rule_idx: Option<usize>,
+    hist_idx: Option<usize>,
+}
+
+#[derive(Default)]
+struct UnifiedRowsCache {
+    valid: bool,
+    fingerprint: u64,
+    rules_len: usize,
+    hist_len: usize,
+    rows: Vec<CachedUnifiedRowIdx>,
+}
+
+fn compute_unified_fingerprint(rules: &[AppProfileRule], history: &[ProcessHistoryEntry]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    rules.len().hash(&mut hasher);
+    for rule in rules {
+        rule.exe_name.hash(&mut hasher);
+        (rule.policy == ProcessPolicy::Ignore).hash(&mut hasher);
+    }
+    history.len().hash(&mut hasher);
+    for entry in history {
+        entry.exe_name.hash(&mut hasher);
+        entry.last_seen_ms.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 #[derive(Default)]
 pub struct GameModeState {
     loaded: bool,
@@ -163,6 +205,9 @@ pub struct GameModeState {
     sessions: Vec<GameSessionRecord>,
     running: Vec<RunningProcessInfo>,
     live: ActiveGameStatus,
+    xbox_status: XboxCaptureStatus,
+    xbox_busy: bool,
+    unified_cache: RefCell<UnifiedRowsCache>,
 }
 
 const GRACE_CHOICES: &[u32] = &[0, 2, 4, 8, 15];
@@ -190,9 +235,9 @@ fn gear_options() -> Vec<String> {
 fn memory_trim_tier_options() -> Vec<String> {
     vec![
         "关闭（不清理）".into(),
-        "轻量整理（仅后台工作集 · 推荐）".into(),
-        "标准清理（含低优先级备用缓存）".into(),
-        "深度清理（最大释放可用内存）".into(),
+        "轻量清理（仅后台工作集 · 推荐）".into(),
+        "标准清理（工作集 + 系统/注册表缓存 + 低优先级备用）".into(),
+        "深度清理（全区域清理 · 含修改页与全部备用列表）".into(),
     ]
 }
 
@@ -202,6 +247,46 @@ fn bg_throttle_tier_options() -> Vec<String> {
         "系统维护限流（推荐 · 索引/更新/遥测）".into(),
         "深度限流（系统维护 + 后台浏览器/下载/聊天）".into(),
     ]
+}
+
+fn xbox_on_demand_options() -> Vec<String> {
+    vec![
+        "关闭（保持系统默认）".into(),
+        "仅快速截屏 / Game Bar（进游戏拉起 · 退出关闭）".into(),
+        "快速截屏 + 退出清理 Xbox 托盘后台".into(),
+    ]
+}
+
+fn format_xbox_status_line(st: &XboxCaptureStatus) -> String {
+    let reg = if st.capture_reg_enabled {
+        "截屏开关已开"
+    } else {
+        "截屏开关已关"
+    };
+    let svc = if st.bcast_service_running {
+        "BcastDVR 运行中"
+    } else {
+        "BcastDVR 已停止"
+    };
+    let replay = if st.historical_capture_enabled {
+        " · 后台回放开"
+    } else {
+        " · 后台回放关"
+    };
+    let tray = if st.running_tray_procs > 0 {
+        format!(" · Xbox 托盘 {} 个", st.running_tray_procs)
+    } else {
+        String::new()
+    };
+    let state_tag = if st.capture_reg_enabled || st.bcast_service_running || st.running_capture_procs > 0 {
+        "运行中"
+    } else {
+        "已休眠"
+    };
+    format!(
+        "{state_tag} · {reg}{replay} · {svc} · 覆盖层 {} 个进程{tray}（不触碰登录与基础服务）",
+        st.running_capture_procs
+    )
 }
 
 fn turbo_options() -> Vec<String> {
@@ -373,11 +458,13 @@ impl GameModeState {
             let sessions = app_profiles::list_sessions();
             let running = app_profiles::list_running_processes();
             let live = app_profiles::read_live_status();
+            let xbox_status = game_tuning::query_xbox_capture_status();
             let _ = done.complete(MainMsg::GameMode(GameModeMsg::DataReady {
                 history,
                 sessions,
                 running,
                 live,
+                xbox_status,
             }));
         });
     }
@@ -406,14 +493,64 @@ impl GameModeState {
                 sessions,
                 running,
                 live,
+                xbox_status,
             } => {
                 self.history = history;
                 self.sessions = sessions;
                 self.live = live.clone();
                 self.running = running;
+                self.xbox_status = xbox_status;
+                self.unified_cache.get_mut().valid = false;
                 snap.app_profiles.live = live;
                 snap.app_profiles.active_exe = snap.app_profiles.live.active_exe.clone();
                 (None, None)
+            }
+            GameModeMsg::XboxQuickWake => {
+                if self.xbox_busy {
+                    return (None, None);
+                }
+                self.xbox_busy = true;
+                let done = ctx.completion();
+                std::thread::spawn(move || {
+                    let (_, rep) = game_tuning::apply_xbox_on_demand_enter(1);
+                    let status = game_tuning::query_xbox_capture_status();
+                    let toast = if rep.services_changed > 0 || rep.reg_changed {
+                        "已拉起 Xbox 快速截屏与 BcastDVR 服务（保持后台回放关闭）".into()
+                    } else {
+                        "Xbox 快速截屏与 BcastDVR 已处于就绪状态".into()
+                    };
+                    let _ = done.complete(MainMsg::GameMode(GameModeMsg::XboxActionDone {
+                        toast,
+                        status,
+                    }));
+                });
+                (None, None)
+            }
+            GameModeMsg::XboxQuickHibernate(mode) => {
+                if self.xbox_busy {
+                    return (None, None);
+                }
+                self.xbox_busy = true;
+                let eff = mode.clamp(1, 2);
+                let done = ctx.completion();
+                std::thread::spawn(move || {
+                    let rep = game_tuning::apply_xbox_on_demand_exit(eff);
+                    let status = game_tuning::query_xbox_capture_status();
+                    let toast = format!(
+                        "已休眠 Xbox 截屏覆盖层（停止 {} 项捕获服务 · 结束 {} 个闲置进程，保留登录与基础服务）",
+                        rep.services_changed, rep.procs_terminated
+                    );
+                    let _ = done.complete(MainMsg::GameMode(GameModeMsg::XboxActionDone {
+                        toast,
+                        status,
+                    }));
+                });
+                (None, None)
+            }
+            GameModeMsg::XboxActionDone { toast, status } => {
+                self.xbox_busy = false;
+                self.xbox_status = status;
+                (None, Some(toast))
             }
             GameModeMsg::ToggleEnabled(on) => {
                 if let Err(e) = app_profiles::set_enabled(on) {
@@ -710,6 +847,9 @@ impl GameModeState {
                     ProfileFieldEdit::ForceEnglishIme(on) => prof.force_english_ime = on,
                     ProfileFieldEdit::KeepAwake(on) => prof.keep_awake = on,
                     ProfileFieldEdit::LockWinKey(on) => prof.lock_win_key = on,
+                    ProfileFieldEdit::XboxOnDemandMode(idx) => {
+                        prof.xbox_on_demand_mode = idx.unwrap_or(0).min(2) as u8;
+                    }
                 }
                 if prof == before {
                     return (None, None);
@@ -1271,6 +1411,7 @@ impl GameModeState {
                 let _ = app_profiles::remove_history_entry(&exe);
                 snap.app_profiles.rules = app_profiles::list_rules();
                 self.history = app_profiles::list_history();
+                self.unified_cache.get_mut().valid = false;
                 crate::reactor::notify_refresh();
                 (None, None)
             }
@@ -1296,6 +1437,7 @@ impl GameModeState {
                     return (Some(e), None);
                 }
                 self.history.clear();
+                self.unified_cache.get_mut().valid = false;
                 (None, Some("已清空悬浮框历史记录".into()))
             }
             GameModeMsg::ClearSessions => {
@@ -1367,6 +1509,78 @@ impl GameModeState {
         crate::reactor::notify_refresh();
         self.start_refresh(ctx);
         Ok(())
+    }
+
+    fn refresh_unified_cache(&self, rules: &[AppProfileRule]) {
+        let fp = compute_unified_fingerprint(rules, &self.history);
+        let mut cache = self.unified_cache.borrow_mut();
+        if cache.valid
+            && cache.fingerprint == fp
+            && cache.rules_len == rules.len()
+            && cache.hist_len == self.history.len()
+        {
+            return;
+        }
+        let mut hist_by_key: HashMap<String, usize> = HashMap::with_capacity(self.history.len());
+        for (hi, h) in self.history.iter().enumerate() {
+            hist_by_key
+                .entry(h.exe_name.to_ascii_lowercase())
+                .or_insert(hi);
+        }
+        let mut seen_exe: HashSet<String> = HashSet::with_capacity(rules.len() + self.history.len());
+        let mut rows: Vec<CachedUnifiedRowIdx> = Vec::with_capacity(rules.len() + self.history.len());
+        for (ri, rule) in rules.iter().enumerate() {
+            let key = rule.exe_name.to_ascii_lowercase();
+            if seen_exe.insert(key.clone()) {
+                let hist_idx = hist_by_key.get(&key).copied();
+                rows.push(CachedUnifiedRowIdx {
+                    rule_idx: Some(ri),
+                    hist_idx,
+                });
+            }
+        }
+        for (hi, h) in self.history.iter().enumerate() {
+            let key = h.exe_name.to_ascii_lowercase();
+            if seen_exe.insert(key) {
+                rows.push(CachedUnifiedRowIdx {
+                    rule_idx: None,
+                    hist_idx: Some(hi),
+                });
+            }
+        }
+        rows.sort_by(|a, b| {
+            let a_black = a
+                .rule_idx
+                .is_some_and(|i| rules[i].policy == ProcessPolicy::Ignore);
+            let b_black = b
+                .rule_idx
+                .is_some_and(|i| rules[i].policy == ProcessPolicy::Ignore);
+            a_black
+                .cmp(&b_black)
+                .then_with(|| {
+                    let at = a.hist_idx.map(|i| self.history[i].last_seen_ms).unwrap_or(0);
+                    let bt = b.hist_idx.map(|i| self.history[i].last_seen_ms).unwrap_or(0);
+                    bt.cmp(&at)
+                })
+                .then_with(|| {
+                    let ae = match (a.rule_idx, a.hist_idx) {
+                        (Some(i), _) => rules[i].exe_name.as_str(),
+                        (None, Some(i)) => self.history[i].exe_name.as_str(),
+                        (None, None) => "",
+                    };
+                    let be = match (b.rule_idx, b.hist_idx) {
+                        (Some(i), _) => rules[i].exe_name.as_str(),
+                        (None, Some(i)) => self.history[i].exe_name.as_str(),
+                        (None, None) => "",
+                    };
+                    ae.cmp(be)
+                })
+        });
+        cache.valid = true;
+        cache.fingerprint = fp;
+        cache.rules_len = rules.len();
+        cache.hist_len = self.history.len();
+        cache.rows = rows;
     }
 
     pub(super) fn render(
@@ -1536,7 +1750,10 @@ impl GameModeState {
             .into_iter()
             .map(|(t, label)| {
                 let active = self.tab == t;
-                hand_wrap(
+                // Key by style so Accent <-> Subtle never drops WinUI 3 rounded corners.
+                let style_key = if active { "t-acc" } else { "t-sub" };
+                hand_wrap(Grid::new().keyed_children([keyed(
+                    style_key,
                     Button::new()
                         .style(if active {
                             ButtonStyle::Accent
@@ -1547,7 +1764,7 @@ impl GameModeState {
                         .height(32.0)
                         .content(label.to_string())
                         .on_click(ctx.message(MainMsg::GameMode(GameModeMsg::SelectTab(t)))),
-                )
+                )]))
                 .into()
             })
             .collect();
@@ -2024,6 +2241,86 @@ impl GameModeState {
                     ))
                 }),
             ),
+            setting_combo_row_keyed(
+                format!("prof-xbox-{}", prof.id),
+                "\u{E722}",
+                "Xbox 快速截屏与 Game Bar 按需拉起",
+                Some("进游戏时自动开启快速截屏（Win+Alt+PrtSc / Game Bar）并拉起 BcastDVR 服务，始终关闭后台回放录屏；退出游戏自动关闭并退出覆盖层进程，不停止 Xbox 登录与基础服务。"),
+                xbox_on_demand_options(),
+                Some(usize::from(prof.xbox_on_demand_mode.min(2))),
+                c,
+                ctx.callback(|idx| {
+                    MainMsg::GameMode(GameModeMsg::EditSelectedProfile(
+                        ProfileFieldEdit::XboxOnDemandMode(idx),
+                    ))
+                }),
+            ),
+            {
+                let hib_mode = prof.xbox_on_demand_mode.max(1);
+                let busy = self.xbox_busy;
+                let status_text = format_xbox_status_line(&self.xbox_status);
+                Border::new()
+                    .padding(Thickness::new(18.0, 11.0, 18.0, 11.0))
+                    .content(
+                        Grid::new()
+                            .columns([GridLength::Star(1.0), GridLength::Auto])
+                            .column_spacing(12.0)
+                            .children((
+                                StackPanel::new()
+                                    .orientation(Orientation::Horizontal)
+                                    .spacing(12.0)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(0)
+                                    .children((
+                                        FontIcon::new()
+                                            .glyph("\u{E7FC}")
+                                            .font_size(16.0)
+                                            .foreground(c.accent)
+                                            .width(ICON_COL_W)
+                                            .vertical_alignment(VerticalAlignment::Center),
+                                        StackPanel::new()
+                                            .spacing(2.0)
+                                            .vertical_alignment(VerticalAlignment::Center)
+                                            .children((
+                                                TextBlock::new()
+                                                    .text("本机 Xbox 快速截屏当前状态")
+                                                    .font_size(14.0),
+                                                TextBlock::new()
+                                                    .text(status_text)
+                                                    .font_size(12.0)
+                                                    .foreground(c.secondary)
+                                                    .text_wrapping(TextWrapping::Wrap),
+                                            )),
+                                    )),
+                                StackPanel::new()
+                                    .orientation(Orientation::Horizontal)
+                                    .spacing(8.0)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(1)
+                                    .children((
+                                        hand_btn_wide(
+                                            "立即拉起",
+                                            false,
+                                            !busy,
+                                            82.0,
+                                            ctx.message(MainMsg::GameMode(
+                                                GameModeMsg::XboxQuickWake,
+                                            )),
+                                        ),
+                                        hand_btn_wide(
+                                            "立即休眠",
+                                            false,
+                                            !busy,
+                                            82.0,
+                                            ctx.message(MainMsg::GameMode(
+                                                GameModeMsg::XboxQuickHibernate(hib_mode),
+                                            )),
+                                        ),
+                                    )),
+                            )),
+                    )
+                    .into()
+            },
         ];
         out.push(section_title("游玩体验与防打扰"));
         out.push(grouped_card_with_dividers(ux_rows, c));
@@ -2204,44 +2501,8 @@ impl GameModeState {
         out.push(grouped_card_with_dividers(strategy_rows, c));
 
         // ---- Unified Process List (HUD-Shown History + Whitelist/Blacklist Rules) ----
-        let mut unified: Vec<UnifiedProcessRow<'_>> = Vec::new();
-        let mut seen_exe: HashSet<String> = HashSet::new();
-        for rule in &ap.rules {
-            let key = rule.exe_name.to_ascii_lowercase();
-            if seen_exe.insert(key) {
-                let hist = self
-                    .history
-                    .iter()
-                    .find(|h| h.exe_name.eq_ignore_ascii_case(&rule.exe_name));
-                unified.push(UnifiedProcessRow {
-                    exe_name: rule.exe_name.clone(),
-                    rule: Some(rule),
-                    hist,
-                });
-            }
-        }
-        for h in &self.history {
-            let key = h.exe_name.to_ascii_lowercase();
-            if seen_exe.insert(key) {
-                unified.push(UnifiedProcessRow {
-                    exe_name: h.exe_name.clone(),
-                    rule: None,
-                    hist: Some(h),
-                });
-            }
-        }
-        unified.sort_by(|a, b| {
-            let a_black = a.rule.is_some_and(|r| r.policy == ProcessPolicy::Ignore);
-            let b_black = b.rule.is_some_and(|r| r.policy == ProcessPolicy::Ignore);
-            a_black
-                .cmp(&b_black)
-                .then_with(|| {
-                    let at = a.hist.map(|h| h.last_seen_ms).unwrap_or(0);
-                    let bt = b.hist.map(|h| h.last_seen_ms).unwrap_or(0);
-                    bt.cmp(&at)
-                })
-                .then_with(|| a.exe_name.cmp(&b.exe_name))
-        });
+        self.refresh_unified_cache(&ap.rules);
+        let unified_cache = self.unified_cache.borrow();
 
         let mut list_rows: Vec<View> = Vec::new();
         list_rows.push(
@@ -2255,7 +2516,7 @@ impl GameModeState {
                             TextBlock::new()
                                 .text(format!(
                                     "仅记录曾显示悬浮框及手动纳管的进程（共 {} 项）；左侧一键开关，右侧手动选策略。",
-                                    unified.len()
+                                    unified_cache.rows.len()
                                 ))
                                 .font_size(12.5)
                                 .foreground(c.secondary)
@@ -2407,7 +2668,7 @@ impl GameModeState {
             }
         }
 
-        if unified.is_empty() {
+        if unified_cache.rows.is_empty() {
             list_rows.push(info_row(
                 Some("\u{E946}"),
                 "暂无纳管进程",
@@ -2416,10 +2677,24 @@ impl GameModeState {
                 c,
             ));
         } else {
-            for row in &unified {
-                list_rows.push(render_unified_process_row(row, snap, ctx, c));
+            for idx in &unified_cache.rows {
+                let rule = idx.rule_idx.and_then(|i| ap.rules.get(i));
+                let hist = idx.hist_idx.and_then(|i| self.history.get(i));
+                let Some(exe_name) = rule
+                    .map(|r| r.exe_name.clone())
+                    .or_else(|| hist.map(|h| h.exe_name.clone()))
+                else {
+                    continue;
+                };
+                let row = UnifiedProcessRow {
+                    exe_name,
+                    rule,
+                    hist,
+                };
+                list_rows.push(render_unified_process_row(&row, snap, ctx, c));
             }
         }
+        drop(unified_cache);
         out.push(section_title("进程与黑白名单"));
         out.push(grouped_card_with_dividers(list_rows, c));
 

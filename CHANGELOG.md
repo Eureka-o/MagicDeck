@@ -2,6 +2,18 @@
 
 所有正式版本变更均通过 `Cargo.toml` 单一版本源与编译期 Git 信息关联区分。
 
+## [0.9.0] - 2027-01-01
+- **自动深浅主题切换（SolarSwitch P5）**：新增 `auto_theme` 页面与调度后端，支持本机日出/日落计算（结合 WinRT 定位）与固定时间调度、推迟 1 小时 / 跳过本次 / 重置默认、鼠标光标随深浅模式自动切换，支持简中 / English / Русский；修复 `Hold` 期间 `manual_pending` 跨周期泄漏、瞬态定位错误误降级权限及长光标方案截断问题。
+- **Windows 安全中心集成**：新增 `security` 页面，按需查询 WSC / Microsoft Defender / 防火墙健康状态并提供快捷入口，不捆绑第三方杀毒引擎或后台轮询守护；修复 `MpCmdRun.exe` 管道死锁、非 UTF-8 输出乱码与排除项边界校验。
+- **8 区域 NT 内存清理引擎**：参考 Mem Reduct 架构以纯 Rust 重写 8 区域 Windows NT 内核清理管线，补齐关键系统与反作弊进程排除保护，并在游戏期间手动整理时自动保护当前游戏进程树。
+- **游戏模式后端仲裁与悬浮窗增强**：引入 `GameBoost > GameThrottle` 进程租约仲裁、游戏内手动改动识别与退出有序恢复、仅游戏模式生效的 NVIDIA P0 超频读回校验与 `NvAPI_Unload` 安全卸载、支持加权 CPU 频率与系统统计的增强型悬浮窗（热重绑与 32 位测试帧过滤），以及可逆且崩溃可恢复的 Xbox 按需捕获基线。
+- **WinUI 3 与发布前稳定性加固**：统一原生动态宽度 `ComboBox`、补全动态 `Accent` 按钮圆角重建；优化托盘菜单打开速度与开机自启可靠性；修复双显 MUX 电源切换并发竞态、离电 HDMI 占用漏检与 NVML 恢复、`list_power_schemes()` 内存对齐 UB、电源策略恢复前误清快照、同质多 CCD CPU 误判 LP-E、单次满充持久化与 `WMI` 无限超时；加固弹窗拦截通配符防绕过与 30s PID 复用校验、安装覆盖失败自动回滚 `.old`、安装目录前缀防误杀及配置备份大小写无关过滤。
+- **Auto Theme (SolarSwitch P5)**: Added the `auto_theme` page and scheduler with local sunrise/sunset calculation (via WinRT geolocation), fixed schedules, 1-hour postpone / skip-once / reset controls, light/dark cursor scheme switching, and EN/ZH/RU localization. Fixed `manual_pending` carryover across `Hold` cycles, transient geolocation permission downgrades, and long cursor scheme truncation.
+- **Windows Security Center**: Added the on-demand `security` page for WSC / Defender / Firewall health checks and quick links with no bundled AV engine or background polling daemon. Fixed `MpCmdRun.exe` pipe deadlocks, non-UTF-8 output decoding, and exclusion path validation.
+- **8-Region NT Memory Cleaner**: Reimplemented an 8-region Windows NT kernel purge pipeline in Rust (inspired by Mem Reduct) with system/anti-cheat exclusions and active game-tree protection during in-game manual trims.
+- **Game Mode Arbitration & Enhanced HUD**: Added `GameBoost > GameThrottle` lease arbitration, in-game manual override detection, ordered exit recovery, game-mode-only NVIDIA P0 OC with readback verification and safe `NvAPI_Unload`, enhanced HUD telemetry (weighted CPU frequency, system stats, hot rebind, 32-bit test-frame filtering), and crash-recoverable Xbox capture toggles.
+- **WinUI 3 & Pre-GA Hardening**: Standardized native dynamic-width `ComboBox` controls and dynamic `Accent` button corner radii; improved tray menu latency and autostart reliability; fixed GPU MUX concurrency races, DC HDMI detection, NVML recovery, `list_power_schemes()` alignment UB, premature power-policy snapshot clears, homogeneous multi-CCD LP-E misdetection, one-time full-charge persistence, WMI timeouts, popup wildcard/PID-reuse checks, installer `.old` rollback, install-dir prefix safety, and case-insensitive backup filtering.
+
 ## [v0.8.0] - 2026-12-22
 - 新增独立「弹窗拦截」侧栏页面（紧跟「磁盘清理」之后）：基于 `SetWinEventHook(EVENT_OBJECT_SHOW)` 的零轮询独立监听与异步工作线程（`md-popup-blocker` / `md-popup-worker`），按需启停、零新增第三方依赖；不捆绑第三方闭源规则库，规则与记录以原子 JSON 持久化在 `%LOCALAPPDATA%\MagicDeck\popup_blocker\`。
 - 分组规则管理与防误杀保护：支持按软件名折叠分组、总开关 / 组开关 / 单条开关、弹窗位置识别（任意 / 右下 / 左下 / 右上 / 左上 / 中间）、标题匹配（包含 / 精确 / 通配符）、尺寸上限保护、弹窗/置顶/工具窗/无边框样式约束、拦截动作（关闭 / 隐藏 / 仅记录）、隐藏未触发规则、手动增改删、JSON 导入导出、暂停 1 小时以及托盘菜单快捷开关与管理入口；内置 22 项系统核心进程硬保护名单并支持自定义追加保护进程。

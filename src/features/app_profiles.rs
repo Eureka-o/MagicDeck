@@ -1,10 +1,15 @@
 use crate::features::{display, game_tuning, performance_mode, power_tuning};
-use crate::hardware::privileged;
+mod exit_watch;
+mod overrides;
+
 use crate::maintenance::logger;
 use crate::native::registry::{self, H_SUPER_KEY};
+use exit_watch::{arm_game_exit_watch, disarm_game_exit_watch, process_creation_time};
+use overrides::RecoveryJournal;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const GAME_MODE_CFG_KEY: &str = "GameMode.Config";
@@ -13,6 +18,8 @@ const GAME_MODE_HISTORY_KEY: &str = "GameMode.History";
 const GAME_MODE_HUD_HISTORY_KEY: &str = "GameMode.HudHistory";
 const GAME_MODE_SESSIONS_KEY: &str = "GameMode.Sessions";
 const GAME_MODE_LIVE_KEY: &str = "GameMode.LiveStatus";
+const GAME_MODE_RECOVERY_JOURNAL_KEY: &str = "GameMode.RecoveryJournal";
+const GAME_SETTINGS_MUTEX: &str = r"Local\MagicDeckGameSettings";
 const MAX_HISTORY_ENTRIES: usize = 50;
 const MAX_SESSION_RECORDS: usize = 20;
 
@@ -364,7 +371,9 @@ impl HudStyle {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::TopStrip => "贴顶 0 px，监控栏背后带边缘模糊渐变阴影与分区彩色，还原游戏加加观感。",
+            Self::TopStrip => {
+                "贴顶 0 px，监控栏背后带边缘模糊渐变阴影与分区彩色，还原游戏加加观感。"
+            }
             Self::TopNotch => "贴顶 0 px 自适应宽度，顶边平贴屏幕、底角圆润，不遮挡屏幕两侧。",
             Self::SideCard => "多行竖排对齐卡片；放四角为圆角浮卡，放左右居中自动贴边吸附。",
             Self::MinimalText => "零背景框 + 暗色描边阴影，遮挡面积最小；支持横排、竖排与微调。",
@@ -493,7 +502,10 @@ impl HudStyle {
 
     pub fn supports_offset_y(self, pos: HudPosition) -> bool {
         let _ = pos;
-        matches!(self, Self::SideCard | Self::MinimalText | Self::FloatingPill)
+        matches!(
+            self,
+            Self::SideCard | Self::MinimalText | Self::FloatingPill
+        )
     }
 }
 
@@ -525,7 +537,7 @@ pub struct OptimizationProfile {
     /// `None` = follow system Hunter gear; `Some(1..=5)` = fixed gear when `perf_mode == Hunter`.
     #[serde(default)]
     pub hunter_gear: Option<u8>,
-    /// Temporarily switch Windows AC power mode to Best Performance and restore on exit.
+    /// Temporarily switch Windows AC power overlay to Best Performance and restore on exit.
     #[serde(default)]
     pub ac_perf_plan: bool,
     /// `None` = keep default, `Some("full")` | `Some("gaming")` | `Some("efficient")`.
@@ -571,6 +583,12 @@ pub struct OptimizationProfile {
     /// Block accidental Win-key presses while the active game is focused.
     #[serde(default)]
     pub lock_win_key: bool,
+    /// On-demand Xbox Game Bar / quick screenshot lifecycle:
+    /// `0` = Off (keep system default), `1` = Game Bar & quick screenshot on-demand (exit closes
+    /// `BcastDVRUserService_*` + GameBar overlay), `2` = Mode 1 + exit idle Xbox tray helpers.
+    /// Base Xbox login/auth/store/controller services are never stopped.
+    #[serde(default)]
+    pub xbox_on_demand_mode: u8,
 }
 
 fn default_bg_throttle_tier() -> u8 {
@@ -635,6 +653,9 @@ impl OptimizationProfile {
         if self.lock_win_key {
             n += 1;
         }
+        if self.xbox_on_demand_mode > 0 {
+            n += 1;
+        }
         n
     }
 
@@ -690,6 +711,11 @@ impl OptimizationProfile {
         if self.lock_win_key {
             parts.push("锁 Win 键".into());
         }
+        match self.xbox_on_demand_mode {
+            1 => parts.push("Xbox 截屏按需".into()),
+            2.. => parts.push("Xbox 截屏+托盘按需".into()),
+            _ => {}
+        }
         if parts.is_empty() {
             format!("已开启 {} 项基础调优", self.enabled_tuning_count())
         } else {
@@ -722,6 +748,7 @@ pub fn builtin_optimization_profiles() -> Vec<OptimizationProfile> {
             keep_awake: true,
             force_english_ime: true,
             lock_win_key: false,
+            xbox_on_demand_mode: 0,
         },
         OptimizationProfile {
             id: PRESET_PROFILE_ESPORTS.into(),
@@ -744,6 +771,7 @@ pub fn builtin_optimization_profiles() -> Vec<OptimizationProfile> {
             keep_awake: true,
             force_english_ime: true,
             lock_win_key: true,
+            xbox_on_demand_mode: 0,
         },
         OptimizationProfile {
             id: PRESET_PROFILE_QUIET.into(),
@@ -766,49 +794,84 @@ pub fn builtin_optimization_profiles() -> Vec<OptimizationProfile> {
             keep_awake: true,
             force_english_ime: false,
             lock_win_key: false,
+            xbox_on_demand_mode: 0,
         },
     ]
 }
 
-pub fn list_profiles() -> Vec<OptimizationProfile> {
+fn profiles_cache() -> &'static Mutex<Option<(String, Vec<OptimizationProfile>)>> {
+    static CACHE: OnceLock<Mutex<Option<(String, Vec<OptimizationProfile>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn read_profiles_from_raw(raw: Option<String>) -> Vec<OptimizationProfile> {
     let builtins = builtin_optimization_profiles();
-    let saved: Vec<OptimizationProfile> = registry::read_hkcu_string(H_SUPER_KEY, GAME_MODE_PROFILES_KEY)
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    if saved.is_empty() {
+    let Some(json) = raw else {
+        if let Ok(mut guard) = profiles_cache().lock() {
+            *guard = None;
+        }
         return builtins;
+    };
+    if let Ok(guard) = profiles_cache().lock() {
+        if let Some((cached_raw, cached_profiles)) = guard.as_ref() {
+            if cached_raw == &json {
+                return cached_profiles.clone();
+            }
+        }
     }
-    let mut out = Vec::with_capacity(saved.len().max(builtins.len()));
-    let mut seen = Vec::new();
-    for mut p in saved {
-        if p.id.trim().is_empty() || seen.iter().any(|x: &String| x == &p.id) {
-            continue;
+    let saved: Vec<OptimizationProfile> = serde_json::from_str(&json).unwrap_or_default();
+    let out = if saved.is_empty() {
+        builtins
+    } else {
+        let mut out = Vec::with_capacity(saved.len().max(builtins.len()));
+        let mut seen = Vec::new();
+        for mut p in saved {
+            if p.id.trim().is_empty() || seen.iter().any(|x: &String| x == &p.id) {
+                continue;
+            }
+            p.builtin = builtins.iter().any(|b| b.id == p.id);
+            if p.name.trim().is_empty() {
+                p.name = builtins
+                    .iter()
+                    .find(|b| b.id == p.id)
+                    .map(|b| b.name.clone())
+                    .unwrap_or_else(|| "自定义方案".into());
+            }
+            seen.push(p.id.clone());
+            out.push(p);
         }
-        p.builtin = builtins.iter().any(|b| b.id == p.id);
-        if p.name.trim().is_empty() {
-            p.name = builtins
-                .iter()
-                .find(|b| b.id == p.id)
-                .map(|b| b.name.clone())
-                .unwrap_or_else(|| "自定义方案".into());
+        for b in builtins {
+            if !seen.iter().any(|x| x == &b.id) {
+                out.push(b);
+            }
         }
-        seen.push(p.id.clone());
-        out.push(p);
-    }
-    for b in builtins {
-        if !seen.iter().any(|x| x == &b.id) {
-            out.push(b);
-        }
+        out
+    };
+    if let Ok(mut guard) = profiles_cache().lock() {
+        *guard = Some((json, out.clone()));
     }
     out
 }
 
-pub fn save_profiles(profiles: &[OptimizationProfile]) -> Result<(), String> {
-    let json = serde_json::to_string(profiles).map_err(|e| e.to_string())?;
-    registry::write_hkcu_string(H_SUPER_KEY, GAME_MODE_PROFILES_KEY, Some(&json))
+pub fn list_profiles() -> Vec<OptimizationProfile> {
+    read_profiles_from_raw(registry::read_hkcu_string(
+        H_SUPER_KEY,
+        GAME_MODE_PROFILES_KEY,
+    ))
 }
 
-pub fn upsert_profile(mut profile: OptimizationProfile) -> Result<Vec<OptimizationProfile>, String> {
+pub fn save_profiles(profiles: &[OptimizationProfile]) -> Result<(), String> {
+    let json = serde_json::to_string(profiles).map_err(|e| e.to_string())?;
+    registry::write_hkcu_string(H_SUPER_KEY, GAME_MODE_PROFILES_KEY, Some(&json))?;
+    if let Ok(mut guard) = profiles_cache().lock() {
+        *guard = None;
+    }
+    Ok(())
+}
+
+pub fn upsert_profile(
+    mut profile: OptimizationProfile,
+) -> Result<Vec<OptimizationProfile>, String> {
     if profile.name.trim().is_empty() {
         profile.name = "自定义方案".into();
     } else {
@@ -826,7 +889,10 @@ pub fn upsert_profile(mut profile: OptimizationProfile) -> Result<Vec<Optimizati
     Ok(profiles)
 }
 
-pub fn create_custom_profile(base: Option<&OptimizationProfile>, name: String) -> Result<(OptimizationProfile, Vec<OptimizationProfile>), String> {
+pub fn create_custom_profile(
+    base: Option<&OptimizationProfile>,
+    name: String,
+) -> Result<(OptimizationProfile, Vec<OptimizationProfile>), String> {
     let mut prof = base
         .cloned()
         .unwrap_or_else(|| builtin_optimization_profiles().remove(0));
@@ -997,8 +1063,31 @@ pub struct GameModeConfig {
     pub hud_layout: Vec<HudSectionConfig>,
 }
 
-impl GameModeConfig {
-    pub fn default_layout_from_flags(&self) -> Vec<HudSectionConfig> {
+// Only HUD metric booleans are needed to construct/reset a layout. Keep
+// these shared defaults separate from the device-dependent performance default.
+#[derive(Clone, Copy)]
+struct HudMetricFlags {
+    show_fps: bool,
+    show_low1: bool,
+    show_frametime: bool,
+    show_cpu: bool,
+    show_gpu: bool,
+    show_vram: bool,
+    show_ram: bool,
+    show_clock: bool,
+}
+const DEFAULT_HUD_METRIC_FLAGS: HudMetricFlags = HudMetricFlags {
+    show_fps: true,
+    show_low1: true,
+    show_frametime: false,
+    show_cpu: true,
+    show_gpu: true,
+    show_vram: true,
+    show_ram: true,
+    show_clock: true,
+};
+impl HudMetricFlags {
+    fn layout(self) -> Vec<HudSectionConfig> {
         HUD_LAYOUT_SPEC
             .iter()
             .map(|&(sec_id, _, items)| {
@@ -1040,6 +1129,22 @@ impl GameModeConfig {
                 }
             })
             .collect()
+    }
+}
+
+impl GameModeConfig {
+    pub fn default_layout_from_flags(&self) -> Vec<HudSectionConfig> {
+        HudMetricFlags {
+            show_fps: self.show_fps,
+            show_low1: self.show_low1,
+            show_frametime: self.show_frametime,
+            show_cpu: self.show_cpu,
+            show_gpu: self.show_gpu,
+            show_vram: self.show_vram,
+            show_ram: self.show_ram,
+            show_clock: self.show_clock,
+        }
+        .layout()
     }
 
     pub fn normalized_hud_layout(&self) -> Vec<HudSectionConfig> {
@@ -1156,7 +1261,12 @@ impl GameModeConfig {
                 .find(|s| s.id == sec)
                 .is_some_and(|s| s.items.iter().any(|i| i.id == item && i.enabled))
         };
-        let sec_on = |sec: &str| layout.iter().find(|s| s.id == sec).is_some_and(|s| s.enabled);
+        let sec_on = |sec: &str| {
+            layout
+                .iter()
+                .find(|s| s.id == sec)
+                .is_some_and(|s| s.enabled)
+        };
 
         self.show_fps = sec_on("fps") && has_item("fps", "fps");
         self.show_low1 = sec_on("fps") && has_item("fps", "low1");
@@ -1241,9 +1351,10 @@ impl GameModeConfig {
     }
 
     pub fn reset_hud_layout(&mut self) {
-        let mut fresh = Self::default();
-        fresh.hud_layout = Vec::new();
-        self.hud_layout = fresh.default_layout_from_flags();
+        // Layout reset must not query Hunter support via Self::default().
+        // Build exactly the former fresh layout and keep every non-layout
+        // preference, including the actual selected performance mode.
+        self.hud_layout = DEFAULT_HUD_METRIC_FLAGS.layout();
         self.sync_legacy_flags_from_layout();
     }
 }
@@ -1282,14 +1393,14 @@ impl Default for GameModeConfig {
             fps_crit_fps: default_fps_crit_fps(),
             cpu_temp_source: CpuTempSource::Ec,
             cpu_power_source: CpuPowerSource::Pkg,
-            show_fps: true,
-            show_low1: true,
-            show_frametime: false,
-            show_cpu: true,
-            show_gpu: true,
-            show_vram: true,
-            show_ram: true,
-            show_clock: true,
+            show_fps: DEFAULT_HUD_METRIC_FLAGS.show_fps,
+            show_low1: DEFAULT_HUD_METRIC_FLAGS.show_low1,
+            show_frametime: DEFAULT_HUD_METRIC_FLAGS.show_frametime,
+            show_cpu: DEFAULT_HUD_METRIC_FLAGS.show_cpu,
+            show_gpu: DEFAULT_HUD_METRIC_FLAGS.show_gpu,
+            show_vram: DEFAULT_HUD_METRIC_FLAGS.show_vram,
+            show_ram: DEFAULT_HUD_METRIC_FLAGS.show_ram,
+            show_clock: DEFAULT_HUD_METRIC_FLAGS.show_clock,
             hud_layout: Vec::new(),
         }
     }
@@ -1361,6 +1472,8 @@ pub struct GameSessionRecord {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveGameStatus {
+    #[serde(default)]
+    pub generation: u64,
     pub active_exe: Option<String>,
     pub active_pid: Option<u32>,
     pub active_hwnd: Option<isize>,
@@ -1404,21 +1517,33 @@ pub struct AppProfilesState {
 
 #[derive(Debug, Clone, Default)]
 struct SavedBaseline {
-    performance_mode: Option<String>,
-    hunter_gear: Option<u8>,
-    perf_applied: bool,
-    turbo_mode: Option<String>,
-    refresh_hz: Option<u32>,
-    color_mode: Option<String>,
+    journal: RecoveryJournal,
     runtime: game_tuning::RuntimeTuningBaseline,
 }
 
-#[derive(Debug, Default)]
+impl SavedBaseline {
+    fn has_any_runtime_applied(&self) -> bool {
+        self.journal.has_runtime()
+            || self.runtime.proc_boost.is_some()
+            || self.runtime.bg_throttled_count > 0
+            || self.runtime.timer_raised
+            || self.runtime.standby_guard_active
+            || self.runtime.notifications_suppressed
+            || self.runtime.keep_awake_applied
+            || self.runtime.win_key_locked
+            || self.runtime.xbox_on_demand_mode > 0
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 struct ActiveSession {
+    generation: u64,
+    grace_gen: u64,
     exe: Option<String>,
     pid: u32,
     hwnd: isize,
     policy: Option<ProcessPolicy>,
+    applied_profile_id: Option<String>,
     applied_profile_name: Option<String>,
     applied_mode: Option<String>,
     applied_gear: Option<u8>,
@@ -1433,10 +1558,105 @@ struct ActiveSession {
     in_grace: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualOverrideField {
+    PerformanceMode,
+    RefreshRate,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CoordEvent {
+    Foreground { hwnd_raw: isize, allow_arm: bool },
+    GraceExpired(u64),
+    FsRecheckTick,
+    ThrottleMaintenanceTick,
+    ProcessExited(u32, u64),
+    PowerChanged,
+    ManualOverride(ManualOverrideField),
+    SyncConfig,
+    ReconcileGpuOc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigDigest {
+    enabled: bool,
+    cfg_raw: Option<String>,
+    rules_raw: Option<String>,
+    profiles_raw: Option<String>,
+}
+
+type GpuOcDigest = (Option<u32>, Option<u32>, Option<u32>, Option<u32>);
+
+#[derive(Debug, Clone, Default)]
+struct WatcherDigests {
+    config: Option<ConfigDigest>,
+    gpu_oc: Option<GpuOcDigest>,
+}
+
+fn watcher_digests() -> &'static Mutex<WatcherDigests> {
+    static DIGESTS: OnceLock<Mutex<WatcherDigests>> = OnceLock::new();
+    DIGESTS.get_or_init(|| Mutex::new(WatcherDigests::default()))
+}
+
+fn read_config_digest() -> ConfigDigest {
+    ConfigDigest {
+        enabled: is_enabled(),
+        cfg_raw: registry::read_hkcu_string(H_SUPER_KEY, GAME_MODE_CFG_KEY),
+        rules_raw: registry::read_hkcu_string(H_SUPER_KEY, "AppProfiles.Rules"),
+        profiles_raw: registry::read_hkcu_string(H_SUPER_KEY, GAME_MODE_PROFILES_KEY),
+    }
+}
+
+fn read_gpu_oc_digest() -> GpuOcDigest {
+    (
+        registry::read_hkcu_dword(H_SUPER_KEY, "GpuOc.ApplyOnGameMode"),
+        registry::read_hkcu_dword(H_SUPER_KEY, "GpuOc.ApplyOnBoot"),
+        registry::read_hkcu_dword(H_SUPER_KEY, "GpuOc.CoreMhz"),
+        registry::read_hkcu_dword(H_SUPER_KEY, "GpuOc.MemMhz"),
+    )
+}
+
+fn update_watcher_digests(
+    cache: &mut WatcherDigests,
+    cfg: ConfigDigest,
+    gpu: GpuOcDigest,
+) -> (bool, bool) {
+    let cfg_changed = cache.config.as_ref() != Some(&cfg);
+    let gpu_changed = cache.gpu_oc.as_ref() != Some(&gpu);
+    cache.config = Some(cfg);
+    cache.gpu_oc = Some(gpu);
+    (cfg_changed, gpu_changed)
+}
+
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "auto-theme-p5")]
+static THEME_WATCHER_READY: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "auto-theme-p5")]
+pub fn auto_theme_game_active() -> Option<bool> {
+    if !is_enabled() {
+        return Some(false);
+    }
+    if !THEME_WATCHER_READY.load(Ordering::SeqCst) {
+        return None;
+    }
+    session_lock()
+        .try_lock()
+        .ok()
+        .map(|s| s.exe.is_some() || s.in_grace)
+}
 static WATCHER_STOP: AtomicBool = AtomicBool::new(false);
 static WATCHER_TID: AtomicU32 = AtomicU32::new(0);
 static WATCHER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+static COORD_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+static WATCHER_LIFECYCLE: Mutex<()> = Mutex::new(());
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn next_generation() -> u64 {
+    GENERATION.fetch_max(now_ms(), Ordering::SeqCst);
+    GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
 static ACTIVE_SESSION: OnceLock<Mutex<ActiveSession>> = OnceLock::new();
 static HISTORY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -1509,7 +1729,6 @@ pub fn is_non_game_fullscreen_exe(exe: &str) -> bool {
             | "qqbrowser.exe"
             | "quark.exe"
             | "code.exe"
-            | "antigravity.exe"
             | "cursor.exe"
             | "windsurf.exe"
             | "devenv.exe"
@@ -1530,7 +1749,6 @@ pub fn is_non_game_fullscreen_exe(exe: &str) -> bool {
             | "bilibili.exe"
             | "qqmusic.exe"
             | "cloudmusic.exe"
-            | "rustmusic.exe"
             | "photos.exe"
             | "microsoft.photos.exe"
             | "snippingtool.exe"
@@ -1542,7 +1760,6 @@ pub fn is_non_game_fullscreen_exe(exe: &str) -> bool {
             | "qq.exe"
             | "feishu.exe"
             | "dingtalk.exe"
-            | "arke.exe"
     )
 }
 
@@ -1657,14 +1874,13 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
         }
     } else if !crate::reactor::is_window_only_mode() {
         stop_watcher();
-        restore_baseline_if_active();
     }
     Ok(())
 }
 
-pub fn read_config() -> GameModeConfig {
-    registry::read_hkcu_string(H_SUPER_KEY, GAME_MODE_CFG_KEY)
-        .and_then(|json| serde_json::from_str::<GameModeConfig>(&json).ok())
+fn parse_and_normalize_config(json: &str) -> Option<GameModeConfig> {
+    serde_json::from_str::<GameModeConfig>(json)
+        .ok()
         .map(|mut cfg| {
             cfg.exit_grace_secs = cfg.exit_grace_secs.min(60);
             cfg.hud_refresh_ms = normalize_hud_refresh_ms(cfg.hud_refresh_ms);
@@ -1686,23 +1902,85 @@ pub fn read_config() -> GameModeConfig {
             }
             cfg
         })
-        .unwrap_or_default()
+}
+
+fn config_cache() -> &'static std::sync::Mutex<Option<(String, GameModeConfig)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(String, GameModeConfig)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn read_config_from_raw(raw: Option<String>) -> GameModeConfig {
+    let Some(json) = raw else {
+        if let Ok(mut guard) = config_cache().lock() {
+            *guard = None;
+        }
+        return GameModeConfig::default();
+    };
+    if let Ok(guard) = config_cache().lock() {
+        if let Some((cached_raw, cached_cfg)) = guard.as_ref() {
+            if cached_raw == &json {
+                return cached_cfg.clone();
+            }
+        }
+    }
+    let parsed = parse_and_normalize_config(&json).unwrap_or_default();
+    if let Ok(mut guard) = config_cache().lock() {
+        *guard = Some((json, parsed.clone()));
+    }
+    parsed
+}
+
+pub fn read_config() -> GameModeConfig {
+    read_config_from_raw(registry::read_hkcu_string(H_SUPER_KEY, GAME_MODE_CFG_KEY))
 }
 
 pub fn save_config(cfg: &GameModeConfig) -> Result<(), String> {
     let json = serde_json::to_string(cfg).map_err(|e| format!("Serialize config failed: {e}"))?;
-    registry::write_hkcu_string(H_SUPER_KEY, GAME_MODE_CFG_KEY, Some(&json))
+    registry::write_hkcu_string(H_SUPER_KEY, GAME_MODE_CFG_KEY, Some(&json))?;
+    if let Ok(mut guard) = config_cache().lock() {
+        *guard = None;
+    }
+    Ok(())
+}
+
+fn rules_cache() -> &'static Mutex<Option<(String, Vec<AppProfileRule>)>> {
+    static CACHE: OnceLock<Mutex<Option<(String, Vec<AppProfileRule>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn read_rules_from_raw(raw: Option<String>) -> Vec<AppProfileRule> {
+    let Some(json) = raw else {
+        if let Ok(mut guard) = rules_cache().lock() {
+            *guard = None;
+        }
+        return Vec::new();
+    };
+    if let Ok(guard) = rules_cache().lock() {
+        if let Some((cached_raw, cached_rules)) = guard.as_ref() {
+            if cached_raw == &json {
+                return cached_rules.clone();
+            }
+        }
+    }
+    let parsed = serde_json::from_str::<Vec<AppProfileRule>>(&json).unwrap_or_default();
+    if let Ok(mut guard) = rules_cache().lock() {
+        *guard = Some((json, parsed.clone()));
+    }
+    parsed
 }
 
 pub fn list_rules() -> Vec<AppProfileRule> {
-    registry::read_hkcu_string(H_SUPER_KEY, "AppProfiles.Rules")
-        .and_then(|json| serde_json::from_str::<Vec<AppProfileRule>>(&json).ok())
-        .unwrap_or_default()
+    read_rules_from_raw(registry::read_hkcu_string(H_SUPER_KEY, "AppProfiles.Rules"))
 }
 
 pub fn save_rules(rules: &[AppProfileRule]) -> Result<(), String> {
     let json = serde_json::to_string(rules).map_err(|e| format!("Serialize rules failed: {e}"))?;
-    registry::write_hkcu_string(H_SUPER_KEY, "AppProfiles.Rules", Some(&json))
+    registry::write_hkcu_string(H_SUPER_KEY, "AppProfiles.Rules", Some(&json))?;
+    if let Ok(mut guard) = rules_cache().lock() {
+        *guard = None;
+    }
+    Ok(())
 }
 
 pub fn upsert_rule(mut rule: AppProfileRule) -> Result<(), String> {
@@ -1837,6 +2115,7 @@ fn snapshot_live_status(s: &ActiveSession) -> ActiveGameStatus {
         crate::features::game_fps_etw::EtwStatus::Stopped.as_label()
     };
     ActiveGameStatus {
+        generation: s.generation,
         active_exe: s.exe.clone(),
         active_pid: (s.pid != 0).then_some(s.pid),
         active_hwnd: (s.hwnd != 0).then_some(s.hwnd),
@@ -1894,13 +2173,21 @@ pub fn read_state() -> AppProfilesState {
     }
 }
 
-pub fn find_matching_rule<'a>(rules: &'a [AppProfileRule], exe: &str) -> Option<&'a AppProfileRule> {
+pub fn find_matching_rule<'a>(
+    rules: &'a [AppProfileRule],
+    exe: &str,
+) -> Option<&'a AppProfileRule> {
     let lower = exe.to_ascii_lowercase();
-    rules.iter().find(|r| r.exe_name.eq_ignore_ascii_case(&lower))
+    rules
+        .iter()
+        .find(|r| r.exe_name.eq_ignore_ascii_case(&lower))
 }
 
 /// Resolves the effective performance mode & optional Hunter gear for a rule given global config.
-pub fn resolve_rule_perf(rule: &AppProfileRule, cfg: &GameModeConfig) -> (Option<String>, Option<u8>) {
+pub fn resolve_rule_perf(
+    rule: &AppProfileRule,
+    cfg: &GameModeConfig,
+) -> (Option<String>, Option<u8>) {
     if !rule.policy.wants_perf() {
         return (None, None);
     }
@@ -1930,7 +2217,7 @@ pub fn make_default_rule(
     exe_name: String,
     policy: ProcessPolicy,
     display_name: Option<String>,
-    highest_hz: Option<u32>,
+    _highest_hz: Option<u32>,
 ) -> AppProfileRule {
     let cfg = read_config();
     let perf = if policy.wants_perf() {
@@ -1949,7 +2236,7 @@ pub fn make_default_rule(
         performance_mode: perf,
         hunter_gear: None,
         turbo_mode: policy.wants_perf().then(|| "gaming".into()),
-        refresh_hz: policy.wants_perf().then_some(highest_hz).flatten(),
+        refresh_hz: None,
         color_mode: None,
         etw_enabled: policy != ProcessPolicy::Ignore && policy != ProcessPolicy::PerfOnly,
         display_name: display_name.filter(|s| !s.trim().is_empty()),
@@ -2027,6 +2314,427 @@ fn format_reclaimed_memory(mib: f64) -> String {
     }
 }
 
+fn coord_state() -> &'static (Mutex<(VecDeque<CoordEvent>, bool)>, Condvar) {
+    static COORD: OnceLock<(Mutex<(VecDeque<CoordEvent>, bool)>, Condvar)> = OnceLock::new();
+    COORD.get_or_init(|| (Mutex::new((VecDeque::new(), false)), Condvar::new()))
+}
+
+// Started under WATCHER_LIFECYCLE. Enqueuing from a callback never starts a thread.
+fn start_coordinator() -> bool {
+    let mut handle = COORD_THREAD.lock().unwrap_or_else(|e| e.into_inner());
+    if handle.as_ref().is_some_and(|h| !h.is_finished()) {
+        return true;
+    }
+    if let Some(old) = handle.take() {
+        let _ = old.join();
+    }
+    let (lock, _) = coord_state();
+    let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+    queue.0.clear();
+    queue.1 = true;
+    let spawned = std::thread::Builder::new()
+        .name("md-game-coord".into())
+        .spawn(|| loop {
+            let ev = {
+                let (lock, cvar) = coord_state();
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if !g.1 || WATCHER_STOP.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Some(event) = g.0.pop_front() {
+                        break event;
+                    }
+                    g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            match ev {
+                CoordEvent::Foreground {
+                    hwnd_raw,
+                    allow_arm,
+                } => {
+                    let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut _);
+                    on_foreground_eval(hwnd, allow_arm);
+                }
+                CoordEvent::GraceExpired(gen) => {
+                    let still_grace = session_lock()
+                        .lock()
+                        .ok()
+                        .is_some_and(|s| s.in_grace && s.grace_gen == gen);
+                    if still_grace {
+                        restore_baseline_if_active();
+                    }
+                }
+                CoordEvent::FsRecheckTick => {
+                    let dead_waiting = session_lock()
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.exe.as_ref().map(|_| s.pid))
+                        .is_some_and(|p| p != 0 && !is_process_alive(p));
+                    if dead_waiting {
+                        cancel_fs_recheck();
+                        restore_baseline_if_active();
+                    } else {
+                        let fg = unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
+                        };
+                        on_foreground_eval(fg, false);
+                    }
+                }
+                CoordEvent::ThrottleMaintenanceTick => {
+                    handle_throttle_maintenance_tick();
+                }
+                CoordEvent::ProcessExited(pid, generation) => {
+                    let matches = session_lock()
+                        .lock()
+                        .ok()
+                        .is_some_and(|s| matches_exit(&s, pid, generation));
+                    if matches {
+                        logger::info(&format!(
+                            "Game Mode exit monitor: tracked process pid={pid} exited"
+                        ));
+                        restore_baseline_if_active();
+                    }
+                }
+                CoordEvent::PowerChanged => {
+                    handle_power_source_change_inner();
+                }
+                CoordEvent::ManualOverride(field) => {
+                    handle_manual_override_inner(field);
+                }
+                CoordEvent::SyncConfig => {
+                    let fg =
+                        unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+                    on_foreground_eval(fg, true);
+                    reevaluate_active_session(fg);
+                }
+                CoordEvent::ReconcileGpuOc => {
+                    reconcile_active_session_gpu_oc_inner();
+                }
+            }
+        });
+    match spawned {
+        Ok(thread) => {
+            *handle = Some(thread);
+            true
+        }
+        Err(e) => {
+            queue.1 = false;
+            logger::error(&format!("Game coordinator failed to start: {e}"));
+            false
+        }
+    }
+}
+
+fn matches_exit(s: &ActiveSession, pid: u32, generation: u64) -> bool {
+    pid > 4 && s.exe.is_some() && s.pid == pid && s.generation == generation
+}
+
+pub fn notify_process_exited(pid: u32, generation: u64) {
+    enqueue_coord_event(CoordEvent::ProcessExited(pid, generation));
+}
+
+pub fn notify_manual_override(field: ManualOverrideField) {
+    if crate::reactor::is_window_only_mode() {
+        return;
+    }
+    enqueue_coord_event(CoordEvent::ManualOverride(field));
+}
+
+fn enqueue_coord_event(ev: CoordEvent) {
+    let (lock, cvar) = coord_state();
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if !g.1 || WATCHER_STOP.load(Ordering::SeqCst) {
+        return;
+    }
+    match ev {
+        CoordEvent::Foreground {
+            hwnd_raw,
+            allow_arm,
+        } => {
+            let mut merged_arm = allow_arm;
+            g.0.retain(|existing| {
+                if let CoordEvent::Foreground { allow_arm: ea, .. } = existing {
+                    merged_arm |= *ea;
+                    false
+                } else {
+                    true
+                }
+            });
+            g.0.push_back(CoordEvent::Foreground {
+                hwnd_raw,
+                allow_arm: merged_arm,
+            });
+        }
+        CoordEvent::FsRecheckTick => {
+            if g.0.iter().any(|e| matches!(e, CoordEvent::FsRecheckTick)) {
+                return;
+            }
+            g.0.push_back(ev);
+        }
+        CoordEvent::ThrottleMaintenanceTick => {
+            if g.0
+                .iter()
+                .any(|e| matches!(e, CoordEvent::ThrottleMaintenanceTick))
+            {
+                return;
+            }
+            g.0.push_back(ev);
+        }
+        CoordEvent::GraceExpired(_) => {
+            g.0.retain(|e| !matches!(e, CoordEvent::GraceExpired(_)));
+            g.0.push_back(ev);
+        }
+        CoordEvent::PowerChanged => {
+            if g.0.iter().any(|e| matches!(e, CoordEvent::PowerChanged)) {
+                return;
+            }
+            g.0.push_back(ev);
+        }
+        CoordEvent::ManualOverride(field) => {
+            if g.0
+                .iter()
+                .any(|e| matches!(e, CoordEvent::ManualOverride(f) if *f == field))
+            {
+                return;
+            }
+            g.0.push_back(ev);
+        }
+        CoordEvent::SyncConfig => {
+            if g.0.iter().any(|e| matches!(e, CoordEvent::SyncConfig)) {
+                return;
+            }
+            g.0.push_back(ev);
+        }
+        CoordEvent::ReconcileGpuOc => {
+            if g.0.iter().any(|e| matches!(e, CoordEvent::ReconcileGpuOc)) {
+                return;
+            }
+            g.0.push_back(ev);
+        }
+        CoordEvent::ProcessExited(_, _) => {
+            g.0.push_back(ev);
+        }
+    }
+    cvar.notify_one();
+}
+
+fn capture_fresh_baseline() -> Result<SavedBaseline, String> {
+    // Device values are captured lazily on each field's first acquisition,
+    // outside ACTIVE_SESSION. Preserve unresolved items from an earlier exit.
+    let journal = RecoveryJournal::load()?.unwrap_or_default();
+    if journal.game_pid != 0 {
+        return Err("Existing game recovery owner has not been reconciled".into());
+    }
+    Ok(SavedBaseline {
+        journal,
+        ..Default::default()
+    })
+}
+
+fn retry_inactive_recovery() {
+    match RecoveryJournal::load() {
+        Ok(Some(mut j)) if j.game_pid == 0 => {
+            if let Err(e) = j.finish() {
+                logger::warn(&format!("Game recovery still pending: {e}"));
+            }
+        }
+        Err(e) => logger::warn(&format!("Cannot load game recovery: {e}")),
+        _ => {}
+    }
+}
+
+/// Used by the tray and by the separate startup helper. A stale live-status
+/// display alone must not replay boot defaults on top of a running game's data.
+pub fn protect_game_settings() -> bool {
+    if session_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .exe
+        .is_some()
+    {
+        return true;
+    }
+    match RecoveryJournal::load() {
+        Ok(Some(j)) => j.blocks_automatic_replay(),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+/// Serialize automatic boot / resume writes with acquisition of the first game
+/// baseline, even when the --apply-startup helper is in another process.
+pub(crate) fn automatic_settings_guard() -> Option<crate::native::named_mutex::Guard> {
+    if protect_game_settings() {
+        return None;
+    }
+    let guard = crate::native::named_mutex::Guard::acquire(GAME_SETTINGS_MUTEX, 5000).ok()?;
+    (!protect_game_settings()).then_some(guard)
+}
+
+/// Run once, before either the boot helper or the foreground hook can write.
+/// Even though a process may still be running, its PID could have been reused.
+pub fn reconcile_recovery_journal_on_startup() {
+    static STARTUP: std::sync::Once = std::sync::Once::new();
+    if crate::reactor::is_window_only_mode() {
+        return;
+    }
+    STARTUP.call_once(|| {
+        if let Err(e) = crate::features::gpu_oc::recover_pending_offsets() {
+            logger::warn(&format!("GPU rollback still pending: {e}"));
+        }
+        let mut j = match RecoveryJournal::load() {
+            Ok(Some(j)) => j,
+            Ok(None) => {
+                game_tuning::restore_orphaned_xbox_baseline();
+                return;
+            }
+            Err(e) => {
+                logger::warn(&format!("Preserving unreadable game recovery journal: {e}"));
+                return;
+            }
+        };
+        let pid = j.game_pid;
+        let alive = j.matches_process(is_process_alive(pid), process_creation_time(pid));
+        let generation = next_generation();
+        let exe = if j.game_exe.is_empty() {
+            registry::read_hkcu_string(H_SUPER_KEY, GAME_MODE_LIVE_KEY)
+                .and_then(|raw| serde_json::from_str::<ActiveGameStatus>(&raw).ok())
+                .filter(|live| live.active_pid == Some(pid))
+                .and_then(|live| live.active_exe)
+                .unwrap_or_else(|| format!("pid-{pid}"))
+        } else {
+            j.game_exe.clone()
+        };
+        if let Err(e) = j.bind(pid, &exe, generation) {
+            logger::warn(&format!("Cannot claim game recovery journal: {e}"));
+            return;
+        }
+        if !alive || !is_enabled() {
+            game_tuning::restore_orphaned_xbox_baseline();
+            if let Err(e) = j.finish() {
+                logger::warn(&format!("Game recovery remains pending: {e}"));
+            }
+            clear_live_status();
+            return;
+        }
+
+        // The next foreground evaluation fills in the HWND, HUD and process
+        // tuning. The original baselines already belong to this coordinator.
+        let policy = find_matching_rule(&list_rules(), &exe).map(|r| r.policy);
+        let mut s = session_lock().lock().unwrap_or_else(|e| e.into_inner());
+        *s = ActiveSession {
+            exe: Some(exe),
+            pid,
+            generation,
+            policy,
+            applied_mode: j.applied_mode(),
+            applied_gear: j.applied_gear(),
+            started_ms: now_ms(),
+            baseline: Some(SavedBaseline {
+                journal: j,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        persist_live_status(&s);
+        logger::info(&format!(
+            "Adopted game recovery journal for running pid={pid}"
+        ));
+    });
+}
+
+fn reconcile_active_session_gpu_oc_inner() {
+    reconcile_hardware(|journal, _, wants_perf| journal.sync_gpu(wants_perf).err());
+}
+
+fn handle_manual_override_inner(field: ManualOverrideField) {
+    let has_session = session_lock()
+        .lock()
+        .ok()
+        .is_some_and(|s| s.baseline.is_some());
+    if !has_session {
+        return;
+    }
+    reconcile_hardware(|journal, _, _| {
+        let res = match field {
+            ManualOverrideField::PerformanceMode => journal.relinquish_performance(),
+            ManualOverrideField::RefreshRate => journal.relinquish_refresh(),
+        };
+        res.err()
+    });
+    crate::reactor::notify_ui_refresh_only();
+}
+
+fn handle_throttle_maintenance_tick() {
+    let active = {
+        let s = session_lock().lock().unwrap_or_else(|e| e.into_inner());
+        match s.baseline.as_ref() {
+            Some(b) if s.pid > 4 && b.runtime.bg_throttle_tier > 0 => {
+                Some((s.pid, s.generation, b.runtime.bg_throttle_tier))
+            }
+            _ => None,
+        }
+    };
+    let Some((pid, generation, tier)) = active else {
+        cancel_throttle_maint();
+        return;
+    };
+    if !is_process_alive(pid) {
+        cancel_throttle_maint();
+        return;
+    }
+    let whitelisted_exes: Vec<String> = list_rules()
+        .into_iter()
+        .filter(|r| r.policy != ProcessPolicy::Ignore)
+        .map(|r| r.exe_name)
+        .collect();
+    let count = game_tuning::apply_or_update_background_throttling(pid, tier, &whitelisted_exes);
+    let mut s = session_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if matches_exit(&s, pid, generation) {
+        let changed = s.throttled_proc_count != count;
+        s.throttled_proc_count = count;
+        if let Some(b) = &mut s.baseline {
+            b.runtime.bg_throttled_count = count;
+        }
+        if changed {
+            persist_live_status(&s);
+        }
+    }
+}
+
+fn reconcile_hardware(sync: impl FnOnce(&mut RecoveryJournal, &str, bool) -> Option<String>) {
+    let state = {
+        let s = session_lock().lock().unwrap_or_else(|e| e.into_inner());
+        s.baseline.as_ref().map(|b| {
+            (
+                s.generation,
+                s.exe.clone().unwrap_or_default(),
+                s.policy.is_some_and(|p| p.wants_perf()),
+                b.journal.clone(),
+            )
+        })
+    };
+    let Some((generation, exe, wants_perf, mut journal)) = state else {
+        retry_inactive_recovery();
+        return;
+    };
+    let note = sync(&mut journal, &exe, wants_perf);
+    if let Some(e) = &note {
+        logger::warn(&format!("Game hardware reconciliation deferred: {e}"));
+    }
+    let mut s = session_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if s.generation == generation {
+        s.applied_mode = journal.applied_mode();
+        s.applied_gear = journal.applied_gear();
+        s.note = note;
+        if let Some(b) = &mut s.baseline {
+            b.journal = journal;
+        }
+        persist_live_status(&s);
+    }
+}
+
 fn apply_rule(
     rule: &AppProfileRule,
     pid: u32,
@@ -2035,6 +2743,18 @@ fn apply_rule(
     title: &str,
     hud_ready: bool,
 ) {
+    apply_rule_inner(rule, pid, hwnd_raw, exe_path, title, hud_ready, false);
+}
+
+fn apply_rule_inner(
+    rule: &AppProfileRule,
+    pid: u32,
+    hwnd_raw: isize,
+    exe_path: &str,
+    title: &str,
+    hud_ready: bool,
+    force_reconcile: bool,
+) {
     let cfg = read_config();
     if rule.policy == ProcessPolicy::Ignore {
         cancel_grace_timer();
@@ -2042,87 +2762,113 @@ fn apply_rule(
         return;
     }
 
-    let (need_perf_apply, already_same, is_new_session, hud_unlocked_now, hud_wanted, etw_wanted, old_baseline) = {
-        let mut s = match session_lock().lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
+    let profiles = list_profiles();
+    let prof = resolve_rule_profile(rule, &cfg, &profiles);
+
+    let (
+        need_perf_apply,
+        already_same,
+        is_new_session,
+        hwnd_changed_only,
+        need_arm_exit_watch,
+        hud_unlocked_now,
+        hud_wanted,
+        etw_wanted,
+        prev_pid,
+        generation,
+        win_key_locked,
+        prev_session,
+        prev_rec,
+        mut working_baseline,
+    ) = {
+        let mut s = session_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let prev_session = s.clone();
         s.in_grace = false;
-        let same_exe = s.exe.as_deref() == Some(rule.exe_name.as_str());
-        let same_policy = s.policy == Some(rule.policy);
-        let perf_ready =
-            !rule.policy.wants_perf() || s.baseline.as_ref().is_some_and(|b| b.perf_applied);
-        let prev_unlocked = same_exe && s.hud_unlocked;
+        s.grace_gen = next_grace_gen();
+        let prev_pid = s.pid;
+        let new_game = s.exe.as_deref() != Some(rule.exe_name.as_str()) || s.pid != pid;
+        let prev_rec = (new_game && s.exe.is_some()).then(|| GameSessionRecord {
+            exe_name: s.exe.clone().unwrap_or_default(),
+            policy: s.policy.unwrap_or(ProcessPolicy::Game),
+            applied_mode: s.applied_mode.clone(),
+            applied_gear: s.applied_gear,
+            etw_active: s.etw_wanted,
+            started_ms: s.started_ms,
+            duration_secs: now_ms().saturating_sub(s.started_ms) / 1000,
+            note: s.note.clone(),
+        });
+        let hwnd_changed_only = !new_game && s.hwnd != hwnd_raw;
+        let changed_policy = s.policy != Some(rule.policy);
+        let changed_profile = s.applied_profile_id.as_deref() != Some(prof.id.as_str());
+        let prev_unlocked = !new_game && s.hud_unlocked;
         let unlocked = prev_unlocked || hud_ready || !cfg.wait_fullscreen_for_hud;
+        let just_unlocked = !prev_unlocked && unlocked;
         let hud_wanted = cfg.hud_enabled && rule.policy.wants_hud() && unlocked;
         let etw_wanted = cfg.etw_enabled && rule.etw_enabled && rule.policy.wants_hud() && unlocked;
-        let just_unlocked = !prev_unlocked && unlocked;
-
-        if same_exe
-            && same_policy
-            && s.pid == pid
-            && s.hwnd == hwnd_raw
-            && perf_ready
+        let need_perf = rule.policy.wants_perf()
+            && (force_reconcile
+                || new_game
+                || changed_policy
+                || changed_profile
+                || s.baseline.is_none());
+        let already_same = !new_game
+            && !changed_policy
+            && !changed_profile
             && !just_unlocked
-        {
-            s.hud_unlocked = unlocked;
-            s.hud_wanted = hud_wanted;
-            s.etw_wanted = etw_wanted;
-            persist_live_status(&s);
-            (false, true, false, false, hud_wanted, etw_wanted, None)
-        } else {
-            let need_perf = rule.policy.wants_perf()
-                && (!same_exe || s.baseline.as_ref().is_none_or(|b| !b.perf_applied));
-            let base = if s.baseline.is_none() && rule.policy.wants_perf() {
-                let disp = display::read_state();
-                Some(SavedBaseline {
-                    performance_mode: Some(performance_mode::current_stored_state()),
-                    hunter_gear: Some(performance_mode::current_hunter_gear()),
-                    perf_applied: false,
-                    turbo_mode: Some(power_tuning::read_turbo_mode()),
-                    refresh_hz: disp.info.as_ref().and_then(|i| i.current_hz),
-                    color_mode: Some(disp.color_mode),
-                    runtime: game_tuning::RuntimeTuningBaseline::default(),
-                })
-            } else {
-                None
-            };
-            if !same_exe {
-                s.last_trimmed_mib = None;
-                s.throttled_proc_count = 0;
-            }
-            s.exe = Some(rule.exe_name.clone());
-            s.pid = pid;
-            s.hwnd = hwnd_raw;
-            s.policy = Some(rule.policy);
-            s.hud_unlocked = unlocked;
-            s.hud_wanted = hud_wanted;
-            s.etw_wanted = etw_wanted;
-            if s.started_ms == 0 || !same_exe {
-                s.started_ms = now_ms();
-            }
-            if base.is_some() {
-                s.baseline = base;
-            }
-            persist_live_status(&s);
-            (
-                need_perf,
-                false,
-                !same_exe,
-                just_unlocked,
-                hud_wanted,
-                etw_wanted,
-                s.baseline.clone(),
-            )
+            && !force_reconcile
+            && !need_perf;
+        let need_arm_exit_watch = new_game || s.generation == 0;
+        if need_arm_exit_watch {
+            s.generation = next_generation();
         }
+        if new_game {
+            s.last_trimmed_mib = None;
+            s.throttled_proc_count = 0;
+            s.applied_mode = None;
+            s.applied_gear = None;
+            s.note = None;
+            s.started_ms = now_ms();
+        }
+        s.exe = Some(rule.exe_name.clone());
+        s.pid = pid;
+        s.hwnd = hwnd_raw;
+        s.policy = Some(rule.policy);
+        s.hud_unlocked = unlocked;
+        s.hud_wanted = hud_wanted;
+        s.etw_wanted = etw_wanted;
+        persist_live_status(&s);
+        let win_key_locked = s
+            .baseline
+            .as_ref()
+            .is_some_and(|b| b.runtime.win_key_locked);
+        (
+            need_perf,
+            already_same,
+            new_game,
+            hwnd_changed_only,
+            need_arm_exit_watch,
+            just_unlocked,
+            hud_wanted,
+            etw_wanted,
+            prev_pid,
+            s.generation,
+            win_key_locked,
+            prev_session,
+            prev_rec,
+            s.baseline.clone(),
+        )
     };
 
     cancel_grace_timer();
+    if need_arm_exit_watch {
+        arm_game_exit_watch(pid, generation, process_creation_time(pid));
+    }
 
     if already_same {
         if rule.policy.wants_perf() {
-            let profiles = list_profiles();
-            let prof = resolve_rule_profile(rule, &cfg, &profiles);
+            if hwnd_changed_only && win_key_locked {
+                let _ = game_tuning::set_game_win_key_lock(true, hwnd_raw);
+            }
             if prof.force_english_ime {
                 let _ = game_tuning::switch_game_window_to_english_ime(hwnd_raw);
             }
@@ -2131,140 +2877,157 @@ fn apply_rule(
         return;
     }
 
-    if hud_wanted && (is_new_session || hud_unlocked_now) {
-        record_hud_shown_process(&rule.exe_name, exe_path, title, pid, rule.auto_added);
-    }
+    let rollback_session = |prev: ActiveSession| {
+        let restore_watch = {
+            let mut s = session_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if !matches_exit(&s, pid, generation) {
+                return;
+            }
+            let watch = prev.exe.as_ref().map(|_| (prev.pid, prev.generation));
+            *s = prev;
+            persist_live_status(&s);
+            watch
+        };
+        if let Some((old_pid, old_gen)) = restore_watch {
+            arm_game_exit_watch(old_pid, old_gen, process_creation_time(old_pid));
+        } else {
+            disarm_game_exit_watch();
+        }
+        crate::reactor::notify_game_session_changed();
+        crate::ui::game_hud::notify_sync();
+    };
 
     let mut note: Option<String> = None;
     let mut applied_mode: Option<String> = None;
     let mut applied_gear: Option<u8> = None;
-    let mut applied_profile_name: Option<String> = None;
-    let mut perf_applied = false;
-    let mut runtime_base = game_tuning::RuntimeTuningBaseline::default();
-    let mut runtime_touched = false;
+    let applied_profile_name = Some(prof.name.clone());
+    let applied_profile_id = Some(prof.id.clone());
     let mut launched_trim_tier: u8 = 0;
     let mut throttled_count: usize = 0;
+    if need_perf_apply && working_baseline.is_none() {
+        match capture_fresh_baseline() {
+            Ok(base) => working_baseline = Some(base),
+            Err(e) => {
+                logger::warn(&format!("Cannot safely begin game overrides: {e}"));
+                rollback_session(prev_session);
+                return;
+            }
+        }
+    }
+    let mut updated_base = working_baseline;
+    if let Some(base) = updated_base.as_mut() {
+        if !session_lock()
+            .lock()
+            .is_ok_and(|s| matches_exit(&s, pid, generation))
+        {
+            return;
+        }
+        if let Err(e) = base.journal.bind(pid, &rule.exe_name, generation) {
+            logger::warn(&format!(
+                "Deferring game changes without durable ownership: {e}"
+            ));
+            rollback_session(prev_session);
+            return;
+        }
+        if !rule.policy.wants_perf() {
+            cancel_throttle_maint();
+            game_tuning::restore_runtime_baseline(&base.runtime);
+            base.runtime = Default::default();
+            note = base.journal.sync(None);
+        }
+    }
 
+    if let Some(rec) = prev_rec {
+        record_session_record(rec);
+    }
+
+    if hud_wanted && (is_new_session || hud_unlocked_now) {
+        record_hud_shown_process(&rule.exe_name, exe_path, title, pid, rule.auto_added);
+    }
     if need_perf_apply {
-        let profiles = list_profiles();
-        let prof = resolve_rule_profile(rule, &cfg, &profiles);
-        applied_profile_name = Some(prof.name.clone());
+        let Some(ref mut base) = updated_base else {
+            return;
+        };
+        note = base.journal.sync(Some((&prof, rule)));
+        applied_mode = base.journal.applied_mode();
+        applied_gear = base.journal.applied_gear();
 
-        // 1. Hardware performance mode & Hunter gear
-        if let Some(ref mode) = prof.perf_mode {
-            let needs_boost = matches!(mode.as_str(), "Hunter" | "Performance");
-            if needs_boost {
-                if let Err(reason) = performance_mode::check_boost_power_eligibility() {
-                    note = Some(reason);
-                } else {
-                    match privileged::run_action("performance-mode-ephemeral", mode, false) {
-                        Ok(()) => {
-                            perf_applied = true;
-                            applied_mode = Some(mode.clone());
-                            if mode == "Hunter" {
-                                if let Some(g) = prof.hunter_gear {
-                                    if privileged::run_action(
-                                        "hunter-gear-ephemeral",
-                                        &g.to_string(),
-                                        false,
-                                    )
-                                    .is_ok()
-                                    {
-                                        applied_gear = Some(g);
-                                    }
-                                } else {
-                                    applied_gear = Some(performance_mode::current_hunter_gear());
-                                }
-                            }
-                        }
-                        Err(e) => note = Some(format!("模式切换失败：{e}")),
-                    }
-                }
-            } else if privileged::run_action("performance-mode-ephemeral", mode, false).is_ok() {
-                perf_applied = true;
-                applied_mode = Some(mode.clone());
+        // 6. Process priority + EcoQoS off + elevated I/O + optional P-core soft pinning
+        if let Some(ref old_pb) = base.runtime.proc_boost {
+            if old_pb.pid != pid || (!prof.boost_priority && !prof.pin_game_p_cores) {
+                game_tuning::restore_process_boost(old_pb);
+                base.runtime.proc_boost = None;
             }
         }
-
-        // 2. AC high-performance power scheme (ephemeral)
-        if prof.ac_perf_plan {
-            runtime_base.prev_power_scheme_guid = game_tuning::apply_ac_perf_plan_ephemeral();
-            runtime_touched = true;
-        }
-
-        // 3. CPU turbo mode
-        if let Some(ref turbo) = prof.turbo_mode {
-            let _ = power_tuning::set_turbo_mode(turbo);
-        }
-
-        // 4. NVIDIA PowerMizer Prefer Maximum Performance (ephemeral)
-        if prof.nv_max_perf {
-            runtime_base.prev_nv_power_mode = game_tuning::apply_nv_max_perf_ephemeral();
-            runtime_touched = true;
-        }
-
-        // 5. Highest refresh rate & optional color mode
-        if prof.auto_high_hz {
-            let target_hz = rule
-                .refresh_hz
-                .or_else(|| display::read_state().info.as_ref().map(|i| i.highest_hz));
-            if let Some(hz) = target_hz {
-                let _ = display::set_refresh_rate(hz);
-            }
-        }
-        if let Some(ref color) = rule.color_mode {
-            let _ = display::set_color_mode(color);
-        }
-
-        // 6. Process priority + disable EcoQoS + elevated I/O + optional P-core soft pinning
-        if prof.boost_priority || prof.pin_game_p_cores {
-            runtime_base.proc_boost =
+        if (prof.boost_priority || prof.pin_game_p_cores) && base.runtime.proc_boost.is_none() {
+            base.runtime.proc_boost =
                 game_tuning::apply_process_boost(pid, prof.boost_priority, prof.pin_game_p_cores);
-            if runtime_base.proc_boost.is_some() {
-                runtime_touched = true;
-            }
         }
 
         // 7. High-resolution timer (0.5 ms)
         if prof.high_res_timer {
-            runtime_base.timer_raised = game_tuning::set_high_res_timer(true);
-            runtime_touched = true;
+            if !base.runtime.timer_raised {
+                base.runtime.timer_raised = game_tuning::set_high_res_timer(true);
+            }
+        } else if base.runtime.timer_raised && game_tuning::set_high_res_timer(false) {
+            base.runtime.timer_raised = false;
         }
 
-        // 8. Background / system process throttling (EcoQoS + Low Priority/Mem/IO + E-core CPU Set)
-        if prof.bg_throttle_tier > 0 {
-            let whitelisted_exes: Vec<String> = list_rules()
-                .into_iter()
-                .filter(|r| r.policy != ProcessPolicy::Ignore)
-                .map(|r| r.exe_name)
-                .collect();
-            let throttled =
-                game_tuning::apply_background_throttling(pid, prof.bg_throttle_tier, &whitelisted_exes);
-            throttled_count = throttled.len();
-            if !throttled.is_empty() {
-                runtime_base.bg_throttled = throttled;
-                runtime_touched = true;
+        // 8. Background / system process throttling
+        if prof.bg_throttle_tier != base.runtime.bg_throttle_tier || prev_pid != pid {
+            if prof.bg_throttle_tier > 0 {
+                let whitelisted_exes: Vec<String> = list_rules()
+                    .into_iter()
+                    .filter(|r| r.policy != ProcessPolicy::Ignore)
+                    .map(|r| r.exe_name)
+                    .collect();
+                let count = game_tuning::apply_or_update_background_throttling(
+                    pid,
+                    prof.bg_throttle_tier,
+                    &whitelisted_exes,
+                );
+                base.runtime.bg_throttle_tier = prof.bg_throttle_tier;
+                base.runtime.bg_throttled_count = count;
+                throttled_count = count;
+            } else {
+                if base.runtime.bg_throttle_tier > 0 || base.runtime.bg_throttled_count > 0 {
+                    game_tuning::release_background_throttling();
+                }
+                base.runtime.bg_throttle_tier = 0;
+                base.runtime.bg_throttled_count = 0;
+                throttled_count = 0;
             }
+        } else {
+            throttled_count = base.runtime.bg_throttled_count;
+        }
+        if prof.bg_throttle_tier > 0 {
+            schedule_throttle_maint();
+        } else {
+            cancel_throttle_maint();
         }
 
         // 8b. ISLC-style standby memory guard during long sessions
         if prof.auto_standby_guard {
-            runtime_base.standby_guard_active = game_tuning::set_standby_guard(true, pid);
-            if runtime_base.standby_guard_active {
-                runtime_touched = true;
+            if !base.runtime.standby_guard_active || prev_pid != pid {
+                base.runtime.standby_guard_active = game_tuning::set_standby_guard(true, pid);
             }
+        } else if base.runtime.standby_guard_active {
+            game_tuning::set_standby_guard(false, 0);
+            base.runtime.standby_guard_active = false;
         }
 
-        // 9. Immediate background launch memory trim (multi-level tier 1/2/3, skips game PID)
+        // 9. Immediate background launch memory trim (only on new session / new game PID)
         let trim_tier = prof.effective_memory_trim_tier();
-        if trim_tier > 0 {
+        if trim_tier > 0 && (is_new_session || prev_pid != pid) {
             launched_trim_tier = trim_tier;
             let exe_for_cb = rule.exe_name.clone();
             let show_osd_cb = is_new_session && cfg.launch_osd_enabled;
             let throttled_for_cb = throttled_count;
             game_tuning::spawn_launch_memory_trim(pid, trim_tier, move |rep| {
                 let still_same = if let Ok(mut s) = session_lock().lock() {
-                    if s.exe.as_deref() == Some(exe_for_cb.as_str()) && s.pid == pid {
+                    if s.exe.as_deref() == Some(exe_for_cb.as_str())
+                        && matches_exit(&s, pid, generation)
+                    {
                         s.last_trimmed_mib = Some(rep.reclaimed_mib);
                         persist_live_status(&s);
                         true
@@ -2275,10 +3038,12 @@ fn apply_rule(
                     false
                 };
                 if still_same {
-                    crate::reactor::notify_refresh();
+                    crate::reactor::notify_ui_refresh_only();
                     if show_osd_cb {
                         let mem_part = if rep.reclaimed_mib >= 1.0 {
                             format!("已释放 {} 内存", format_reclaimed_memory(rep.reclaimed_mib))
+                        } else if !rep.note.is_empty() && rep.note != "Completed" {
+                            "性能已就绪".to_string()
                         } else {
                             "内存已整理".to_string()
                         };
@@ -2301,82 +3066,104 @@ fn apply_rule(
 
         // 10. Suppress desktop toast notifications during gameplay (MPO-friendly)
         if prof.suppress_notifications {
-            runtime_base.notifications_suppressed = game_tuning::set_suppress_notifications(true);
-            if runtime_base.notifications_suppressed {
-                runtime_touched = true;
+            if !base.runtime.notifications_suppressed {
+                base.runtime.notifications_suppressed =
+                    game_tuning::set_suppress_notifications(true);
             }
+        } else if base.runtime.notifications_suppressed {
+            game_tuning::set_suppress_notifications(false);
+            base.runtime.notifications_suppressed = false;
         }
 
-        // 11. Prevent sleep / display dim
+        // 11. Prevent sleep / display dim (unified via keep_awake::set_game_override)
         if prof.keep_awake {
-            runtime_base.keep_awake_applied = game_tuning::set_game_keep_awake(true);
-            runtime_touched = true;
+            if !base.runtime.keep_awake_applied {
+                base.runtime.keep_awake_applied = game_tuning::set_game_keep_awake(true);
+            }
+        } else if base.runtime.keep_awake_applied {
+            game_tuning::set_game_keep_awake(false);
+            base.runtime.keep_awake_applied = false;
         }
 
-        // 11. Switch IME to English mode
+        // 12. Switch IME to English mode
         if prof.force_english_ime {
             let _ = game_tuning::switch_game_window_to_english_ime(hwnd_raw);
         }
 
-        // 12. Foreground Win-key lock
+        // 13. Foreground Win-key lock
         if prof.lock_win_key {
-            runtime_base.win_key_locked = game_tuning::set_game_win_key_lock(true, hwnd_raw);
-            runtime_touched = true;
+            base.runtime.win_key_locked = game_tuning::set_game_win_key_lock(true, hwnd_raw);
+        } else if base.runtime.win_key_locked {
+            game_tuning::set_game_win_key_lock(false, 0);
+            base.runtime.win_key_locked = false;
         }
 
-        if perf_applied || runtime_touched {
-            perf_applied = true;
+        // 14. On-demand Xbox Game Bar / quick-screenshot capture lifecycle
+        if prof.xbox_on_demand_mode > 0 {
+            if base.runtime.xbox_on_demand_mode != prof.xbox_on_demand_mode {
+                let (eff_mode, _) =
+                    game_tuning::apply_xbox_on_demand_enter(prof.xbox_on_demand_mode);
+                if eff_mode > 0 {
+                    base.runtime.xbox_on_demand_mode = eff_mode;
+                }
+            }
+        } else if base.runtime.xbox_on_demand_mode > 0 {
+            let _ =
+                game_tuning::apply_xbox_on_demand_exit_restore(base.runtime.xbox_on_demand_mode);
+            base.runtime.xbox_on_demand_mode = 0;
         }
-    } else if let Some(ref base) = old_baseline {
-        if base.perf_applied {
-            perf_applied = true;
-            if base.runtime.win_key_locked {
-                let _ = game_tuning::set_game_win_key_lock(true, hwnd_raw);
-            }
-            // Re-apply English IME when splash window transitions to the actual fullscreen HWND.
-            let profiles = list_profiles();
-            let prof = resolve_rule_profile(rule, &cfg, &profiles);
-            if prof.force_english_ime {
-                let _ = game_tuning::switch_game_window_to_english_ime(hwnd_raw);
-            }
+    } else if let Some(base) = updated_base.as_ref().filter(|_| rule.policy.wants_perf()) {
+        if base.runtime.win_key_locked {
+            let _ = game_tuning::set_game_win_key_lock(true, hwnd_raw);
+        }
+        // Re-apply English IME when splash window transitions to the actual fullscreen HWND.
+        if prof.force_english_ime {
+            let _ = game_tuning::switch_game_window_to_english_ime(hwnd_raw);
         }
     }
 
-    if let Ok(mut s) = session_lock().lock() {
-        if s.exe.as_deref() == Some(rule.exe_name.as_str()) {
-            if let Some(ref mut base) = s.baseline {
-                base.perf_applied = perf_applied;
-                if runtime_touched {
-                    base.runtime = runtime_base;
-                }
-            }
-            if applied_profile_name.is_some() {
-                s.applied_profile_name = applied_profile_name.clone();
-            }
-            if applied_mode.is_some() {
-                s.applied_mode = applied_mode.clone();
-                s.applied_gear = applied_gear;
-            }
-            if throttled_count > 0 {
-                s.throttled_proc_count = throttled_count;
-            }
-            s.note = note.clone();
-            persist_live_status(&s);
+    let perf_ok = updated_base
+        .as_ref()
+        .is_some_and(|b| b.journal.applied_mode().is_some());
+    let runtime_ok = updated_base
+        .as_ref()
+        .is_some_and(SavedBaseline::has_any_runtime_applied);
+    {
+        let mut s = session_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if !matches_exit(&s, pid, generation) {
+            return;
         }
+        s.baseline = updated_base;
+        s.applied_profile_id = applied_profile_id;
+        s.applied_profile_name = rule.policy.wants_perf().then(|| prof.name.clone());
+        if need_perf_apply || !rule.policy.wants_perf() {
+            s.applied_mode = applied_mode.clone();
+            s.applied_gear = applied_gear;
+            s.throttled_proc_count = throttled_count;
+            s.note = note.clone();
+        }
+        persist_live_status(&s);
     }
 
     logger::info(&format!(
-        "Game Mode activated for {} (pid={pid}, policy={:?}, profile={applied_profile_name:?}, mode={applied_mode:?}, gear={applied_gear:?}, hud={hud_wanted}, etw={etw_wanted}, throttled={throttled_count})",
+        "Game Mode activated for {} (pid={pid}, policy={:?}, profile={applied_profile_name:?}, perf_ok={perf_ok}, runtime_ok={runtime_ok}, mode={applied_mode:?}, gear={applied_gear:?}, hud={hud_wanted}, etw={etw_wanted}, throttled={throttled_count})",
         rule.exe_name, rule.policy
     ));
     if is_new_session && cfg.launch_osd_enabled {
         let subtitle = if rule.policy.wants_perf() {
             if launched_trim_tier > 0 {
-                "已优化性能，正在释放后台内存…".to_string()
+                if perf_ok || runtime_ok {
+                    "已优化性能，正在释放后台内存…".to_string()
+                } else {
+                    "正在释放后台内存…".to_string()
+                }
             } else if throttled_count > 0 {
                 format!("已优化性能 · 限流 {throttled_count} 个后台进程，提升游戏体验")
-            } else {
+            } else if perf_ok || runtime_ok {
                 "已优化性能，提升游戏体验".to_string()
+            } else {
+                note.clone()
+                    .unwrap_or_else(|| "监控已就绪（当前条件未切换性能档位）".to_string())
             }
         } else {
             "监控悬浮窗已就绪".to_string()
@@ -2389,11 +3176,43 @@ fn apply_rule(
             Some(290.0),
         );
     }
+    if is_new_session {
+        crate::reactor::notify_game_session_changed();
+    }
     crate::ui::game_hud::notify_sync();
 }
 
-pub fn restore_baseline_if_active() {
+fn restore_baseline_if_active() {
+    end_session(false);
+}
+
+fn record_session_record(rec: GameSessionRecord) {
+    if !rec.exe_name.is_empty() && rec.duration_secs > 0 {
+        if rec.policy.wants_hud() {
+            add_hud_history_duration(&rec.exe_name, rec.duration_secs);
+        }
+        let _g = history_guard().lock();
+        push_session_unlocked(rec);
+    }
+}
+
+fn next_grace_gen() -> u64 {
+    static NEXT_GRACE_GEN: AtomicU64 = AtomicU64::new(1);
+    NEXT_GRACE_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn active_game_pid() -> Option<u32> {
+    session_lock()
+        .lock()
+        .ok()
+        .and_then(|s| s.exe.as_ref().map(|_| s.pid))
+        .filter(|&pid| pid > 4)
+}
+
+fn end_session(handoff: bool) {
     cancel_grace_timer();
+    cancel_throttle_maint();
+    disarm_game_exit_watch();
     let ended = {
         let mut s = match session_lock().lock() {
             Ok(g) => g,
@@ -2419,67 +3238,75 @@ pub fn restore_baseline_if_active() {
     };
 
     let (rec, baseline) = ended;
-    if !rec.exe_name.is_empty() && rec.duration_secs > 0 {
-        if rec.policy.wants_hud() {
-            add_hud_history_duration(&rec.exe_name, rec.duration_secs);
-        }
-        let _g = history_guard().lock();
-        push_session_unlocked(rec);
-    }
+    record_session_record(rec);
 
     crate::ui::game_hud::notify_sync();
 
-    if let Some(base) = baseline {
-        logger::info("Game Mode deactivated; restoring baseline settings");
+    let flushed_exit = if let Some(mut base) = baseline {
+        logger::info("Game Mode deactivated; restoring confirmed settings");
         game_tuning::restore_runtime_baseline(&base.runtime);
-        if base.perf_applied {
-            if let Some(ref perf) = base.performance_mode {
-                let _ = privileged::run_action("performance-mode-ephemeral", perf, false);
-                if perf == "Hunter" {
-                    if let Some(g) = base.hunter_gear {
-                        let _ = privileged::run_action(
-                            "hunter-gear-ephemeral",
-                            &g.to_string(),
-                            false,
-                        );
-                    }
-                }
+        if handoff
+            && base.journal.matches_process(
+                is_process_alive(base.journal.game_pid),
+                process_creation_time(base.journal.game_pid),
+            )
+        {
+            // Acknowledged hot restart is not a game exit. Leave the durable
+            // baseline and manual flags for the successor, including on retry.
+            logger::info("Game session journal transferred to the next tray");
+            false
+        } else {
+            if let Err(e) = base.journal.finish() {
+                logger::warn(&format!("Game recovery pending: {e}"));
             }
-        }
-        if let Some(ref turbo) = base.turbo_mode {
-            let _ = power_tuning::set_turbo_mode(turbo);
-        }
-        if let Some(hz) = base.refresh_hz {
-            let _ = display::set_refresh_rate(hz);
-        }
-        if let Some(ref color) = base.color_mode {
-            let _ = display::set_color_mode(color);
+            true
         }
     } else {
         game_tuning::cleanup_all();
+        !handoff
+    };
+    if flushed_exit {
+        crate::features::gpu_mux::flush_deferred_power_change();
     }
+    crate::reactor::notify_game_session_changed();
 }
 
-/// Re-checks power eligibility when AC power is plugged in while a Game Mode session is active.
+/// Returns true when a Game Mode session is currently active in-process or persisted live.
+pub fn is_game_session_active() -> bool {
+    if !crate::reactor::is_window_only_mode() {
+        return session_lock().lock().ok().is_some_and(|s| s.exe.is_some());
+    }
+    read_live_status().active_exe.is_some()
+}
+
+/// Re-checks power eligibility when AC/DC transitions occur while a Game Mode session is active.
 pub fn on_power_source_change() {
+    if crate::reactor::is_window_only_mode() || !is_enabled() {
+        return;
+    }
+    enqueue_coord_event(CoordEvent::PowerChanged);
+}
+
+fn handle_power_source_change_inner() {
     if !is_enabled() {
         return;
     }
-    let active_exe_pid = session_lock()
-        .lock()
-        .ok()
-        .and_then(|s| s.exe.clone().map(|e| (e, s.pid, s.hwnd, s.hud_unlocked)));
-    if let Some((exe, pid, hwnd, hud_unlocked)) = active_exe_pid {
-        let rules = list_rules();
-        if let Some(rule) = find_matching_rule(&rules, &exe) {
-            if rule.policy.wants_perf() {
-                apply_rule(rule, pid, hwnd, "", "", hud_unlocked);
-            }
+    // A power change is not a foreground event. Preserve the grace timer,
+    // process tuning and HUD target, including an adopted game without an HWND.
+    reconcile_hardware(|journal, exe, wants_perf| {
+        if !wants_perf {
+            return journal.sync(None);
         }
-    }
+        let rules = list_rules();
+        let rule = find_matching_rule(&rules, exe).filter(|rule| rule.policy.wants_perf())?;
+        let profile = resolve_rule_profile(rule, &read_config(), &list_profiles());
+        journal.sync(Some((&profile, rule)))
+    });
 }
 
-fn foreground_info(hwnd: windows::Win32::Foundation::HWND) -> Option<(String, String, String, u32)> {
+fn foreground_info(
+    hwnd: windows::Win32::Foundation::HWND,
+) -> Option<(String, String, String, u32)> {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
@@ -2541,7 +3368,9 @@ pub fn list_running_processes() -> Vec<RunningProcessInfo> {
         }
         let ctx = &mut *(lparam.0 as *mut Ctx);
         if let Some((exe, path, title, pid)) = foreground_info(hwnd) {
-            if !is_ignored_shell_exe(&exe) && !title.trim().is_empty() && ctx.seen.insert(exe.clone())
+            if !is_ignored_shell_exe(&exe)
+                && !title.trim().is_empty()
+                && ctx.seen.insert(exe.clone())
             {
                 ctx.items.push(RunningProcessInfo {
                     exe_name: exe,
@@ -2570,13 +3399,19 @@ fn schedule_grace_exit(secs: u32) {
         restore_baseline_if_active();
         return;
     }
-    if let Ok(mut s) = session_lock().lock() {
+    let grace_gen = {
+        let Ok(mut s) = session_lock().lock() else {
+            return;
+        };
         if s.exe.is_none() {
             return;
         }
+        let gen = next_grace_gen();
         s.in_grace = true;
+        s.grace_gen = gen;
         persist_live_status(&s);
-    }
+        gen
+    };
     crate::ui::game_hud::notify_sync();
     let tid = WATCHER_TID.load(Ordering::SeqCst);
     if tid != 0 {
@@ -2585,7 +3420,7 @@ fn schedule_grace_exit(secs: u32) {
                 tid,
                 windows::Win32::UI::WindowsAndMessaging::WM_APP + 1,
                 windows::Win32::Foundation::WPARAM(secs as usize),
-                windows::Win32::Foundation::LPARAM(0),
+                windows::Win32::Foundation::LPARAM(grace_gen as usize as isize),
             );
         }
     }
@@ -2633,11 +3468,41 @@ fn cancel_fs_recheck() {
     }
 }
 
+fn schedule_throttle_maint() {
+    let tid = WATCHER_TID.load(Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                tid,
+                windows::Win32::UI::WindowsAndMessaging::WM_APP + 5,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+    }
+}
+
+fn cancel_throttle_maint() {
+    let tid = WATCHER_TID.load(Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                tid,
+                windows::Win32::UI::WindowsAndMessaging::WM_APP + 6,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+    }
+}
+
 /// Returns `true` if `pid` is still running. Protected processes returning
 /// `ERROR_ACCESS_DENIED` are treated as alive so anti-cheat games do not lose their HUD.
 pub fn is_process_alive(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_TIMEOUT};
-    use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_ACCESS_RIGHTS};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_ACCESS_RIGHTS,
+    };
 
     if pid == 0 {
         return false;
@@ -2646,17 +3511,13 @@ pub fn is_process_alive(pid: u32) -> bool {
     unsafe {
         match OpenProcess(SYNCHRONIZE, false, pid) {
             Ok(h) => {
-                let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+                let alive = WaitForSingleObject(h, 0) != WAIT_OBJECT_0;
                 let _ = CloseHandle(h);
                 alive
             }
             Err(e) => e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
         }
     }
-}
-
-fn on_foreground_changed(hwnd: windows::Win32::Foundation::HWND) {
-    on_foreground_eval(hwnd, true);
 }
 
 fn on_foreground_eval(hwnd: windows::Win32::Foundation::HWND, allow_arm_recheck: bool) {
@@ -2743,9 +3604,13 @@ fn on_foreground_eval(hwnd: windows::Win32::Foundation::HWND, allow_arm_recheck:
     }
 
     let tracked = session_lock().lock().ok().and_then(|s| {
-        s.exe
-            .as_ref()
-            .map(|_| (s.pid, s.hud_wanted, s.policy.is_some_and(|p| p.wants_hud()) && !s.hud_unlocked))
+        s.exe.as_ref().map(|_| {
+            (
+                s.pid,
+                s.hud_wanted,
+                s.policy.is_some_and(|p| p.wants_hud()) && !s.hud_unlocked,
+            )
+        })
     });
     if let Some((active_pid, hud_wanted, waiting_for_fs)) = tracked {
         if cfg.keep_hud_while_running && (hud_wanted || waiting_for_fs) {
@@ -2754,6 +3619,7 @@ fn on_foreground_eval(hwnd: windows::Win32::Foundation::HWND, allow_arm_recheck:
                 if let Ok(mut s) = session_lock().lock() {
                     if s.in_grace {
                         s.in_grace = false;
+                        s.grace_gen = next_grace_gen();
                         persist_live_status(&s);
                     }
                 }
@@ -2767,24 +3633,58 @@ fn on_foreground_eval(hwnd: windows::Win32::Foundation::HWND, allow_arm_recheck:
     }
 }
 
-/// Stops the foreground window watcher thread cleanly and ensures `UnhookWinEvent` runs.
+/// Explicit host initialization also covers a WinUI to classic tray fallback.
+pub fn resume_watcher_host() {
+    let _lifecycle = WATCHER_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    SHUTTING_DOWN.store(false, Ordering::SeqCst);
+}
+
+pub fn shutdown_watcher(handoff: bool) {
+    let _lifecycle = WATCHER_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    stop_watcher_locked(handoff);
+}
+
 pub fn stop_watcher() {
+    let _lifecycle = WATCHER_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    stop_watcher_locked(false);
+}
+
+fn stop_watcher_locked(handoff: bool) {
+    #[cfg(feature = "auto-theme-p5")]
+    THEME_WATCHER_READY.store(false, Ordering::SeqCst);
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
 
     WATCHER_STOP.store(true, Ordering::SeqCst);
+    {
+        let (lock, wake) = coord_state();
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.1 = false;
+        g.0.clear();
+        wake.notify_all();
+    }
+    disarm_game_exit_watch();
+    // The hook publishes its TID only after creating its message queue and
+    // checks WATCHER_STOP immediately afterwards, so no startup polling is needed.
     let tid = WATCHER_TID.load(Ordering::SeqCst);
     if tid != 0 {
         unsafe {
             let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
         }
     }
-    let handle = WATCHER_THREAD.lock().ok().and_then(|mut g| g.take());
-    if let Some(h) = handle {
-        let _ = h.join();
+    for slot in [&WATCHER_THREAD, &COORD_THREAD] {
+        let handle = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = handle {
+            if h.join().is_err() {
+                logger::error("Game Mode worker panicked while stopping");
+            }
+        }
     }
     WATCHER_STARTED.store(false, Ordering::SeqCst);
     WATCHER_TID.store(0, Ordering::SeqCst);
+    disarm_game_exit_watch();
+    end_session(handoff);
     crate::features::game_fps_etw::stop();
 }
 
@@ -2813,60 +3713,119 @@ fn reevaluate_active_session(fg_hwnd: windows::Win32::Foundation::HWND) {
     }
     let cfg = read_config();
     let fg_is_game = foreground_info(fg_hwnd)
-        .is_some_and(|(e, _, _, _)| e.eq_ignore_ascii_case(&active_exe));
-    let mut keep = fg_is_game;
-    if let Ok(mut s) = session_lock().lock() {
-        if s.exe.as_deref() == Some(active_exe.as_str()) {
-            let unlocked = s.hud_unlocked || !cfg.wait_fullscreen_for_hud;
-            s.hud_unlocked = unlocked;
-            let hud_wanted = cfg.hud_enabled && rule.policy.wants_hud() && unlocked;
-            let etw_wanted =
-                cfg.etw_enabled && rule.etw_enabled && rule.policy.wants_hud() && unlocked;
-            let waiting_for_fs = rule.policy.wants_hud() && !unlocked;
-            keep = fg_is_game || (cfg.keep_hud_while_running && (hud_wanted || waiting_for_fs));
-            s.policy = Some(rule.policy);
-            s.hud_wanted = hud_wanted;
-            s.etw_wanted = etw_wanted;
-            if keep {
-                s.in_grace = false;
-            }
-            persist_live_status(&s);
-        }
+        .is_some_and(|(e, _, _, pid)| pid == active_pid && e.eq_ignore_ascii_case(&active_exe));
+    let (hwnd, unlocked) = {
+        let s = session_lock().lock().unwrap_or_else(|e| e.into_inner());
+        (s.hwnd, s.hud_unlocked || !cfg.wait_fullscreen_for_hud)
+    };
+    let keep = fg_is_game
+        || (cfg.keep_hud_while_running
+            && rule.policy.wants_hud()
+            && (cfg.hud_enabled || !unlocked));
+    // A configuration change is a real reconciliation, including transitions
+    // to or from a HUD-only policy (including adopted sessions with hwnd == 0).
+    if hwnd != 0 || active_pid != 0 {
+        apply_rule_inner(rule, active_pid, hwnd, "", "", unlocked, true);
     }
-    if keep {
-        cancel_grace_timer();
-    } else {
+    if !keep {
         schedule_grace_exit(cfg.exit_grace_secs);
     }
     crate::ui::game_hud::notify_sync();
+}
+
+pub fn sync_watcher_if_changed() {
+    if crate::reactor::is_window_only_mode() {
+        return;
+    }
+    let cfg_digest = read_config_digest();
+    let gpu_digest = read_gpu_oc_digest();
+    if !cfg_digest.enabled {
+        let was_running = WATCHER_STARTED.load(Ordering::SeqCst);
+        let changed = {
+            let mut cache = watcher_digests().lock().unwrap_or_else(|e| e.into_inner());
+            let (cfg_changed, gpu_changed) =
+                update_watcher_digests(&mut cache, cfg_digest, gpu_digest);
+            cfg_changed || gpu_changed
+        };
+        if was_running {
+            stop_watcher();
+        }
+        if was_running || changed {
+            clear_live_status();
+        }
+        return;
+    }
+    start_watcher();
+    let (cfg_changed, gpu_changed) = {
+        let mut cache = watcher_digests().lock().unwrap_or_else(|e| e.into_inner());
+        update_watcher_digests(&mut cache, cfg_digest, gpu_digest)
+    };
+    if cfg_changed {
+        // SyncConfig also reconciles GPU OC for the active session.
+        enqueue_coord_event(CoordEvent::SyncConfig);
+    } else if gpu_changed {
+        enqueue_coord_event(CoordEvent::ReconcileGpuOc);
+    }
 }
 
 pub fn sync_watcher() {
     if crate::reactor::is_window_only_mode() {
         return;
     }
-    if is_enabled() {
+    let cfg_digest = read_config_digest();
+    let gpu_digest = read_gpu_oc_digest();
+    let enabled = cfg_digest.enabled;
+    {
+        let mut cache = watcher_digests().lock().unwrap_or_else(|e| e.into_inner());
+        let _ = update_watcher_digests(&mut cache, cfg_digest, gpu_digest);
+    }
+    if enabled {
         start_watcher();
-        // Re-evaluate the current foreground window immediately so edits apply without Alt+Tab.
-        let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-        on_foreground_changed(fg);
-        reevaluate_active_session(fg);
+        // Re-evaluate the current foreground window off the tray UI thread so edits apply without Alt+Tab.
+        enqueue_coord_event(CoordEvent::SyncConfig);
     } else {
         stop_watcher();
-        restore_baseline_if_active();
         clear_live_status();
     }
 }
 
 /// Starts the zero-polling `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` watcher thread.
 pub fn start_watcher() {
-    if !is_enabled() {
+    let _lifecycle = WATCHER_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return;
     }
-    if WATCHER_STARTED.swap(true, Ordering::SeqCst) {
+    {
+        let mut cache = watcher_digests().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.config.is_none() {
+            cache.config = Some(read_config_digest());
+            cache.gpu_oc = Some(read_gpu_oc_digest());
+        }
+    }
+    if !is_enabled() || WATCHER_STARTED.load(Ordering::SeqCst) {
         return;
     }
+    reconcile_recovery_journal_on_startup();
+    let old = WATCHER_THREAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(h) = old {
+        let _ = h.join();
+    }
+    WATCHER_STARTED.store(true, Ordering::SeqCst);
     WATCHER_STOP.store(false, Ordering::SeqCst);
+    if !start_coordinator() {
+        WATCHER_STARTED.store(false, Ordering::SeqCst);
+        return;
+    }
+    let adopted = {
+        let s = session_lock().lock().unwrap_or_else(|e| e.into_inner());
+        s.exe.as_ref().map(|_| (s.pid, s.generation))
+    };
+    if let Some((pid, generation)) = adopted {
+        arm_game_exit_watch(pid, generation, process_creation_time(pid));
+    }
     let handle = std::thread::Builder::new()
         .name("md-app-profiles".into())
         .spawn(|| {
@@ -2885,6 +3844,8 @@ pub fn start_watcher() {
             const MSG_CANCEL_GRACE: u32 = WM_APP + 2;
             const MSG_ARM_FS_RECHECK: u32 = WM_APP + 3;
             const MSG_CANCEL_FS_RECHECK: u32 = WM_APP + 4;
+            const MSG_ARM_THROTTLE_MAINT: u32 = WM_APP + 5;
+            const MSG_CANCEL_THROTTLE_MAINT: u32 = WM_APP + 6;
 
             unsafe extern "system" fn hook_proc(
                 _hook: HWINEVENTHOOK,
@@ -2896,9 +3857,15 @@ pub fn start_watcher() {
                 _event_time: u32,
             ) {
                 if event == EVENT_SYSTEM_FOREGROUND {
-                    on_foreground_changed(hwnd);
+                    enqueue_coord_event(CoordEvent::Foreground {
+                        hwnd_raw: hwnd.0 as isize,
+                        allow_arm: true,
+                    });
                 } else if event == EVENT_SYSTEM_MOVESIZEEND && hwnd == GetForegroundWindow() {
-                    on_foreground_eval(hwnd, false);
+                    enqueue_coord_event(CoordEvent::Foreground {
+                        hwnd_raw: hwnd.0 as isize,
+                        allow_arm: false,
+                    });
                 }
             }
 
@@ -2910,6 +3877,7 @@ pub fn start_watcher() {
                 if WATCHER_STOP.load(Ordering::SeqCst) || !is_enabled() {
                     WATCHER_TID.store(0, Ordering::SeqCst);
                     WATCHER_STARTED.store(false, Ordering::SeqCst);
+                    coord_state().1.notify_all();
                     return;
                 }
 
@@ -2925,6 +3893,7 @@ pub fn start_watcher() {
                 if hook.is_invalid() {
                     WATCHER_TID.store(0, Ordering::SeqCst);
                     WATCHER_STARTED.store(false, Ordering::SeqCst);
+                    coord_state().1.notify_all();
                     return;
                 }
                 let move_hook = SetWinEventHook(
@@ -2937,12 +3906,22 @@ pub fn start_watcher() {
                     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
                 );
 
-                // Hot-evaluate whatever is currently focused when starting up.
-                on_foreground_changed(GetForegroundWindow());
+                // Hot-evaluate whatever is currently focused when starting up (off the hook thread).
+                enqueue_coord_event(CoordEvent::Foreground {
+                    hwnd_raw: GetForegroundWindow().0 as isize,
+                    allow_arm: true,
+                });
+                #[cfg(feature = "auto-theme-p5")]
+                {
+                    THEME_WATCHER_READY.store(true, Ordering::SeqCst);
+                    crate::ui::game_hud::notify_sync();
+                }
 
                 let mut grace_timer_id: usize = 0;
+                let mut grace_timer_gen: u64 = 0;
                 let mut fs_timer_id: usize = 0;
                 let mut fs_recheck_left: u8 = 0;
+                let mut throttle_timer_id: usize = 0;
                 while !WATCHER_STOP.load(Ordering::SeqCst)
                     && GetMessageW(&mut msg, None, 0, 0).as_bool()
                 {
@@ -2951,6 +3930,7 @@ pub fn start_watcher() {
                             if grace_timer_id != 0 {
                                 let _ = KillTimer(None, grace_timer_id);
                             }
+                            grace_timer_gen = msg.lParam.0 as usize as u64;
                             let ms = (msg.wParam.0 as u32).saturating_mul(1000).max(200);
                             grace_timer_id = SetTimer(None, 0, ms, None);
                         }
@@ -2959,6 +3939,7 @@ pub fn start_watcher() {
                                 let _ = KillTimer(None, grace_timer_id);
                                 grace_timer_id = 0;
                             }
+                            grace_timer_gen = 0;
                         }
                         MSG_ARM_FS_RECHECK => {
                             if fs_timer_id != 0 {
@@ -2974,33 +3955,35 @@ pub fn start_watcher() {
                             }
                             fs_recheck_left = 0;
                         }
+                        MSG_ARM_THROTTLE_MAINT => {
+                            if throttle_timer_id == 0 {
+                                throttle_timer_id = SetTimer(None, 0, 60_000, None);
+                            }
+                        }
+                        MSG_CANCEL_THROTTLE_MAINT => {
+                            if throttle_timer_id != 0 {
+                                let _ = KillTimer(None, throttle_timer_id);
+                                throttle_timer_id = 0;
+                            }
+                        }
                         WM_TIMER if grace_timer_id != 0 && msg.wParam.0 == grace_timer_id => {
                             let _ = KillTimer(None, grace_timer_id);
                             grace_timer_id = 0;
-                            let still_grace =
-                                session_lock().lock().ok().is_some_and(|s| s.in_grace);
-                            if still_grace {
-                                restore_baseline_if_active();
-                            }
+                            let gen = grace_timer_gen;
+                            grace_timer_gen = 0;
+                            enqueue_coord_event(CoordEvent::GraceExpired(gen));
                         }
                         WM_TIMER if fs_timer_id != 0 && msg.wParam.0 == fs_timer_id => {
                             let _ = KillTimer(None, fs_timer_id);
                             fs_timer_id = 0;
                             fs_recheck_left = fs_recheck_left.saturating_sub(1);
-                            let dead_waiting = session_lock()
-                                .lock()
-                                .ok()
-                                .and_then(|s| s.exe.as_ref().map(|_| s.pid))
-                                .is_some_and(|p| p != 0 && !is_process_alive(p));
-                            if dead_waiting {
-                                restore_baseline_if_active();
-                                fs_recheck_left = 0;
-                            } else {
-                                on_foreground_eval(GetForegroundWindow(), false);
-                                if fs_recheck_left > 0 {
-                                    fs_timer_id = SetTimer(None, 0, 1500, None);
-                                }
+                            enqueue_coord_event(CoordEvent::FsRecheckTick);
+                            if fs_recheck_left > 0 {
+                                fs_timer_id = SetTimer(None, 0, 1500, None);
                             }
+                        }
+                        WM_TIMER if throttle_timer_id != 0 && msg.wParam.0 == throttle_timer_id => {
+                            enqueue_coord_event(CoordEvent::ThrottleMaintenanceTick);
                         }
                         _ => {
                             let _ = TranslateMessage(&msg);
@@ -3014,22 +3997,27 @@ pub fn start_watcher() {
                 if fs_timer_id != 0 {
                     let _ = KillTimer(None, fs_timer_id);
                 }
+                if throttle_timer_id != 0 {
+                    let _ = KillTimer(None, throttle_timer_id);
+                }
                 if !move_hook.is_invalid() {
                     let _ = UnhookWinEvent(move_hook);
                 }
                 let _ = UnhookWinEvent(hook);
             }
+            #[cfg(feature = "auto-theme-p5")]
+            THEME_WATCHER_READY.store(false, Ordering::SeqCst);
             WATCHER_TID.store(0, Ordering::SeqCst);
             WATCHER_STARTED.store(false, Ordering::SeqCst);
+            coord_state().1.notify_all();
         });
     match handle {
         Ok(h) => {
-            if let Ok(mut slot) = WATCHER_THREAD.lock() {
-                *slot = Some(h);
-            }
+            *WATCHER_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
         }
         Err(_) => {
             WATCHER_STARTED.store(false, Ordering::SeqCst);
+            coord_state().1.notify_all();
         }
     }
 }
@@ -3070,6 +4058,7 @@ mod tests {
         assert_eq!(resolved_default.id, PRESET_PROFILE_3A);
         assert_eq!(resolved_default.effective_memory_trim_tier(), 1);
         assert!(resolved_default.high_res_timer);
+        assert_eq!(resolved_default.xbox_on_demand_mode, 0);
 
         let mut custom_rule = rules[0].clone();
         custom_rule.profile_id = Some(PRESET_PROFILE_ESPORTS.into());
@@ -3077,6 +4066,12 @@ mod tests {
         assert_eq!(resolved_esports.id, PRESET_PROFILE_ESPORTS);
         assert_eq!(resolved_esports.effective_memory_trim_tier(), 2);
         assert!(resolved_esports.lock_win_key);
+        assert_eq!(resolved_esports.xbox_on_demand_mode, 0);
+
+        // Legacy OptimizationProfile JSON without `xboxOnDemandMode` deserializes cleanly to 0.
+        let legacy_prof: OptimizationProfile =
+            serde_json::from_str(r#"{"id":"p1","name":"legacy","builtin":false}"#).unwrap();
+        assert_eq!(legacy_prof.xbox_on_demand_mode, 0);
     }
 
     #[test]
@@ -3142,16 +4137,31 @@ mod tests {
                     id: "gpu".into(),
                     enabled: true,
                     items: vec![
-                        HudItemConfig { id: "temp".into(), enabled: true },
-                        HudItemConfig { id: "vram_temp".into(), enabled: false },
-                        HudItemConfig { id: "vram_freq".into(), enabled: true },
-                        HudItemConfig { id: "vram".into(), enabled: false },
+                        HudItemConfig {
+                            id: "temp".into(),
+                            enabled: true,
+                        },
+                        HudItemConfig {
+                            id: "vram_temp".into(),
+                            enabled: false,
+                        },
+                        HudItemConfig {
+                            id: "vram_freq".into(),
+                            enabled: true,
+                        },
+                        HudItemConfig {
+                            id: "vram".into(),
+                            enabled: false,
+                        },
                     ],
                 },
                 HudSectionConfig {
                     id: "sys".into(),
                     enabled: true,
-                    items: vec![HudItemConfig { id: "ram".into(), enabled: true }],
+                    items: vec![HudItemConfig {
+                        id: "ram".into(),
+                        enabled: true,
+                    }],
                 },
             ],
             ..Default::default()
@@ -3161,7 +4171,11 @@ mod tests {
         assert_eq!(mig[1].id, "vram");
         assert_eq!(mig[2].id, "sys");
         assert_eq!(
-            mig[1].items.iter().map(|i| (i.id.as_str(), i.enabled)).collect::<Vec<_>>(),
+            mig[1]
+                .items
+                .iter()
+                .map(|i| (i.id.as_str(), i.enabled))
+                .collect::<Vec<_>>(),
             vec![("temp", false), ("freq", true), ("used", false)]
         );
     }
@@ -3172,11 +4186,125 @@ mod tests {
         assert!(is_ignored_shell_exe("magicdeck.exe"));
         assert!(!is_ignored_shell_exe("forza_gaming.de.exe"));
         assert!(is_non_game_fullscreen_exe("msedge.exe"));
-        assert!(is_non_game_fullscreen_exe("Antigravity.exe"));
-        assert!(!is_non_game_fullscreen_exe("forza_gaming.desktop.x64_release_final.exe"));
+        assert!(!is_non_game_fullscreen_exe(
+            "forza_gaming.desktop.x64_release_final.exe"
+        ));
         assert_eq!(ProcessPolicy::Game.cycle(), ProcessPolicy::HudOnly);
         assert_eq!(ProcessPolicy::HudOnly.cycle(), ProcessPolicy::PerfOnly);
         assert_eq!(ProcessPolicy::PerfOnly.cycle(), ProcessPolicy::Ignore);
         assert_eq!(ProcessPolicy::Ignore.cycle(), ProcessPolicy::Game);
+    }
+
+    #[test]
+    fn config_cache_updates_on_raw_change_and_removal() {
+        let mut cfg = GameModeConfig::default();
+        cfg.exit_grace_secs = 99;
+        cfg.hud_font_size = 24;
+        let raw1 = serde_json::to_string(&cfg).unwrap();
+        let parsed1 = read_config_from_raw(Some(raw1.clone()));
+        assert_eq!(parsed1.exit_grace_secs, 60);
+        assert_eq!(parsed1.hud_font_size, 18);
+
+        let parsed1_cached = read_config_from_raw(Some(raw1));
+        assert_eq!(parsed1_cached.exit_grace_secs, 60);
+        assert_eq!(parsed1_cached.hud_font_size, 18);
+
+        cfg.exit_grace_secs = 12;
+        let raw2 = serde_json::to_string(&cfg).unwrap();
+        let parsed2 = read_config_from_raw(Some(raw2));
+        assert_eq!(parsed2.exit_grace_secs, 12);
+
+        let parsed_default = read_config_from_raw(None);
+        assert_eq!(parsed_default, GameModeConfig::default());
+    }
+
+    #[test]
+    fn stale_exit_event_does_not_end_new_game() {
+        let session = ActiveSession {
+            exe: Some("b.exe".into()),
+            pid: 42,
+            generation: 3,
+            ..Default::default()
+        };
+        assert!(!matches_exit(&session, 12, 2));
+        assert!(!matches_exit(&session, 42, 2)); // PID reuse
+        assert!(!matches_exit(&session, 12, 3));
+        assert!(matches_exit(&session, 42, 3));
+    }
+
+    #[test]
+    fn rules_and_profiles_cache_roundtrip_and_preserve_baseline() {
+        let rules = vec![AppProfileRule {
+            exe_name: "game_a.exe".into(),
+            policy: ProcessPolicy::Game,
+            profile_id: None,
+            performance_mode: Some("Hunter".into()),
+            hunter_gear: Some(5),
+            turbo_mode: Some("gaming".into()),
+            refresh_hz: Some(165),
+            color_mode: None,
+            etw_enabled: true,
+            display_name: None,
+            auto_added: false,
+        }];
+        let raw_rules = serde_json::to_string(&rules).unwrap();
+        let r1 = read_rules_from_raw(Some(raw_rules.clone()));
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].exe_name, "game_a.exe");
+        let r1_cached = read_rules_from_raw(Some(raw_rules));
+        assert_eq!(r1_cached, r1);
+        assert!(read_rules_from_raw(None).is_empty());
+
+        let mut profs = builtin_optimization_profiles();
+        profs[0].high_res_timer = false;
+        let raw_profs = serde_json::to_string(&profs).unwrap();
+        let p1 = read_profiles_from_raw(Some(raw_profs.clone()));
+        assert!(!p1[0].high_res_timer);
+        let p1_cached = read_profiles_from_raw(Some(raw_profs));
+        assert_eq!(p1_cached[0].id, p1[0].id);
+        let p_default = read_profiles_from_raw(None);
+        assert!(p_default.len() >= 3);
+
+        let mut base = SavedBaseline::default();
+        base.runtime.timer_raised = true;
+        assert!(base.has_any_runtime_applied());
+        let mut switched = base.clone();
+        switched.runtime.timer_raised = false;
+        assert!(!switched.has_any_runtime_applied());
+        assert!(base.has_any_runtime_applied());
+    }
+
+    #[test]
+    fn watcher_digest_suppresses_noop_and_prefers_config_sync() {
+        let mut cache = WatcherDigests::default();
+        let cfg1 = ConfigDigest {
+            enabled: true,
+            cfg_raw: Some("a".into()),
+            rules_raw: None,
+            profiles_raw: None,
+        };
+        let gpu1 = (Some(1), Some(0), Some(100), Some(200));
+        assert_eq!(
+            update_watcher_digests(&mut cache, cfg1.clone(), gpu1),
+            (true, true)
+        );
+        assert_eq!(
+            update_watcher_digests(&mut cache, cfg1.clone(), gpu1),
+            (false, false)
+        );
+
+        let gpu2 = (Some(1), Some(0), Some(150), Some(200));
+        assert_eq!(
+            update_watcher_digests(&mut cache, cfg1.clone(), gpu2),
+            (false, true)
+        );
+        assert_eq!(
+            update_watcher_digests(&mut cache, cfg1.clone(), gpu2),
+            (false, false)
+        );
+
+        let mut cfg2 = cfg1;
+        cfg2.rules_raw = Some("[]".into());
+        assert_eq!(update_watcher_digests(&mut cache, cfg2, gpu1), (true, true));
     }
 }

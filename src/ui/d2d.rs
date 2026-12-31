@@ -1,4 +1,6 @@
 use super::theme::Rgba;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -55,10 +57,51 @@ pub fn monitor_dpi_scale(x: i32, y: i32) -> f32 {
     }
 }
 
+const FORMAT_CACHE_LIMIT: usize = 64;
+const WIDTH_CACHE_LIMIT: usize = 128;
+const WIDTH_CACHE_MAX_BYTES: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum HorizontalAlignment {
+    Leading,
+    Center,
+    Trailing,
+}
+
+/// Each immutable cached format is keyed by all style properties that affect
+/// it. Font family is selected by icon, locale is constant (system fallback),
+/// and size is in DIPs, so DPI does not affect the text-format object itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TextFormatKey {
+    size_bits: u32,
+    semibold: bool,
+    horizontal: HorizontalAlignment,
+    center_v: bool,
+    wrap: bool,
+    ellipsis: bool,
+    icon: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WidthCacheKey {
+    text: String,
+    size_bits: u32,
+    semibold: bool,
+}
+
+fn cache_width_insert(cache: &mut HashMap<WidthCacheKey, f32>, key: WidthCacheKey, width: f32) {
+    if cache.len() >= WIDTH_CACHE_LIMIT {
+        cache.clear();
+    }
+    cache.insert(key, width);
+}
+
 #[derive(Clone)]
 pub struct D2dContext {
     pub factory: ID2D1Factory,
     pub dwrite: IDWriteFactory,
+    formats: Arc<Mutex<HashMap<TextFormatKey, IDWriteTextFormat>>>,
+    widths: Arc<Mutex<HashMap<WidthCacheKey, f32>>>,
 }
 
 impl D2dContext {
@@ -71,7 +114,12 @@ impl D2dContext {
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
             .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?;
 
-        Ok(Self { factory, dwrite })
+        Ok(Self {
+            factory,
+            dwrite,
+            formats: Arc::new(Mutex::new(HashMap::new())),
+            widths: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 
     #[allow(dead_code)]
@@ -101,45 +149,95 @@ impl D2dContext {
             .map_err(|e| format!("CreateHwndRenderTarget failed: {e}"))
     }
 
-    pub fn text_format(
-        &self,
-        size: f32,
-        semibold: bool,
-        center_h: bool,
-        center_v: bool,
-    ) -> Result<IDWriteTextFormat, String> {
-        let weight: DWRITE_FONT_WEIGHT = if semibold {
+    // Treat format setters as construction-only. A later ellipsis/right-align
+    // draw cannot mutate a format that is already used by a normal text draw.
+    fn styled_format(&self, key: TextFormatKey) -> Result<IDWriteTextFormat, String> {
+        if let Ok(cache) = self.formats.lock() {
+            if let Some(fmt) = cache.get(&key) {
+                return Ok(fmt.clone());
+            }
+        }
+        let weight: DWRITE_FONT_WEIGHT = if key.semibold {
             DWRITE_FONT_WEIGHT_SEMI_BOLD
         } else {
             DWRITE_FONT_WEIGHT_NORMAL
         };
+        let family = if key.icon {
+            windows::core::w!("Segoe Fluent Icons")
+        } else {
+            windows::core::w!("Segoe UI Variable Text")
+        };
         let fmt = unsafe {
             self.dwrite.CreateTextFormat(
-                windows::core::w!("Segoe UI Variable Text"),
+                family,
                 None,
                 weight,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                size,
+                f32::from_bits(key.size_bits),
                 windows::core::w!(""),
             )
         }
         .map_err(|e| format!("CreateTextFormat failed: {e}"))?;
 
         unsafe {
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            let _ = fmt.SetTextAlignment(if center_h {
-                DWRITE_TEXT_ALIGNMENT_CENTER
+            fmt.SetWordWrapping(if key.wrap {
+                DWRITE_WORD_WRAPPING_WRAP
             } else {
-                DWRITE_TEXT_ALIGNMENT_LEADING
-            });
-            let _ = fmt.SetParagraphAlignment(if center_v {
+                DWRITE_WORD_WRAPPING_NO_WRAP
+            })
+            .map_err(|e| format!("SetWordWrapping failed: {e}"))?;
+            fmt.SetTextAlignment(match key.horizontal {
+                HorizontalAlignment::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
+                HorizontalAlignment::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                HorizontalAlignment::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            })
+            .map_err(|e| format!("SetTextAlignment failed: {e}"))?;
+            fmt.SetParagraphAlignment(if key.center_v {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER
             } else {
                 DWRITE_PARAGRAPH_ALIGNMENT_NEAR
-            });
+            })
+            .map_err(|e| format!("SetParagraphAlignment failed: {e}"))?;
+            if key.ellipsis {
+                let ellipsis = self.dwrite.CreateEllipsisTrimmingSign(&fmt)
+                    .map_err(|e| format!("CreateEllipsisTrimmingSign failed: {e}"))?;
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                fmt.SetTrimming(&trimming, &ellipsis)
+                    .map_err(|e| format!("SetTrimming failed: {e}"))?;
+            }
+        }
+        if let Ok(mut cache) = self.formats.lock() {
+            if cache.len() >= FORMAT_CACHE_LIMIT {
+                cache.clear();
+            }
+            cache.insert(key, fmt.clone());
         }
         Ok(fmt)
+    }
+
+    fn text_format(
+        &self,
+        size: f32,
+        semibold: bool,
+        horizontal: HorizontalAlignment,
+        center_v: bool,
+        wrap: bool,
+        ellipsis: bool,
+    ) -> Result<IDWriteTextFormat, String> {
+        self.styled_format(TextFormatKey {
+            size_bits: size.to_bits(),
+            semibold,
+            horizontal,
+            center_v,
+            wrap,
+            ellipsis,
+            icon: false,
+        })
     }
 
     pub fn text_layout(
@@ -157,47 +255,62 @@ impl D2dContext {
         }
     }
 
-    pub fn icon_format(&self, size: f32) -> Result<IDWriteTextFormat, String> {
-        let fmt = unsafe {
-            self.dwrite.CreateTextFormat(
-                windows::core::w!("Segoe Fluent Icons"),
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                size,
-                windows::core::w!(""),
-            )
-        }
-        .map_err(|e| format!("CreateTextFormat(icon) failed: {e}"))?;
-        unsafe {
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
-        Ok(fmt)
+    fn icon_format(&self, size: f32) -> Result<IDWriteTextFormat, String> {
+        self.styled_format(TextFormatKey {
+            size_bits: size.to_bits(),
+            semibold: false,
+            horizontal: HorizontalAlignment::Center,
+            center_v: true,
+            wrap: false,
+            ellipsis: false,
+            icon: true,
+        })
     }
 
     pub fn measure_width(&self, text: &str, size: f32, semibold: bool) -> f32 {
-        let Ok(fmt) = self.text_format(size, semibold, false, false) else {
+        let cacheable = text.len() <= WIDTH_CACHE_MAX_BYTES;
+        if cacheable {
+            let key = WidthCacheKey {
+                text: text.to_owned(),
+                size_bits: size.to_bits(),
+                semibold,
+            };
+            if let Ok(cache) = self.widths.lock() {
+                if let Some(&w) = cache.get(&key) {
+                    return w;
+                }
+            }
+        }
+        let Ok(fmt) = self.text_format(size, semibold, HorizontalAlignment::Leading, false, false, false) else {
             return (text.chars().count() as f32) * size * 0.55;
         };
-        unsafe {
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        }
         let Some(layout) = self.text_layout(text, &fmt, 2000.0, size * 2.0) else {
             return (text.chars().count() as f32) * size * 0.55;
         };
         let mut metrics = Default::default();
         if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
-            metrics.widthIncludingTrailingWhitespace.ceil()
+            let width = metrics.widthIncludingTrailingWhitespace.ceil();
+            if cacheable {
+                if let Ok(mut cache) = self.widths.lock() {
+                    cache_width_insert(
+                        &mut cache,
+                        WidthCacheKey {
+                            text: text.to_owned(),
+                            size_bits: size.to_bits(),
+                            semibold,
+                        },
+                        width,
+                    );
+                }
+            }
+            width
         } else {
             (text.chars().count() as f32) * size * 0.55
         }
     }
 
     pub fn measure_height(&self, text: &str, max_w: f32, size: f32, semibold: bool) -> f32 {
-        let Ok(fmt) = self.text_format(size, semibold, false, false) else {
+        let Ok(fmt) = self.text_format(size, semibold, HorizontalAlignment::Leading, false, true, false) else {
             return size * 1.4;
         };
         let Some(layout) = self.text_layout(text, &fmt, max_w, 2000.0) else {
@@ -450,23 +563,10 @@ impl<'a> Canvas<'a> {
         right: bool,
         center_v: bool,
     ) {
-        let Ok(fmt) = self.ctx.text_format(size, semibold, false, center_v) else {
+        let horizontal = if right { HorizontalAlignment::Trailing } else { HorizontalAlignment::Leading };
+        let Ok(fmt) = self.ctx.text_format(size, semibold, horizontal, center_v, false, true) else {
             return;
         };
-        unsafe {
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            if right {
-                let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-            }
-            if let Ok(ellipsis) = self.ctx.dwrite.CreateEllipsisTrimmingSign(&fmt) {
-                let trimming = DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    delimiter: 0,
-                    delimiterCount: 0,
-                };
-                let _ = fmt.SetTrimming(&trimming, &ellipsis);
-            }
-        }
         let Some(layout) = self.ctx.text_layout(text, &fmt, w, h) else {
             return;
         };
@@ -552,12 +652,16 @@ impl<'a> Canvas<'a> {
         center_v: bool,
         right: bool,
     ) {
-        let Ok(fmt) = self.ctx.text_format(size, semibold, center_h, center_v) else {
+        let horizontal = if right {
+            HorizontalAlignment::Trailing
+        } else if center_h {
+            HorizontalAlignment::Center
+        } else {
+            HorizontalAlignment::Leading
+        };
+        let Ok(fmt) = self.ctx.text_format(size, semibold, horizontal, center_v, true, false) else {
             return;
         };
-        if right {
-            unsafe { let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING); }
-        }
         let Some(layout) = self.ctx.text_layout(text, &fmt, w, h) else {
             return;
         };
@@ -578,5 +682,51 @@ impl<'a> Canvas<'a> {
         let _ = PCWSTR::null();
         let _ = DWRITE_MEASURING_MODE_NATURAL;
         None
+    }
+}
+
+
+#[cfg(test)]
+mod format_cache_tests {
+    use super::*;
+    use windows::core::Interface;
+
+    #[test]
+    fn formats_reuse_identical_keys_but_do_not_mutate_other_styles() {
+        let ctx = D2dContext::new().expect("DirectWrite factory");
+        let normal = ctx.text_format(14.0, false, HorizontalAlignment::Leading, false, true, false).unwrap();
+        let repeated = ctx.text_format(14.0, false, HorizontalAlignment::Leading, false, true, false).unwrap();
+        assert_eq!(normal.as_raw(), repeated.as_raw());
+        let ellipsized = ctx.text_format(14.0, false, HorizontalAlignment::Trailing, true, false, true).unwrap();
+        assert_ne!(normal.as_raw(), ellipsized.as_raw());
+        unsafe {
+            assert_eq!(normal.GetTextAlignment(), DWRITE_TEXT_ALIGNMENT_LEADING);
+            assert_eq!(normal.GetWordWrapping(), DWRITE_WORD_WRAPPING_WRAP);
+            assert_eq!(ellipsized.GetTextAlignment(), DWRITE_TEXT_ALIGNMENT_TRAILING);
+            assert_eq!(ellipsized.GetWordWrapping(), DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+        for i in 1..=(FORMAT_CACHE_LIMIT + 9) {
+            ctx.text_format(10.0 + i as f32 * 0.1, true, HorizontalAlignment::Center, true, true, false).unwrap();
+        }
+        assert!(ctx.formats.lock().unwrap().len() <= FORMAT_CACHE_LIMIT);
+    }
+
+    #[test]
+    fn width_cache_respects_limit_and_keys() {
+        let mut cache = HashMap::new();
+        let k1 = WidthCacheKey { text: "CPU".into(), size_bits: 12.0f32.to_bits(), semibold: true };
+        let k2 = WidthCacheKey { text: "CPU".into(), size_bits: 12.0f32.to_bits(), semibold: false };
+        cache_width_insert(&mut cache, k1.clone(), 28.0);
+        cache_width_insert(&mut cache, k2.clone(), 25.0);
+        assert_eq!(cache.get(&k1), Some(&28.0));
+        assert_eq!(cache.get(&k2), Some(&25.0));
+        for i in 0..=(WIDTH_CACHE_LIMIT + 5) {
+            cache_width_insert(
+                &mut cache,
+                WidthCacheKey { text: format!("L{i}"), size_bits: 11.0f32.to_bits(), semibold: false },
+                i as f32,
+            );
+        }
+        assert!(cache.len() <= WIDTH_CACHE_LIMIT);
     }
 }

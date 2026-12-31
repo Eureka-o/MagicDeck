@@ -4,6 +4,12 @@ use crate::native::win32;
 use serde::Serialize;
 use std::sync::OnceLock;
 
+mod offsets;
+mod pstates;
+mod store;
+
+use offsets::{Driver, Journal};
+
 pub const CORE_MIN_MHZ: i32 = 0;
 pub const CORE_MAX_MHZ: i32 = 200;
 pub const MEM_MIN_MHZ: i32 = 0;
@@ -28,6 +34,7 @@ pub struct GpuOcState {
     pub core_offset_mhz: i32,
     pub mem_offset_mhz: i32,
     pub apply_on_boot: bool,
+    pub apply_on_game_mode: bool,
     pub max_tgp_w: u32,
     pub max_temp_c: u32,
     pub cpu_wattage_w: u32,
@@ -51,22 +58,24 @@ pub fn is_nvapi_supported() -> bool {
                 .unwrap_or(false)
             };
         }
-        probe_nvapi_gpu_handle()
+        let ok = probe_nvapi_gpu_handle();
+        unload_nvapi();
+        ok
     })
+}
+
+pub fn is_apply_on_game_mode() -> bool {
+    registry::read_hkcu_flag(H_SUPER_KEY, "GpuOc.ApplyOnGameMode").unwrap_or(false)
 }
 
 pub fn read_state() -> GpuOcState {
     let nvapi_supported = is_nvapi_supported();
     let power_limits_supported =
         crate::features::gpu_mux::is_supported() && crate::features::cooling::is_supported();
-    let core_offset_mhz = registry::read_hkcu_dword(H_SUPER_KEY, "GpuOc.CoreMhz")
-        .map(|v| (v as i32).clamp(CORE_MIN_MHZ, CORE_MAX_MHZ))
-        .unwrap_or(0);
-    let mem_offset_mhz = registry::read_hkcu_dword(H_SUPER_KEY, "GpuOc.MemMhz")
-        .map(|v| (v as i32).clamp(MEM_MIN_MHZ, MEM_MAX_MHZ))
-        .unwrap_or(0);
-    let apply_on_boot =
-        registry::read_hkcu_flag(H_SUPER_KEY, "GpuOc.ApplyOnBoot").unwrap_or(false);
+    // Preferences only. A malformed pair must never turn into a maximum OC.
+    let (core_offset_mhz, mem_offset_mhz) = store::configured_mhz().unwrap_or((0, 0));
+    let apply_on_boot = registry::read_hkcu_flag(H_SUPER_KEY, "GpuOc.ApplyOnBoot").unwrap_or(false);
+    let apply_on_game_mode = is_apply_on_game_mode();
     let max_tgp_w = registry::read_hkcu_dword(H_SUPER_KEY, "GpuOc.MaxTgpW")
         .map(|v| v.clamp(TGP_MIN_W, TGP_MAX_W))
         .unwrap_or(100);
@@ -87,6 +96,7 @@ pub fn read_state() -> GpuOcState {
         core_offset_mhz,
         mem_offset_mhz,
         apply_on_boot,
+        apply_on_game_mode,
         max_tgp_w,
         max_temp_c,
         cpu_wattage_w,
@@ -97,27 +107,122 @@ pub fn read_state() -> GpuOcState {
 
 pub fn set_apply_on_boot(enable: bool) {
     let _ = registry::write_hkcu_flag(H_SUPER_KEY, "GpuOc.ApplyOnBoot", Some(enable));
+    if enable {
+        let _ = registry::write_hkcu_flag(H_SUPER_KEY, "GpuOc.ApplyOnGameMode", Some(false));
+    }
 }
 
-pub fn apply_clocks(core_mhz: i32, mem_mhz: i32) -> Result<(), String> {
-    if !crate::features::gpu_mux::read_status().is_dgpu_active() {
-        return Err("Discrete NVIDIA GPU is currently turned off.".into());
+pub fn set_apply_on_game_mode(enable: bool) {
+    let _ = registry::write_hkcu_flag(H_SUPER_KEY, "GpuOc.ApplyOnGameMode", Some(enable));
+    if enable {
+        let _ = registry::write_hkcu_flag(H_SUPER_KEY, "GpuOc.ApplyOnBoot", Some(false));
     }
-    let core = core_mhz.clamp(CORE_MIN_MHZ, CORE_MAX_MHZ);
-    let mem = mem_mhz.clamp(MEM_MIN_MHZ, MEM_MAX_MHZ);
-    // Always write both domains to NVAPI so re-applying after driver reset or wake takes effect.
-    nvapi_set_pstate20_delta(0, core * 1000)?;
-    let _ = registry::write_hkcu_dword(H_SUPER_KEY, "GpuOc.CoreMhz", Some(core as u32));
-    nvapi_set_pstate20_delta(4, mem * 1000)?;
-    let _ = registry::write_hkcu_dword(H_SUPER_KEY, "GpuOc.MemMhz", Some(mem as u32));
+}
+
+fn valid_mhz(pair: (i32, i32)) -> bool {
+    (CORE_MIN_MHZ..=CORE_MAX_MHZ).contains(&pair.0) && (MEM_MIN_MHZ..=MEM_MAX_MHZ).contains(&pair.1)
+}
+
+/// Saves clamped preferences without waking or mutating GPU hardware clocks.
+pub fn save_clock_offsets(core_mhz: i32, mem_mhz: i32) -> (i32, i32) {
+    let pair = (
+        core_mhz.clamp(CORE_MIN_MHZ, CORE_MAX_MHZ),
+        mem_mhz.clamp(MEM_MIN_MHZ, MEM_MAX_MHZ),
+    );
+    if let Err(e) = store::Guard::acquire().and_then(|_guard| store::save_mhz(pair)) {
+        crate::maintenance::logger::warn(&e);
+        return store::configured_mhz().unwrap_or((0, 0));
+    }
+    pair
+}
+
+/// Exact signed P0 deltas and the adapter identification used by the driver journal.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, serde::Deserialize)]
+pub(crate) struct LiveOffsets {
+    pub adapter: [u32; 4],
+    pub khz: (i32, i32),
+}
+
+pub(crate) fn read_live_offsets_khz() -> Result<LiveOffsets, String> {
+    let _guard = store::Guard::acquire()?;
+    pstates::with_driver(|driver| {
+        Ok(LiveOffsets {
+            adapter: driver.identity()?,
+            khz: offsets::live(driver)?,
+        })
+    })
+}
+
+pub(crate) fn configured_offsets_khz() -> Result<(i32, i32), String> {
+    let _guard = store::Guard::acquire()?;
+    let pair = store::configured_mhz().ok_or("Saved GPU offsets unavailable")?;
+    Ok((pair.0 * 1000, pair.1 * 1000))
+}
+
+/// Compare identity and both offsets while holding the same physical handle.
+pub(crate) fn apply_verified_offsets_khz(
+    expected: LiveOffsets,
+    target: LiveOffsets,
+) -> Result<(), String> {
+    let mut guard = store::Guard::acquire()?;
+    pstates::with_driver(|driver| {
+        if driver.identity()? != expected.adapter || expected.adapter != target.adapter {
+            return Err("The game profile belongs to another NVIDIA adapter".into());
+        }
+        offsets::apply(driver, &mut guard, Some(expected.khz), target.khz)
+    })
+}
+
+/// Repair an interrupted two-domain write before consulting the game session journal.
+/// With no pending record this does not load NVAPI or wake the dGPU.
+pub(crate) fn recover_pending_offsets() -> Result<(), String> {
+    let mut guard = store::Guard::acquire()?;
+    if let Some(pending) = guard.load()? {
+        pstates::with_driver(|driver| offsets::restore(driver, &mut guard, pending))?;
+    }
+    Ok(())
+}
+
+fn apply_requested_mhz(pair: (i32, i32), persist: bool) -> Result<(), String> {
+    if !valid_mhz(pair) {
+        return Err("GPU clock request outside supported MHz range".into());
+    }
+    let mut guard = store::Guard::acquire()?;
+    let target = (pair.0 * 1000, pair.1 * 1000);
+    pstates::with_driver(|driver| {
+        if let Some(pending) = guard.load()? {
+            offsets::restore(driver, &mut guard, pending)?;
+        }
+        offsets::apply(driver, &mut guard, None, target)
+    })?;
+    if persist {
+        store::save_mhz(pair)
+            .map_err(|e| format!("GPU offsets applied, preferences not saved: {e}"))?;
+    }
     crate::maintenance::logger::info(&format!(
-        "Applied GPU OC clocks: core=+{core} MHz, mem=+{mem} MHz"
+        "Applied GPU offsets {pair:?} MHz (saved={persist})"
     ));
     Ok(())
 }
 
+/// Explicit temporary request only. Session release requires a checked baseline.
+pub fn apply_clocks_ephemeral(core_mhz: i32, mem_mhz: i32) -> Result<(), String> {
+    if (core_mhz, mem_mhz) == (0, 0) {
+        return Err("Temporary GPU reset requires verified applied and previous offsets".into());
+    }
+    apply_requested_mhz((core_mhz, mem_mhz), false)
+}
+
+pub fn apply_clocks(core_mhz: i32, mem_mhz: i32) -> Result<(), String> {
+    apply_requested_mhz((core_mhz, mem_mhz), true)
+}
+
 /// Applies BIOS GPU/CPU power & thermal limits (`03 17 FF <tgp-60> <temp> <cpu_w>`).
-pub fn apply_power_limits(max_tgp_w: u32, max_temp_c: u32, cpu_wattage_w: u32) -> Result<(), String> {
+pub fn apply_power_limits(
+    max_tgp_w: u32,
+    max_temp_c: u32,
+    cpu_wattage_w: u32,
+) -> Result<(), String> {
     let tgp = max_tgp_w.clamp(TGP_MIN_W, TGP_MAX_W);
     let temp = max_temp_c.clamp(TEMP_MIN_C, TEMP_MAX_C);
     let cpu_w = cpu_wattage_w.clamp(CPU_MIN_W, CPU_MAX_W);
@@ -135,8 +240,11 @@ pub fn apply_power_limits(max_tgp_w: u32, max_temp_c: u32, cpu_wattage_w: u32) -
     Ok(())
 }
 
+#[repr(C, align(4))]
+struct DrsSetting([u8; 0x3020]);
+
 /// Builds `NVDRS_SETTING_V1` (`0x3020` bytes, version `0x00013020`) for a DWORD setting.
-pub(crate) fn build_drs_setting_buf(setting_id: u32, value: u32) -> Vec<u8> {
+fn build_drs_setting_buf(setting_id: u32, value: u32) -> DrsSetting {
     // NVDRS_SETTING_V1 (version = (1 << 16) | 0x3020 = 0x00013020, sizeof = 0x3020 = 12320):
     //   0x0000: version (u32)
     //   0x0004: settingName (2048 * u16 = 4096 bytes)
@@ -147,23 +255,12 @@ pub(crate) fn build_drs_setting_buf(setting_id: u32, value: u32) -> Vec<u8> {
     //   0x1014: isPredefinedValid (u32)
     //   0x1018: predefinedValue union (u32 / NVDRS_BINARY_SETTING = 4100 bytes = 0x1004)
     //   0x201C: currentValue union (u32 / NVDRS_BINARY_SETTING = 4100 bytes = 0x1004)
-    let mut setting = vec![0u8; 0x3020];
+    let mut setting = [0u8; 0x3020];
     setting[0x0000..0x0004].copy_from_slice(&0x0001_3020u32.to_le_bytes());
     setting[0x1004..0x1008].copy_from_slice(&setting_id.to_le_bytes());
     setting[0x1008..0x100C].copy_from_slice(&0u32.to_le_bytes()); // DWORD
     setting[0x201C..0x2020].copy_from_slice(&value.to_le_bytes());
-    setting
-}
-
-/// Builds `NV_GPU_PERF_PSTATES20_INFO_V2` (`0x1CF8` bytes, version `0x00031CF8`).
-pub(crate) fn build_pstate20_buf(domain_id: u32, delta_khz: i32) -> Vec<u8> {
-    let mut buf = vec![0u8; 0x1CF8];
-    buf[0..4].copy_from_slice(&0x0003_1CF8u32.to_le_bytes()); // version
-    buf[8..12].copy_from_slice(&1u32.to_le_bytes()); // numPstates = 1
-    buf[12..16].copy_from_slice(&1u32.to_le_bytes()); // numClocks = 1
-    buf[28..32].copy_from_slice(&domain_id.to_le_bytes()); // domainId (0 = Core, 4 = Memory)
-    buf[40..44].copy_from_slice(&delta_khz.to_le_bytes()); // freqDelta_kHz.value
-    buf
+    DrsSetting(setting)
 }
 
 pub fn clamp_fps_limit(fps: u32) -> u32 {
@@ -213,111 +310,207 @@ pub fn set_nv_power_mode_ephemeral(mode: &str) -> Result<(), String> {
     nvapi_drs_set_u32(DRS_PREFERRED_PSTATE_ID, drs_val)
 }
 
-/// Sets a DWORD setting on the NVIDIA DRS Base Profile via `nvapi64.dll`.
-fn nvapi_drs_set_u32(setting_id: u32, value: u32) -> Result<(), String> {
-    type DrsCreateSessionFn = unsafe extern "C" fn(*mut *mut core::ffi::c_void) -> i32;
-    type DrsSessionFn = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
-    type DrsGetBaseProfileFn =
-        unsafe extern "C" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> i32;
-    type DrsSetSettingFn =
-        unsafe extern "C" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, *const u8) -> i32;
+type DrsHandle = *mut core::ffi::c_void;
+type DrsSessionFn = unsafe extern "C" fn(DrsHandle) -> i32;
+const DRS_GLOBAL_PROFILE: u32 = 0x617B_FF9F; // NvAPI_DRS_GetCurrentGlobalProfile
+
+fn with_drs_profile<T>(
+    profile_api: u32,
+    op: impl FnOnce(QueryInterfaceFn, DrsHandle, DrsHandle) -> Result<T, String>,
+) -> Result<T, String> {
+    type Create = unsafe extern "C" fn(*mut DrsHandle) -> i32;
+    type Profile = unsafe extern "C" fn(DrsHandle, *mut DrsHandle) -> i32;
 
     let out = with_nvapi_session(|session| {
+        if !ensure_session_initialized(session) {
+            return Some(Err("NVAPI initialization failed".into()));
+        }
         let qi = session.qi;
         unsafe {
-            let init_ptr = qi(0x0150_E828);
             let create_ptr = qi(0x0694_D52E); // NvAPI_DRS_CreateSession
             let load_ptr = qi(0x375D_BD6B); // NvAPI_DRS_LoadSettings
-            let base_ptr = qi(0xDA84_66A0); // NvAPI_DRS_GetBaseProfile
-            let set_ptr = qi(0x577D_D202); // NvAPI_DRS_SetSetting
-            let save_ptr = qi(0xFCBC_7E14); // NvAPI_DRS_SaveSettings
+            let profile_ptr = qi(profile_api);
             let destroy_ptr = qi(0xDAD9_CFF8); // NvAPI_DRS_DestroySession
-            if init_ptr.is_null()
-                || create_ptr.is_null()
+            if create_ptr.is_null()
                 || load_ptr.is_null()
-                || base_ptr.is_null()
-                || set_ptr.is_null()
-                || save_ptr.is_null()
+                || profile_ptr.is_null()
                 || destroy_ptr.is_null()
             {
                 return Some(Err("NVAPI DRS functions not available".into()));
             }
-            let init: NvApiInitFn = std::mem::transmute(init_ptr);
-            let _ = init();
-
-            let create: DrsCreateSessionFn = std::mem::transmute(create_ptr);
+            let create: Create = std::mem::transmute(create_ptr);
             let load: DrsSessionFn = std::mem::transmute(load_ptr);
-            let get_base: DrsGetBaseProfileFn = std::mem::transmute(base_ptr);
-            let set_setting: DrsSetSettingFn = std::mem::transmute(set_ptr);
-            let save: DrsSessionFn = std::mem::transmute(save_ptr);
+            let get_profile: Profile = std::mem::transmute(profile_ptr);
             let destroy: DrsSessionFn = std::mem::transmute(destroy_ptr);
 
-            let mut session_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
-            let rc = create(&mut session_ptr);
-            if rc != 0 || session_ptr.is_null() {
+            let mut handle = core::ptr::null_mut();
+            let rc = create(&mut handle);
+            if rc != 0 || handle.is_null() {
                 return Some(Err(format!("NvAPI_DRS_CreateSession failed ({rc})")));
             }
 
-            let res = (|| -> Result<(), String> {
-                let rc = load(session_ptr);
+            let result = (|| {
+                let rc = load(handle);
                 if rc != 0 {
                     return Err(format!("NvAPI_DRS_LoadSettings failed ({rc})"));
                 }
-                let mut profile: *mut core::ffi::c_void = core::ptr::null_mut();
-                let rc = get_base(session_ptr, &mut profile);
+                let mut profile = core::ptr::null_mut();
+                let rc = get_profile(handle, &mut profile);
                 if rc != 0 || profile.is_null() {
-                    return Err(format!("NvAPI_DRS_GetBaseProfile failed ({rc})"));
+                    return Err(format!("NVAPI DRS profile lookup failed ({rc})"));
                 }
-
-                let setting = build_drs_setting_buf(setting_id, value);
-                let rc = set_setting(session_ptr, profile, setting.as_ptr());
-                if rc != 0 {
-                    return Err(format!("NvAPI_DRS_SetSetting failed ({rc})"));
-                }
-                let rc = save(session_ptr);
-                if rc != 0 {
-                    return Err(format!("NvAPI_DRS_SaveSettings failed ({rc})"));
-                }
-                Ok(())
+                op(qi, handle, profile)
             })();
-
-            let _ = destroy(session_ptr);
-            Some(res)
+            let _ = destroy(handle);
+            Some(result)
         }
     });
+    unload_nvapi();
     out.unwrap_or_else(|| Err("nvapi64.dll not available".to_string()))
+}
+
+fn write_drs_dword(
+    qi: QueryInterfaceFn,
+    handle: DrsHandle,
+    profile: DrsHandle,
+    id: u32,
+    value: u32,
+) -> Result<(), String> {
+    type Set = unsafe extern "C" fn(DrsHandle, DrsHandle, *mut DrsSetting) -> i32;
+    unsafe {
+        let set_ptr = qi(0x577D_D202); // NvAPI_DRS_SetSetting
+        let save_ptr = qi(0xFCBC_7E14); // NvAPI_DRS_SaveSettings
+        if set_ptr.is_null() || save_ptr.is_null() {
+            return Err("NVAPI DRS write unavailable".into());
+        }
+        let set: Set = std::mem::transmute(set_ptr);
+        let save: DrsSessionFn = std::mem::transmute(save_ptr);
+        let rc = set(handle, profile, &mut build_drs_setting_buf(id, value));
+        if rc != 0 {
+            return Err(format!("NvAPI_DRS_SetSetting failed ({rc})"));
+        }
+        let rc = save(handle);
+        if rc != 0 {
+            return Err(format!("NvAPI_DRS_SaveSettings failed ({rc})"));
+        }
+    }
+    Ok(())
+}
+
+// Share the global profile so manual writes and Game Mode read/write the same DRS profile.
+fn nvapi_drs_set_u32(setting_id: u32, value: u32) -> Result<(), String> {
+    let _guard = store::Guard::acquire()?;
+    with_drs_profile(DRS_GLOBAL_PROFILE, |qi, handle, profile| {
+        write_drs_dword(qi, handle, profile, setting_id, value)
+    })
+}
+
+// NvApiDriverSettings.h EValues_PREFERRED_PSTATE. NUM_VALUES is not a mode.
+fn checked_power_mode(value: u32) -> Result<u32, String> {
+    match value {
+        0..=5 => Ok(value),
+        _ => Err(format!("Unsupported NVIDIA power mode {value}")),
+    }
+}
+
+fn decode_power_mode(setting: &DrsSetting) -> Result<u32, String> {
+    let word = |i: usize| u32::from_le_bytes(setting.0[i..i + 4].try_into().unwrap());
+    if word(0) != 0x0001_3020 || word(0x1004) != DRS_PREFERRED_PSTATE_ID || word(0x1008) != 0 {
+        return Err("Invalid NVIDIA power mode setting or type".into());
+    }
+    checked_power_mode(word(0x201C)) // u32CurrentValue, never u32PredefinedValue
+}
+
+fn get_power_mode(
+    qi: QueryInterfaceFn,
+    handle: DrsHandle,
+    profile: DrsHandle,
+) -> Result<u32, String> {
+    type Get = unsafe extern "C" fn(DrsHandle, DrsHandle, u32, *mut DrsSetting) -> i32;
+    // Invalid output sentinels prevent a short response from looking like Adaptive (0).
+    let mut setting = build_drs_setting_buf(0, u32::MAX);
+    let rc = unsafe {
+        let ptr = qi(0x73BF_8338); // NvAPI_DRS_GetSetting
+        if ptr.is_null() {
+            return Err("NvAPI_DRS_GetSetting unavailable".into());
+        }
+        let get: Get = std::mem::transmute(ptr);
+        get(handle, profile, DRS_PREFERRED_PSTATE_ID, &mut setting)
+    };
+    if rc != 0 {
+        return Err(format!("NvAPI_DRS_GetSetting failed ({rc})"));
+    }
+    decode_power_mode(&setting)
+}
+
+fn power_mode_guard() -> Result<store::Guard, String> {
+    let guard = store::Guard::acquire()?;
+    if !crate::features::gpu_mux::read_status().is_dgpu_active() {
+        return Err("Discrete NVIDIA GPU is currently turned off.".into());
+    }
+    Ok(guard)
+}
+
+/// Raw current global DWORD. Unsupported or unreadable settings cannot be taken over.
+pub(crate) fn read_live_power_mode() -> Result<u32, String> {
+    let _guard = power_mode_guard()?;
+    with_drs_profile(DRS_GLOBAL_PROFILE, get_power_mode)
+}
+
+/// Preserve the exact mode without changing MagicDeck's saved two-choice preference.
+pub(crate) fn set_live_power_mode(expected: u32, value: u32) -> Result<(), String> {
+    checked_power_mode(value)?;
+    let _guard = power_mode_guard()?;
+    with_drs_profile(DRS_GLOBAL_PROFILE, |qi, handle, profile| {
+        let current = get_power_mode(qi, handle, profile)?;
+        if current != expected {
+            return Err("NVIDIA power mode changed before write".into());
+        }
+        if current == value {
+            return Ok(());
+        }
+        write_drs_dword(qi, handle, profile, DRS_PREFERRED_PSTATE_ID, value)
+    })?;
+    // Reopen and reload: the session used for SetSetting can still hold staged data.
+    if with_drs_profile(DRS_GLOBAL_PROFILE, get_power_mode)? != value {
+        return Err("NVIDIA power mode write verification failed".into());
+    }
+    Ok(())
 }
 
 pub fn apply_startup() {
     if !win32::is_elevated() {
         return;
     }
+    if let Err(e) = recover_pending_offsets() {
+        crate::maintenance::logger::warn(&format!("GPU recovery: {e}"));
+        return;
+    }
     let st = read_state();
     if st.apply_on_boot
+        && !st.apply_on_game_mode
         && st.nvapi_supported
         && (st.core_offset_mhz > 0 || st.mem_offset_mhz > 0)
         && crate::features::gpu_mux::read_status().is_dgpu_active()
     {
-        let _ = apply_clocks(st.core_offset_mhz, st.mem_offset_mhz);
+        if let Err(e) = apply_clocks(st.core_offset_mhz, st.mem_offset_mhz) {
+            crate::maintenance::logger::warn(&format!("GPU startup: {e}"));
+        }
     }
 }
 
 type QueryInterfaceFn = unsafe extern "C" fn(u32) -> *const core::ffi::c_void;
 type NvApiInitFn = unsafe extern "C" fn() -> i32;
 type NvApiEnumGpusFn = unsafe extern "C" fn(*mut *mut core::ffi::c_void, *mut u32) -> i32;
-type NvApiSetPstates20Fn = unsafe extern "C" fn(*mut core::ffi::c_void, *const u8) -> i32;
 
 struct NvApiSession {
-    // `_lib` MUST outlive all resolved NVAPI function pointers and GPU handle in this struct.
+    // All resolved pointers are used only while the session mutex pins this module.
     _lib: win32::LibGuard,
     qi: QueryInterfaceFn,
     initialized: bool,
-    gpu_handle: Option<usize>,
-    set_pstate20: Option<NvApiSetPstates20Fn>,
 }
 
-// SAFETY: `HMODULE` and NVAPI function pointers/GPU handle are protected by `NVAPI_SESSION`'s mutex
-// and remain valid until `_lib` is dropped (after clearing all cached pointers).
+// SAFETY: the module and query function are protected by NVAPI_SESSION's mutex.
 unsafe impl Send for NvApiSession {}
 
 static NVAPI_SESSION: std::sync::Mutex<Option<NvApiSession>> = std::sync::Mutex::new(None);
@@ -328,14 +521,13 @@ fn with_nvapi_session<R>(f: impl FnOnce(&mut NvApiSession) -> Option<R>) -> Opti
         use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
         let hmod = unsafe { LoadLibraryW(windows::core::w!("nvapi64.dll")) }.ok()?;
         let lib = win32::LibGuard(hmod);
-        let proc = unsafe { GetProcAddress(lib.as_raw(), windows::core::s!("nvapi_QueryInterface")) }?;
+        let proc =
+            unsafe { GetProcAddress(lib.as_raw(), windows::core::s!("nvapi_QueryInterface")) }?;
         let qi: QueryInterfaceFn = unsafe { std::mem::transmute(proc) };
         *guard = Some(NvApiSession {
             _lib: lib,
             qi,
             initialized: false,
-            gpu_handle: None,
-            set_pstate20: None,
         });
     }
     f(guard.as_mut()?)
@@ -354,12 +546,9 @@ fn ensure_session_initialized(session: &mut NvApiSession) -> bool {
     session.initialized
 }
 
-fn session_gpu_handle(session: &mut NvApiSession) -> Option<*mut core::ffi::c_void> {
+fn session_gpu_handle(session: &mut NvApiSession) -> Option<(*mut core::ffi::c_void, u32)> {
     if !ensure_session_initialized(session) {
         return None;
-    }
-    if let Some(addr) = session.gpu_handle {
-        return Some(addr as *mut core::ffi::c_void);
     }
     unsafe {
         let enum_ptr = (session.qi)(0xE5AC_921F); // NvAPI_EnumPhysicalGPUs
@@ -369,53 +558,36 @@ fn session_gpu_handle(session: &mut NvApiSession) -> Option<*mut core::ffi::c_vo
         let enum_gpus: NvApiEnumGpusFn = std::mem::transmute(enum_ptr);
         let mut handles = [core::ptr::null_mut(); 64];
         let mut count = 0u32;
-        if enum_gpus(handles.as_mut_ptr(), &mut count) != 0 || count == 0 {
+        if enum_gpus(handles.as_mut_ptr(), &mut count) != 0
+            || !(1..=64).contains(&count)
+            || handles[0].is_null()
+        {
             return None;
         }
-        session.gpu_handle = Some(handles[0] as usize);
-        Some(handles[0])
+        Some((handles[0], count))
     }
 }
 
 /// Releases the cached `nvapi64.dll` module handle and clears all derived function pointers.
 pub fn unload_nvapi() {
     if let Ok(mut guard) = NVAPI_SESSION.lock() {
-        *guard = None;
+        if let Some(mut session) = guard.take() {
+            if session.initialized {
+                type NvApiUnloadFn = unsafe extern "C" fn() -> i32;
+                let unload_ptr = unsafe { (session.qi)(0xD22B_DD7E) }; // NvAPI_Unload
+                if !unload_ptr.is_null() {
+                    let unload: NvApiUnloadFn = unsafe { std::mem::transmute(unload_ptr) };
+                    let _ = unsafe { unload() };
+                }
+                session.initialized = false;
+            }
+            drop(session);
+        }
     }
 }
 
 fn probe_nvapi_gpu_handle() -> bool {
     with_nvapi_session(|session| session_gpu_handle(session).map(|_| ())).is_some()
-}
-
-/// Calls `NvAPI_GPU_SetPstates20` (`0x0F4DAE6B`) with `NV_GPU_PERF_PSTATES20_INFO_V2` (`0x00031CF8`).
-/// `domain_id`: `0` = Graphics/Core, `4` = Memory/VRAM.
-fn nvapi_set_pstate20_delta(domain_id: u32, delta_khz: i32) -> Result<(), String> {
-    let buf = build_pstate20_buf(domain_id, delta_khz);
-    let out = with_nvapi_session(|session| {
-        let gpu = match session_gpu_handle(session) {
-            Some(g) => g,
-            None => return Some(Err("No active NVIDIA GPU found".to_string())),
-        };
-        if session.set_pstate20.is_none() {
-            let p = unsafe { (session.qi)(0x0F4D_AE6B) }; // NvAPI_GPU_SetPstates20
-            if p.is_null() {
-                return Some(Err("NvAPI_GPU_SetPstates20 not exported".into()));
-            }
-            session.set_pstate20 = Some(unsafe { std::mem::transmute::<_, NvApiSetPstates20Fn>(p) });
-        }
-        let set_fn = session.set_pstate20?;
-        let rc = unsafe { set_fn(gpu, buf.as_ptr()) };
-        if rc != 0 {
-            session.gpu_handle = None;
-            crate::maintenance::logger::warn(&format!(
-                "NvAPI_GPU_SetPstates20(domain={domain_id}, delta_khz={delta_khz}) failed (code {rc})"
-            ));
-            return Some(Err(format!("NvAPI_GPU_SetPstates20 failed (code {rc})")));
-        }
-        Some(Ok(()))
-    });
-    out.unwrap_or_else(|| Err("nvapi64.dll not available".to_string()))
 }
 
 #[cfg(test)]
@@ -435,25 +607,94 @@ mod tests {
 
     #[test]
     fn nvdrs_setting_v1_abi_matches_nvapi_header() {
-        let buf = build_drs_setting_buf(DRS_FRL_FPS_ID, 144);
+        let buf = build_drs_setting_buf(DRS_FRL_FPS_ID, 144).0;
         assert_eq!(buf.len(), 0x3020);
-        assert_eq!(u32::from_le_bytes(buf[0x0000..0x0004].try_into().unwrap()), 0x0001_3020);
-        assert_eq!(u32::from_le_bytes(buf[0x1004..0x1008].try_into().unwrap()), DRS_FRL_FPS_ID);
-        assert_eq!(u32::from_le_bytes(buf[0x1008..0x100C].try_into().unwrap()), 0); // NVDRS_DWORD_TYPE
-        assert_eq!(u32::from_le_bytes(buf[0x201C..0x2020].try_into().unwrap()), 144);
+        assert_eq!(
+            u32::from_le_bytes(buf[0x0000..0x0004].try_into().unwrap()),
+            0x0001_3020
+        );
+        assert_eq!(
+            u32::from_le_bytes(buf[0x1004..0x1008].try_into().unwrap()),
+            DRS_FRL_FPS_ID
+        );
+        assert_eq!(
+            u32::from_le_bytes(buf[0x1008..0x100C].try_into().unwrap()),
+            0
+        ); // NVDRS_DWORD_TYPE
+        assert_eq!(
+            u32::from_le_bytes(buf[0x201C..0x2020].try_into().unwrap()),
+            144
+        );
         // Old broken offset 0x101C must stay zeroed
-        assert_eq!(u32::from_le_bytes(buf[0x101C..0x1020].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(buf[0x101C..0x1020].try_into().unwrap()),
+            0
+        );
     }
 
     #[test]
-    fn pstate20_v2_abi_matches_hnsdk() {
-        let buf = build_pstate20_buf(4, 250_000);
-        assert_eq!(buf.len(), 0x1CF8);
-        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 0x0003_1CF8);
-        assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()), 1);
-        assert_eq!(u32::from_le_bytes(buf[12..16].try_into().unwrap()), 1);
-        assert_eq!(u32::from_le_bytes(buf[28..32].try_into().unwrap()), 4);
-        assert_eq!(i32::from_le_bytes(buf[40..44].try_into().unwrap()), 250_000);
+    fn drs_reads_current_global_dword_and_retains_all_known_modes() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static RAW: AtomicU32 = AtomicU32::new(5);
+
+        unsafe extern "C" fn get(
+            _: DrsHandle,
+            _: DrsHandle,
+            id: u32,
+            setting: *mut DrsSetting,
+        ) -> i32 {
+            if id != 0x1057_EB71 || unsafe { (*setting).0[2] } != 1 {
+                return -1;
+            }
+            let mut result = build_drs_setting_buf(id, RAW.load(Ordering::SeqCst));
+            result.0[0x1018..0x101C].copy_from_slice(&1u32.to_le_bytes());
+            unsafe { *setting = result };
+            0
+        }
+        unsafe extern "C" fn set(_: DrsHandle, _: DrsHandle, setting: *mut DrsSetting) -> i32 {
+            let Ok(value) = decode_power_mode(unsafe { &*setting }) else {
+                return -1;
+            };
+            RAW.store(value, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn save(_: DrsHandle) -> i32 {
+            0
+        }
+        unsafe extern "C" fn query(id: u32) -> *const core::ffi::c_void {
+            match id {
+                0x73BF_8338 => get as *const core::ffi::c_void,
+                0x577D_D202 => set as *const core::ffi::c_void,
+                0xFCBC_7E14 => save as *const core::ffi::c_void,
+                _ => core::ptr::null(),
+            }
+        }
+
+        let h = core::ptr::null_mut();
+        assert_eq!(get_power_mode(query, h, h).unwrap(), 5);
+        for value in 0..=5 {
+            write_drs_dword(query, h, h, DRS_PREFERRED_PSTATE_ID, value).unwrap();
+            assert_eq!(get_power_mode(query, h, h).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn drs_rejects_missing_invalid_or_unsupported_power_settings() {
+        unsafe extern "C" fn missing(_: u32) -> *const core::ffi::c_void {
+            core::ptr::null()
+        }
+        assert!(get_power_mode(missing, core::ptr::null_mut(), core::ptr::null_mut()).is_err());
+        for bad in [6, 8, u32::MAX] {
+            assert!(checked_power_mode(bad).is_err());
+            assert!(
+                decode_power_mode(&build_drs_setting_buf(DRS_PREFERRED_PSTATE_ID, bad)).is_err()
+            );
+        }
+        for index in [0, 0x1004, 0x1008] {
+            let mut setting = build_drs_setting_buf(DRS_PREFERRED_PSTATE_ID, 0);
+            setting.0[index] ^= 1;
+            assert!(decode_power_mode(&setting).is_err());
+        }
     }
 
     #[test]

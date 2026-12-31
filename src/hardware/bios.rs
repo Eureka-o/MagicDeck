@@ -7,6 +7,7 @@ pub enum BiosError {
     NotElevated,
     Refused(u8, u64),
     Transport(String),
+    ResultUnknown(String),
 }
 
 impl std::fmt::Display for BiosError {
@@ -14,7 +15,7 @@ impl std::fmt::Display for BiosError {
         match self {
             Self::NotElevated => write!(f, "Administrator rights are needed to talk to the laptop BIOS."),
             Self::Refused(code, cmd) => write!(f, "The BIOS refused command 0x{cmd:X} (code {code})."),
-            Self::Transport(msg) => write!(f, "{msg}"),
+            Self::Transport(msg) | Self::ResultUnknown(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -49,9 +50,11 @@ pub fn run_bytes(payload: &[u8]) -> Result<Vec<u8>, BiosError> {
     if !win32::is_elevated() {
         return Err(BiosError::NotElevated);
     }
+    if payload.is_empty() || payload.len() > INPUT_LENGTH {
+        return Err(BiosError::Transport("Invalid BIOS command length".into()));
+    }
     let mut input = [0u8; INPUT_LENGTH];
-    let n = payload.len().min(INPUT_LENGTH);
-    input[..n].copy_from_slice(&payload[..n]);
+    input[..payload.len()].copy_from_slice(payload);
 
     let cmd_tag = {
         let mut b = [0u8; 8];
@@ -60,11 +63,41 @@ pub fn run_bytes(payload: &[u8]) -> Result<Vec<u8>, BiosError> {
         u64::from_le_bytes(b)
     };
 
-    let reply = wmi::invoke_oem_wmi_fun(&input).map_err(BiosError::Transport)?;
+    let result = if let Some(name) = dispatch_lock(payload) {
+        wmi::invoke_oem_wmi_fun_with_lock(&input, Some(name))
+    } else {
+        wmi::invoke_oem_wmi_fun(&input)
+    };
+    decode_reply(cmd_tag, result)
+}
+
+// The worker holds these through ExecMethod, even if the calling thread has
+// timed out and released its transaction and EC guards.
+fn dispatch_lock(payload: &[u8]) -> Option<&'static str> {
+    match payload {
+        [0x03, 0x10, ..] => Some(r"Global\MagicDeck_ChargeDispatch"),
+        // A live mode read must not confirm an old value while a timed-out
+        // write in another process is still inside the BIOS provider.
+        [0x04, 0x0E | 0x0F, ..] | [0x07, 0x0D, ..] => Some(r"Global\MagicDeck_PerformanceDispatch"),
+        [0x04, 0x11, ..] | [0x02, 0x1A, ..] | [0x02, 0x02, 0x2D, ..] => {
+            Some(r"Global\MagicDeck_CoolingDispatch")
+        }
+        _ => None,
+    }
+}
+
+fn decode_reply(cmd_tag: u64, result: Result<Vec<u8>, String>) -> Result<Vec<u8>, BiosError> {
+    let reply = result.map_err(|e| {
+        if wmi::is_result_unknown(&e) {
+            BiosError::ResultUnknown(format!("BIOS command 0x{cmd_tag:X}: {e}"))
+        } else {
+            BiosError::Transport(e)
+        }
+    })?;
     if reply.is_empty() {
-        return Err(BiosError::Transport(format!(
+        return Err(BiosError::ResultUnknown(wmi::result_unknown(format!(
             "The BIOS gave no answer to command 0x{cmd_tag:X}."
-        )));
+        ))));
     }
     if reply[0] != 0 {
         return Err(BiosError::Refused(reply[0], cmd_tag));
@@ -72,6 +105,7 @@ pub fn run_bytes(payload: &[u8]) -> Result<Vec<u8>, BiosError> {
     Ok(reply)
 }
 
+/// Lossy convenience for probes. Writes must use run/run_bytes to keep unknown outcomes.
 pub fn try_run(cmd: u64) -> Option<Vec<u8>> {
     run(cmd).ok()
 }
@@ -131,5 +165,41 @@ mod tests {
         let refused = BiosError::Refused(1, 0x1A02).to_string();
         assert!(refused.contains("0x1A02") && refused.contains("code 1"));
         assert_eq!(BiosError::Transport("timeout".into()).to_string(), "timeout");
+    }
+
+    #[test]
+    fn distinguishes_refusals_and_pre_dispatch_errors_from_ambiguous_writes() {
+        for result in [Ok(vec![]), Err(wmi::result_unknown("timed out"))] {
+            let err = decode_reply(0x1104, result).unwrap_err();
+            assert!(matches!(&err, BiosError::ResultUnknown(_)));
+            assert!(wmi::is_result_unknown(&format!("fan write: {err}")));
+            assert!(err.to_string().contains("0x1104"));
+        }
+        let refused = decode_reply(0x1104, Ok(vec![1])).unwrap_err();
+        assert!(matches!(refused, BiosError::Refused(1, 0x1104)));
+        assert!(!wmi::is_result_unknown(&refused.to_string()));
+        let expired = decode_reply(0x1104, Err("expired before dispatch".into())).unwrap_err();
+        assert!(!wmi::is_result_unknown(&expired.to_string()));
+        assert_eq!(decode_reply(0x1104, Ok(vec![0, 7])).unwrap(), vec![0, 7]);
+    }
+
+    #[test]
+    fn protects_curve_and_mode_writes_without_locking_telemetry() {
+        let cooling = Some(r"Global\MagicDeck_CoolingDispatch");
+        assert_eq!(dispatch_lock(&[4, 0x11, 1, 10, 20]), cooling);
+        assert_eq!(dispatch_lock(&command(2, 0x1A, &[2, 1, 2, 2]).to_le_bytes()), cooling);
+        assert_eq!(dispatch_lock(&command(2, 2, &[0x2D, 0]).to_le_bytes()), cooling);
+        assert_eq!(dispatch_lock(&command(2, 2, &[0x0E]).to_le_bytes()), None);
+        assert_eq!(dispatch_lock(&command(2, 8, &[1]).to_le_bytes()), None);
+    }
+
+    #[test]
+    fn charge_dispatch_covers_both_off_steps_and_custom_windows_only() {
+        for bounds in [[0, 0], [0, 100], [40, 70]] {
+            let input = command(0x03, 0x10, &bounds).to_le_bytes();
+            assert_eq!(dispatch_lock(&input), Some(r"Global\MagicDeck_ChargeDispatch"));
+        }
+        assert_eq!(dispatch_lock(&command(0x03, 0x11, &[]).to_le_bytes()), None);
+        assert_eq!(dispatch_lock(&command(0x03, 0x17, &[0xFF]).to_le_bytes()), None);
     }
 }

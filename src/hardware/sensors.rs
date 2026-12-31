@@ -2,6 +2,7 @@ use crate::features::{charge_limit, keyboard_light, performance_mode};
 use crate::hardware::{bios, specs};
 use crate::native::win32;
 use serde::Serialize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,12 @@ const BATTERY_ZONE: u8 = 0x0E;
 const SENSOR_CACHE_TTL: Duration = Duration::from_millis(1200);
 
 static SENSOR_CACHE: Mutex<Option<(SensorSnapshot, Instant)>> = Mutex::new(None);
+static FULL_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
+// Keep partial telemetry independent of the full EC/control-state cache.
+static DASHBOARD_CACHE: Mutex<Option<(SensorSnapshot, Instant)>> = Mutex::new(None);
+static TOOLTIP_CACHE: Mutex<Option<(SensorSnapshot, Instant)>> = Mutex::new(None);
+static HUD_SENSOR_CACHE: Mutex<Option<(HudSensorRequest, SensorSnapshot, Instant)>> =
+    Mutex::new(None);
 static LAST_LIGHT_WRITTEN: Mutex<Option<String>> = Mutex::new(None);
 static LAST_CHARGE_WRITTEN: Mutex<Option<String>> = Mutex::new(None);
 
@@ -57,8 +64,7 @@ fn read_fan(index: u8) -> (Option<u16>, Option<u16>) {
 }
 
 fn read_temperature(zone: u8) -> Option<u8> {
-    bios::try_run(bios::command(0x02, 0x02, &[zone]))
-        .and_then(|r| bios::byte(&r, 2))
+    bios::try_run(bios::command(0x02, 0x02, &[zone])).and_then(|r| bios::byte(&r, 2))
 }
 
 pub fn decode_charger_watts(reply: &[u8]) -> Option<u16> {
@@ -101,10 +107,36 @@ pub fn resolve_dgpu_telemetry(
     let load_pct = pdh_dgpu_load
         .map(|d| d.round().clamp(0.0, 100.0) as u8)
         .or(nvml_tel.util_pct);
-    (load_pct, nvml_tel.temp_c, nvml_tel.power_w, nvml_tel.clock_mhz)
+    (
+        load_pct,
+        nvml_tel.temp_c,
+        nvml_tel.power_w,
+        nvml_tel.clock_mhz,
+    )
+}
+
+/// Explicit settings refreshes invalidate the full readback cache without
+/// disturbing HUD/dashboard samples. An older in-flight scan must not refill
+/// the full cache after an explicit refresh has invalidated it.
+pub fn invalidate_full_cache() {
+    if let Ok(mut cache) = SENSOR_CACHE.lock() {
+        FULL_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
+        *cache = None;
+    } else {
+        FULL_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+fn remember_full(snapshot: &SensorSnapshot, epoch: u64) {
+    if let Ok(mut cache) = SENSOR_CACHE.lock() {
+        if FULL_CACHE_EPOCH.load(Ordering::Acquire) == epoch {
+            *cache = Some((snapshot.clone(), Instant::now()));
+        }
+    }
 }
 
 pub fn read_all() -> SensorSnapshot {
+    let epoch = FULL_CACHE_EPOCH.load(Ordering::Acquire);
     if let Ok(g) = SENSOR_CACHE.lock() {
         if let Some((ref snap, at)) = *g {
             if at.elapsed() < SENSOR_CACHE_TTL {
@@ -130,8 +162,10 @@ pub fn read_all() -> SensorSnapshot {
     let pdh_dgpu_load = if dgpu_inactive {
         crate::hardware::gpu_load::release_gpu_pdh();
         None
-    } else {
+    } else if gpu_tel.util_pct.is_none() {
         crate::hardware::gpu_load::sample_gpu_load_pct()
+    } else {
+        None
     };
     let (gpu_load_pct, gpu_temp_c, gpu_power_w, gpu_clock_mhz) =
         resolve_dgpu_telemetry(dgpu_state, pdh_dgpu_load, &gpu_tel);
@@ -158,9 +192,7 @@ pub fn read_all() -> SensorSnapshot {
             mem_total_gb,
             ..Default::default()
         };
-        if let Ok(mut g) = SENSOR_CACHE.lock() {
-            *g = Some((snap.clone(), Instant::now()));
-        }
+        remember_full(&snap, epoch);
         return snap;
     }
 
@@ -222,7 +254,11 @@ pub fn read_all() -> SensorSnapshot {
         cpu_load_pct,
         battery_temp_c: read_temperature(BATTERY_ZONE).filter(|&t| t > 0 && t < 125),
         gpu_temp_c,
-        gpu_mem_temp_c: if dgpu_inactive { None } else { gpu_tel.mem_temp_c },
+        gpu_mem_temp_c: if dgpu_inactive {
+            None
+        } else {
+            gpu_tel.mem_temp_c
+        },
         gpu_load_pct,
         gpu_power_w,
         gpu_clock_mhz,
@@ -239,8 +275,279 @@ pub fn read_all() -> SensorSnapshot {
         performance_mode: perf,
         charger_watts: read_charger_watts(),
     };
-    if let Ok(mut g) = SENSOR_CACHE.lock() {
-        *g = Some((snap.clone(), Instant::now()));
+    remember_full(&snap, epoch);
+    snap
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HudSensorRequest {
+    pub cpu_load: bool,
+    pub cpu_ec_temp: bool,
+    pub gpu: bool,
+    pub gpu_load: bool,
+    pub gpu_temp: bool,
+    pub ram: bool,
+}
+
+impl HudSensorRequest {
+    pub(crate) fn is_empty(self) -> bool {
+        self == Self::default()
+    }
+}
+
+/// Read the requested telemetry groups without any control-state reads/syncs.
+/// NVIDIA telemetry is presently a grouped NVML read, but the PDH and
+/// temperature-fallback APIs are only invoked for the selected GPU metrics.
+fn sample_subset(
+    request: HudSensorRequest,
+    read_fans: bool,
+    read_power_extras: bool,
+) -> SensorSnapshot {
+    let mut snap = SensorSnapshot::default();
+    if read_fans || read_power_extras || request.cpu_ec_temp {
+        snap.elevated = win32::is_elevated();
+    }
+    if request.cpu_load {
+        snap.cpu_load_pct = win32::read_cpu_load_percent();
+    }
+    if request.cpu_ec_temp && snap.elevated {
+        snap.cpu_temp_c = read_temperature(CPU_ZONE).filter(|&t| t > 0 && t < 125);
+    }
+    if request.ram {
+        if let Some((pct, used, total)) = win32::read_ram_stats() {
+            snap.mem_load_pct = Some(pct);
+            snap.mem_used_gb = used;
+            snap.mem_total_gb = total;
+        }
+    }
+    if request.gpu {
+        let state = win32::read_dgpu_power_state();
+        snap.dgpu_power_state = state.as_str().to_string();
+        if matches!(
+            state,
+            win32::DgpuPowerState::Sleeping | win32::DgpuPowerState::NotPresent
+        ) {
+            // Respect dGPU D3/sleep; no telemetry read should wake it.
+            crate::hardware::gpu_load::release_gpu_pdh();
+        } else {
+            let mut tel = win32::read_nvidia_gpu_telemetry();
+            if request.gpu_temp && tel.temp_c.is_none() {
+                tel.temp_c = specs::read_gpu_temp();
+            }
+            let pdh = if request.gpu_load && tel.util_pct.is_none() {
+                crate::hardware::gpu_load::sample_gpu_load_pct()
+            } else {
+                None
+            };
+            let (load, temp, power, clock) = resolve_dgpu_telemetry(state, pdh, &tel);
+            snap.gpu_load_pct = load;
+            snap.gpu_temp_c = temp;
+            snap.gpu_power_w = power;
+            snap.gpu_clock_mhz = clock;
+            snap.gpu_mem_temp_c = tel.mem_temp_c;
+            snap.gpu_mem_clock_mhz = tel.mem_clock_mhz;
+            snap.gpu_mem_used_mb = tel.mem_used_mb;
+            snap.gpu_mem_total_mb = tel.mem_total_mb;
+        }
+    }
+    if read_fans && snap.elevated {
+        (snap.fan1_rpm, snap.fan1_target_rpm) = read_fan(0);
+        (snap.fan2_rpm, snap.fan2_target_rpm) = read_fan(1);
+    }
+    if read_power_extras && snap.elevated {
+        snap.battery_temp_c = read_temperature(BATTERY_ZONE).filter(|&t| t > 0 && t < 125);
+        snap.charger_watts = read_charger_watts();
+    }
+    snap
+}
+
+/// Fast dashboard snapshot: live CPU/GPU/RAM/fan/temperature/charger values
+/// only. No charge-window, keyboard-light or performance-mode readback and
+/// no registry synchronization. Settings fields are intentionally absent.
+pub fn read_dashboard() -> SensorSnapshot {
+    if let Ok(cache) = DASHBOARD_CACHE.lock() {
+        if let Some((snapshot, at)) = cache.as_ref() {
+            if at.elapsed() < SENSOR_CACHE_TTL {
+                return snapshot.clone();
+            }
+        }
+    }
+    let snap = sample_subset(
+        HudSensorRequest {
+            cpu_load: true,
+            cpu_ec_temp: true,
+            gpu: true,
+            gpu_load: true,
+            gpu_temp: true,
+            ram: true,
+        },
+        true,
+        true,
+    );
+    if let Ok(mut cache) = DASHBOARD_CACHE.lock() {
+        *cache = Some((snap.clone(), Instant::now()));
+    }
+    snap
+}
+
+fn merge_fresh_hud_into_tooltip(
+    hud_req: HudSensorRequest,
+    hud_snap: &SensorSnapshot,
+    target_req: &mut HudSensorRequest,
+    out: &mut SensorSnapshot,
+) {
+    if hud_req.cpu_load && target_req.cpu_load {
+        out.cpu_load_pct = hud_snap.cpu_load_pct;
+        target_req.cpu_load = false;
+    }
+    if hud_req.cpu_ec_temp && target_req.cpu_ec_temp {
+        out.elevated |= hud_snap.elevated;
+        out.cpu_temp_c = hud_snap.cpu_temp_c;
+        target_req.cpu_ec_temp = false;
+    }
+    if hud_req.gpu && target_req.gpu {
+        let covers_load = !target_req.gpu_load || hud_req.gpu_load;
+        let covers_temp = !target_req.gpu_temp || hud_req.gpu_temp;
+        // NVML telemetry is grouped; always reuse already-sampled fields when HUD read GPU.
+        out.dgpu_power_state = hud_snap.dgpu_power_state.clone();
+        out.gpu_mem_temp_c = hud_snap.gpu_mem_temp_c;
+        out.gpu_power_w = hud_snap.gpu_power_w;
+        out.gpu_clock_mhz = hud_snap.gpu_clock_mhz;
+        out.gpu_mem_clock_mhz = hud_snap.gpu_mem_clock_mhz;
+        out.gpu_mem_used_mb = hud_snap.gpu_mem_used_mb;
+        out.gpu_mem_total_mb = hud_snap.gpu_mem_total_mb;
+        if covers_load && covers_temp {
+            out.gpu_load_pct = hud_snap.gpu_load_pct;
+            out.gpu_temp_c = hud_snap.gpu_temp_c;
+            target_req.gpu = false;
+            target_req.gpu_load = false;
+            target_req.gpu_temp = false;
+        } else {
+            if hud_req.gpu_load && target_req.gpu_load {
+                out.gpu_load_pct = hud_snap.gpu_load_pct;
+                target_req.gpu_load = false;
+            }
+            if hud_req.gpu_temp && target_req.gpu_temp {
+                out.gpu_temp_c = hud_snap.gpu_temp_c;
+                target_req.gpu_temp = false;
+            }
+        }
+    }
+    if hud_req.ram && target_req.ram {
+        out.mem_load_pct = hud_snap.mem_load_pct;
+        out.mem_used_gb = hud_snap.mem_used_gb;
+        out.mem_total_gb = hud_snap.mem_total_gb;
+        target_req.ram = false;
+    }
+}
+
+fn merge_tooltip_delta(
+    missing: HudSensorRequest,
+    delta: SensorSnapshot,
+    snap: &mut SensorSnapshot,
+) {
+    snap.elevated |= delta.elevated;
+    snap.fan1_rpm = delta.fan1_rpm;
+    snap.fan2_rpm = delta.fan2_rpm;
+    snap.fan1_target_rpm = delta.fan1_target_rpm;
+    snap.fan2_target_rpm = delta.fan2_target_rpm;
+    if !missing.is_empty() {
+        if missing.cpu_load {
+            snap.cpu_load_pct = delta.cpu_load_pct;
+        }
+        if missing.cpu_ec_temp {
+            snap.cpu_temp_c = delta.cpu_temp_c;
+        }
+        if missing.ram {
+            snap.mem_load_pct = delta.mem_load_pct;
+            snap.mem_used_gb = delta.mem_used_gb;
+            snap.mem_total_gb = delta.mem_total_gb;
+        }
+        if missing.gpu {
+            let dgpu_inactive = delta.dgpu_power_state.eq_ignore_ascii_case("sleeping")
+                || delta.dgpu_power_state.eq_ignore_ascii_case("not_present")
+                || delta.dgpu_power_state.eq_ignore_ascii_case("notpresent");
+            snap.dgpu_power_state = delta.dgpu_power_state;
+            snap.gpu_mem_temp_c = delta.gpu_mem_temp_c;
+            snap.gpu_power_w = delta.gpu_power_w;
+            snap.gpu_clock_mhz = delta.gpu_clock_mhz;
+            snap.gpu_mem_clock_mhz = delta.gpu_mem_clock_mhz;
+            snap.gpu_mem_used_mb = delta.gpu_mem_used_mb;
+            snap.gpu_mem_total_mb = delta.gpu_mem_total_mb;
+            if dgpu_inactive {
+                snap.gpu_load_pct = None;
+                snap.gpu_temp_c = None;
+            } else {
+                if missing.gpu_load {
+                    snap.gpu_load_pct = delta.gpu_load_pct;
+                }
+                if missing.gpu_temp {
+                    snap.gpu_temp_c = delta.gpu_temp_c;
+                }
+            }
+        }
+    }
+}
+
+/// Lightweight tray tooltip snapshot: CPU/GPU/RAM/fans only, skipping battery
+/// temperature and charger wattage EC reads that the tooltip never displays.
+pub fn read_tray_tooltip() -> SensorSnapshot {
+    if let Ok(cache) = DASHBOARD_CACHE.lock() {
+        if let Some((snapshot, at)) = cache.as_ref() {
+            if at.elapsed() < SENSOR_CACHE_TTL {
+                return snapshot.clone();
+            }
+        }
+    }
+    if let Ok(cache) = TOOLTIP_CACHE.lock() {
+        if let Some((snapshot, at)) = cache.as_ref() {
+            if at.elapsed() < SENSOR_CACHE_TTL {
+                return snapshot.clone();
+            }
+        }
+    }
+    let mut missing = HudSensorRequest {
+        cpu_load: true,
+        cpu_ec_temp: true,
+        gpu: true,
+        gpu_load: true,
+        gpu_temp: true,
+        ram: true,
+    };
+    let mut snap = SensorSnapshot::default();
+    let fresh_hud = HUD_SENSOR_CACHE.lock().ok().and_then(|cache| {
+        cache
+            .as_ref()
+            .filter(|(_, _, at)| at.elapsed() < SENSOR_CACHE_TTL)
+            .map(|(req, s, _)| (*req, s.clone()))
+    });
+    if let Some((hud_req, hud_snap)) = fresh_hud {
+        merge_fresh_hud_into_tooltip(hud_req, &hud_snap, &mut missing, &mut snap);
+    }
+    let delta = sample_subset(missing, true, false);
+    merge_tooltip_delta(missing, delta, &mut snap);
+    if let Ok(mut cache) = TOOLTIP_CACHE.lock() {
+        *cache = Some((snap.clone(), Instant::now()));
+    }
+    snap
+}
+
+/// Game HUD samples only enabled groups. An FPS-only or clock-only HUD must
+/// not call EC, GPU/PDH, RAM or even the privilege-query API.
+pub(crate) fn read_hud(request: HudSensorRequest) -> SensorSnapshot {
+    if request.is_empty() {
+        return SensorSnapshot::default();
+    }
+    if let Ok(cache) = HUD_SENSOR_CACHE.lock() {
+        if let Some((cached_request, snapshot, at)) = cache.as_ref() {
+            if *cached_request == request && at.elapsed() < SENSOR_CACHE_TTL {
+                return snapshot.clone();
+            }
+        }
+    }
+    let snap = sample_subset(request, false, false);
+    if let Ok(mut cache) = HUD_SENSOR_CACHE.lock() {
+        *cache = Some((request, snap.clone(), Instant::now()));
     }
     snap
 }
@@ -248,6 +555,30 @@ pub fn read_all() -> SensorSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_hud_request_needs_no_hardware_and_has_no_metrics() {
+        let request = HudSensorRequest::default();
+        assert!(request.is_empty());
+        let snap = read_hud(request);
+        assert!(snap.cpu_temp_c.is_none() && snap.cpu_load_pct.is_none());
+        assert!(snap.gpu_temp_c.is_none() && snap.fan1_rpm.is_none());
+        assert_eq!(snap.mem_total_gb, 0.0);
+        assert!(!snap.elevated);
+    }
+
+    #[test]
+    fn invalidating_full_cache_discards_inflight_old_epoch() {
+        invalidate_full_cache();
+        let stale_epoch = FULL_CACHE_EPOCH.load(Ordering::Acquire);
+        invalidate_full_cache();
+        remember_full(&SensorSnapshot::default(), stale_epoch);
+        assert!(SENSOR_CACHE.lock().unwrap().is_none());
+        let current_epoch = FULL_CACHE_EPOCH.load(Ordering::Acquire);
+        remember_full(&SensorSnapshot::default(), current_epoch);
+        assert!(SENSOR_CACHE.lock().unwrap().is_some());
+        invalidate_full_cache();
+    }
 
     #[test]
     fn decodes_plausible_fan_rpm_and_filters_garbage() {
@@ -309,5 +640,104 @@ mod tests {
             resolve_dgpu_telemetry(win32::DgpuPowerState::Active, Some(34.6), &nv),
             (Some(35), Some(46), Some(18.5), Some(1500))
         );
+    }
+
+    #[test]
+    fn merging_fresh_hud_cache_covers_full_tooltip_without_duplicate_reads() {
+        let full = HudSensorRequest {
+            cpu_load: true,
+            cpu_ec_temp: true,
+            gpu: true,
+            gpu_load: true,
+            gpu_temp: true,
+            ram: true,
+        };
+        let hud_snap = SensorSnapshot {
+            elevated: true,
+            cpu_load_pct: Some(41),
+            cpu_temp_c: Some(72),
+            gpu_load_pct: Some(88),
+            gpu_temp_c: Some(69),
+            gpu_power_w: Some(95.0),
+            gpu_clock_mhz: Some(2100),
+            dgpu_power_state: "Active".into(),
+            mem_load_pct: Some(54),
+            mem_used_gb: 17.3,
+            mem_total_gb: 32.0,
+            ..Default::default()
+        };
+        let mut missing = full;
+        let mut out = SensorSnapshot::default();
+        merge_fresh_hud_into_tooltip(full, &hud_snap, &mut missing, &mut out);
+        assert!(missing.is_empty());
+        assert!(out.elevated);
+        assert_eq!(out.cpu_load_pct, Some(41));
+        assert_eq!(out.cpu_temp_c, Some(72));
+        assert_eq!(out.gpu_load_pct, Some(88));
+        assert_eq!(out.gpu_temp_c, Some(69));
+        assert_eq!(out.gpu_power_w, Some(95.0));
+        assert_eq!(out.gpu_clock_mhz, Some(2100));
+        assert_eq!(out.dgpu_power_state, "Active");
+        assert_eq!(out.mem_load_pct, Some(54));
+        assert_eq!(out.mem_used_gb, 17.3);
+        assert_eq!(out.mem_total_gb, 32.0);
+
+        let partial = HudSensorRequest {
+            cpu_load: true,
+            gpu: true,
+            gpu_load: true,
+            ram: true,
+            ..Default::default()
+        };
+        let mut missing = full;
+        let mut out = SensorSnapshot::default();
+        merge_fresh_hud_into_tooltip(partial, &hud_snap, &mut missing, &mut out);
+        assert!(!missing.cpu_load);
+        assert!(missing.cpu_ec_temp);
+        assert!(missing.gpu);
+        assert!(!missing.gpu_load);
+        assert!(missing.gpu_temp);
+        assert!(!missing.ram);
+        assert_eq!(out.cpu_load_pct, Some(41));
+        assert_eq!(out.gpu_load_pct, Some(88));
+        assert_eq!(out.mem_load_pct, Some(54));
+    }
+
+    #[test]
+    fn sleeping_tooltip_delta_clears_cached_partial_hud_gpu_metrics() {
+        let full = HudSensorRequest {
+            cpu_load: true,
+            cpu_ec_temp: true,
+            gpu: true,
+            gpu_load: true,
+            gpu_temp: true,
+            ram: true,
+        };
+        let hud_snap = SensorSnapshot {
+            gpu_load_pct: Some(77),
+            gpu_temp_c: Some(68),
+            dgpu_power_state: "active".into(),
+            ..Default::default()
+        };
+        let partial = HudSensorRequest {
+            gpu: true,
+            gpu_load: true,
+            ..Default::default()
+        };
+        let mut missing = full;
+        let mut snap = SensorSnapshot::default();
+        merge_fresh_hud_into_tooltip(partial, &hud_snap, &mut missing, &mut snap);
+        assert!(missing.gpu && !missing.gpu_load && missing.gpu_temp);
+        assert_eq!(snap.gpu_load_pct, Some(77));
+
+        let sleeping_delta = SensorSnapshot {
+            dgpu_power_state: win32::DgpuPowerState::Sleeping.as_str().into(),
+            gpu_temp_c: Some(65),
+            ..Default::default()
+        };
+        merge_tooltip_delta(missing, sleeping_delta, &mut snap);
+        assert_eq!(snap.dgpu_power_state, "sleeping");
+        assert_eq!(snap.gpu_load_pct, None);
+        assert_eq!(snap.gpu_temp_c, None);
     }
 }

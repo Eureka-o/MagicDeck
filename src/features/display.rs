@@ -24,7 +24,11 @@ pub fn is_color_supported() -> bool {
     static HAS_INTEL_CLIB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let has_intel = *HAS_INTEL_CLIB.get_or_init(|| unsafe {
         windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::w!("ControlLib.dll"))
-            .is_ok()
+            .map(|h| {
+                let _guard = win32::LibGuard(h);
+                true
+            })
+            .unwrap_or(false)
     });
     has_intel && crate::features::gpu_mux::read_status().effective_mode != "Discrete"
 }
@@ -63,6 +67,11 @@ pub fn set_refresh_rate(hz: u32) -> Result<(), String> {
     registry::write_hkcu_flag(H_SUPER_KEY, "Display.AutoRate", Some(false))?;
     registry::write_hkcu_dword(H_SUPER_KEY, "Display.RefreshRate", Some(hz))?;
     win32::set_built_in_refresh_rate(hz)
+}
+
+/// Applies a refresh rate temporarily without overwriting saved auto/manual display preferences.
+pub fn set_refresh_rate_ephemeral(hz: u32) -> Result<(), String> {
+    win32::set_built_in_refresh_rate_ephemeral(hz)
 }
 
 pub fn next_refresh_rate(available: &[u32], current: Option<u32>) -> Option<u32> {

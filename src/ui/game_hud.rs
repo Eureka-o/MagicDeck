@@ -18,8 +18,9 @@ use crate::features::game_fps_etw;
 use crate::hardware::{gpu_load, sensors};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::OnceLock;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -53,18 +54,20 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetForegroundWindow, GetWindow,
     IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassW,
-    SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, UpdateLayeredWindow,
-    GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_DESTROY, WM_TIMER,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, UpdateLayeredWindow, GW_HWNDPREV,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_DESTROY, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TIMER_TICK: usize = 1;
 const TIMER_ANIM: usize = 2;
 const TIMER_TRACK: usize = 3;
 const ANIM_INTERVAL_MS: u32 = 33;
-const TRACK_INTERVAL_MS: u32 = 80;
+const TRACK_ACTIVE_MS: u32 = 80;
+const TRACK_IDLE_MS: u32 = 400;
+const TRACK_MINIMIZED_MS: u32 = 500;
+const TRACK_SETTLE_MS: u64 = 800;
 const FADE_DURATION_MS: f32 = 180.0;
 const BAR_PAD_X_DIP: f32 = 14.0;
 const GROUP_GAP_DIP: f32 = 16.0;
@@ -84,7 +87,91 @@ fn anim_duration_for_refresh(refresh_ms: u32) -> f32 {
 
 pub const WM_APP_GAME_HUD_SYNC: u32 = 0x8000 + 30;
 pub const WM_APP_GAME_HUD_PREVIEW: u32 = 0x8000 + 31;
+const WM_APP_GAME_HUD_SAMPLE_READY: u32 = 0x8000 + 32;
 pub const HOTKEY_ID_HUD_TOGGLE: i32 = 0x4D44;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SampleTarget {
+    pid: Option<u32>,
+    hwnd: Option<isize>,
+    preview: bool,
+    session: u64,
+}
+
+impl SampleTarget {
+    fn from_live(live: &app_profiles::ActiveGameStatus, preview: bool) -> Self {
+        Self {
+            pid: live.active_pid,
+            hwnd: live.active_hwnd,
+            preview,
+            session: live.generation,
+        }
+    }
+
+    fn same_session(&self, other: Self) -> bool {
+        self.pid == other.pid && self.preview == other.preview && self.session == other.session
+    }
+
+    fn accepts(
+        self,
+        sample: Self,
+        sample_gen: u64,
+        current_gen: u64,
+        hidden: bool,
+        wanted: bool,
+    ) -> bool {
+        self.same_session(sample)
+            && should_accept_hud_sample(sample_gen, current_gen, hidden, wanted)
+    }
+}
+
+static HUD_SESSION_GEN: AtomicU64 = AtomicU64::new(1);
+static PENDING_HUD_SAMPLE: Mutex<Option<(u64, CachedHudSample, GameModeConfig, SampleTarget)>> =
+    Mutex::new(None);
+
+struct HudSamplerState {
+    pending: Option<(isize, u64, GameModeConfig, SampleTarget)>,
+    shutdown: bool,
+    running: bool,
+}
+
+static HUD_SAMPLER: OnceLock<(Mutex<HudSamplerState>, Condvar)> = OnceLock::new();
+
+fn hud_sampler() -> &'static (Mutex<HudSamplerState>, Condvar) {
+    HUD_SAMPLER.get_or_init(|| {
+        (
+            Mutex::new(HudSamplerState {
+                pending: None,
+                shutdown: false,
+                running: false,
+            }),
+            Condvar::new(),
+        )
+    })
+}
+
+fn bump_hud_gen() -> u64 {
+    HUD_SESSION_GEN
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1)
+}
+
+fn invalidate_hud_samples() {
+    bump_hud_gen();
+    *PENDING_HUD_SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Some((lock, _)) = HUD_SAMPLER.get() {
+        lock.lock().unwrap_or_else(|e| e.into_inner()).pending = None;
+    }
+}
+
+fn should_accept_hud_sample(
+    sample_gen: u64,
+    current_gen: u64,
+    manually_hidden: bool,
+    want_hud: bool,
+) -> bool {
+    !manually_hidden && want_hud && sample_gen == current_gen
+}
 
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 static PREVIEW_MODE: AtomicBool = AtomicBool::new(false);
@@ -100,22 +187,24 @@ pub fn notify_sync() {
     let h = HOST_HWND.load(Ordering::SeqCst);
     if h != 0 {
         unsafe {
-            let _ = PostMessageW(HWND(h as *mut _), WM_APP_GAME_HUD_SYNC, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(
+                HWND(h as *mut _),
+                WM_APP_GAME_HUD_SYNC,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }
 }
 
 pub fn toggle_preview() {
-    let next = !PREVIEW_MODE.load(Ordering::SeqCst);
-    PREVIEW_MODE.store(next, Ordering::SeqCst);
-    if next {
-        MANUAL_HIDDEN.store(false, Ordering::SeqCst);
-    }
-    notify_sync();
+    set_preview(!PREVIEW_MODE.load(Ordering::SeqCst));
 }
 
 pub fn set_preview(on: bool) {
-    PREVIEW_MODE.store(on, Ordering::SeqCst);
+    if PREVIEW_MODE.swap(on, Ordering::SeqCst) != on {
+        invalidate_hud_samples();
+    }
     if on {
         MANUAL_HIDDEN.store(false, Ordering::SeqCst);
     }
@@ -129,6 +218,9 @@ pub fn is_preview() -> bool {
 pub fn toggle_manual_hide() {
     let next = !MANUAL_HIDDEN.load(Ordering::SeqCst);
     MANUAL_HIDDEN.store(next, Ordering::SeqCst);
+    if next {
+        invalidate_hud_samples();
+    }
     notify_sync();
 }
 
@@ -291,7 +383,8 @@ impl MetricSmoother {
 
     fn ingest(&mut self, cfg: &GameModeConfig, sample: &CachedHudSample, animate: bool) {
         let dur = anim_duration_for_refresh(cfg.hud_refresh_ms);
-        self.fps.ingest(sample.fps.fps, 0.78, 0.4, 0.35, dur, animate);
+        self.fps
+            .ingest(sample.fps.fps, 0.78, 0.4, 0.35, dur, animate);
         self.low_1pct_fps
             .ingest(sample.fps.low_1pct_fps, 0.78, 0.4, 0.35, dur, animate);
         self.frametime_ms
@@ -314,13 +407,15 @@ impl MetricSmoother {
         );
         self.cpu_power_w
             .ingest(sample.cpu_power_w, 0.65, 0.4, 0.35, dur, animate);
+        // PDH already averages over the sampling window. Animate the display only,
+        // keeping the exact weighted MHz as the target even for small changes.
         self.cpu_freq_mhz.ingest(
             sample.cpu_freq_mhz.map(|v| v as f32),
-            0.65,
-            15.0,
-            4.0,
+            1.0,
+            0.0,
+            0.35,
             dur,
-            animate,
+            animate && cfg!(feature = "ui-winui"),
         );
         self.cpu_voltage_v
             .ingest(sample.cpu_voltage_v, 0.70, 0.008, 0.004, dur, animate);
@@ -532,7 +627,13 @@ impl Surface {
                 }
             };
             let old = SelectObject(dc, bitmap);
-            Ok(Self { dc, bitmap, old, w, h })
+            Ok(Self {
+                dc,
+                bitmap,
+                old,
+                w,
+                h,
+            })
         }
     }
 }
@@ -727,8 +828,9 @@ impl HudResources {
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         }
-        let brush = unsafe { rt.CreateSolidColorBrush(&Rgba::new(255, 255, 255, 1.0).to_d2d(), None) }
-            .map_err(|e| format!("CreateSolidColorBrush failed: {e}"))?;
+        let brush =
+            unsafe { rt.CreateSolidColorBrush(&Rgba::new(255, 255, 255, 1.0).to_d2d(), None) }
+                .map_err(|e| format!("CreateSolidColorBrush failed: {e}"))?;
 
         let (label_fmt, value_fmt, line_height_dip) =
             create_text_formats(&d2d, font_family, font_size)?;
@@ -861,10 +963,7 @@ impl HudResources {
     }
 
     fn ensure_surface(&mut self, w: i32, h: i32) -> Result<HDC, String> {
-        let need_new = self
-            .surface
-            .as_ref()
-            .is_none_or(|s| s.w != w || s.h != h);
+        let need_new = self.surface.as_ref().is_none_or(|s| s.w != w || s.h != h);
         if need_new {
             let s = Surface::new(w, h)?;
             self.bound_size = (0, 0);
@@ -962,10 +1061,12 @@ struct HudState {
     visible: bool,
     timer_ms: u32,
     anim_active: bool,
-    track_active: bool,
+    track_ms: u32,
+    last_track_change: Option<Instant>,
     fade_alpha: f32,
     last_anim_tick: Option<Instant>,
-    last_cfg: Option<GameModeConfig>,
+    last_cfg: Option<Rc<GameModeConfig>>,
+    target: Option<SampleTarget>,
     last_target_hwnd: Option<isize>,
     cached_sample: CachedHudSample,
     smoother: MetricSmoother,
@@ -1009,7 +1110,11 @@ fn fps_tone(fps_val: f32, is_low1: bool, cfg: &GameModeConfig) -> u8 {
         }
         return 6;
     }
-    if is_low1 { 4 } else { 3 }
+    if is_low1 {
+        4
+    } else {
+        3
+    }
 }
 
 fn label_color(kind: SectionKind, colored: bool) -> Rgba {
@@ -1244,15 +1349,19 @@ fn build_cells(
                     }
                     match it.id.as_str() {
                         "used" => {
-                            let (val, tpl) = match (smoother.vram_used_gb.value(), sens.gpu_mem_total_mb)
-                            {
-                                (Some(u_gb), Some(tot_mb)) if tot_mb > 0 => {
-                                    let tot_gb = tot_mb as f32 / 1024.0;
-                                    let tpl = if tot_gb < 10.0 { "8.8/8.8G" } else { "88.8/88.8G" };
-                                    (format!("{u_gb:.1}/{tot_gb:.1}G"), tpl)
-                                }
-                                _ => ("--G".into(), "8.8/8.8G"),
-                            };
+                            let (val, tpl) =
+                                match (smoother.vram_used_gb.value(), sens.gpu_mem_total_mb) {
+                                    (Some(u_gb), Some(tot_mb)) if tot_mb > 0 => {
+                                        let tot_gb = tot_mb as f32 / 1024.0;
+                                        let tpl = if tot_gb < 10.0 {
+                                            "8.8/8.8G"
+                                        } else {
+                                            "88.8/88.8G"
+                                        };
+                                        (format!("{u_gb:.1}/{tot_gb:.1}G"), tpl)
+                                    }
+                                    _ => ("--G".into(), "8.8/8.8G"),
+                                };
                             parts.push(MetricPart::new(val, tpl, 0));
                         }
                         "temp" => {
@@ -1455,23 +1564,60 @@ fn resolve_target_bounds(
     }
 }
 
+fn desired_track_interval_ms(
+    window_anchored: bool,
+    windowed_non_fs: bool,
+    minimized: bool,
+    changed_recently: bool,
+) -> u32 {
+    if minimized {
+        return TRACK_MINIMIZED_MS;
+    }
+    if !window_anchored || !windowed_non_fs {
+        return 0;
+    }
+    if changed_recently {
+        TRACK_ACTIVE_MS
+    } else {
+        TRACK_IDLE_MS
+    }
+}
+
 fn stop_track_timer(state: &mut HudState) {
-    if state.track_active && !state.hwnd.0.is_null() {
+    if state.track_ms != 0 && !state.hwnd.0.is_null() {
         unsafe {
             let _ = KillTimer(state.hwnd, TIMER_TRACK);
         }
     }
-    state.track_active = false;
+    state.track_ms = 0;
+    state.last_track_change = None;
 }
 
-fn sync_track_timer(state: &mut HudState, want_track: bool) {
-    if want_track && !state.track_active && !state.hwnd.0.is_null() {
-        unsafe {
-            let _ = SetTimer(state.hwnd, TIMER_TRACK, TRACK_INTERVAL_MS, None);
+fn sync_track_timer(state: &mut HudState, bounds: &TargetBounds, changed: bool) {
+    let now = Instant::now();
+    if changed {
+        state.last_track_change = Some(now);
+    }
+    let changed_recently = state
+        .last_track_change
+        .is_some_and(|t| now.saturating_duration_since(t).as_millis() < TRACK_SETTLE_MS as u128);
+    let desired_ms = desired_track_interval_ms(
+        bounds.window_anchored,
+        bounds.windowed_non_fs,
+        bounds.minimized,
+        changed_recently,
+    );
+    if desired_ms == 0 {
+        if state.track_ms != 0 {
+            stop_track_timer(state);
         }
-        state.track_active = true;
-    } else if !want_track && state.track_active {
-        stop_track_timer(state);
+        return;
+    }
+    if state.track_ms != desired_ms && !state.hwnd.0.is_null() {
+        unsafe {
+            let _ = SetTimer(state.hwnd, TIMER_TRACK, desired_ms, None);
+        }
+        state.track_ms = desired_ms;
     }
 }
 
@@ -1499,21 +1645,61 @@ fn sync_anim_timer(state: &mut HudState, allow_anim: bool) {
     }
 }
 
-fn sample_and_render_hud(state: &mut HudState, cfg: &GameModeConfig, target_hwnd: Option<isize>) {
-    let fps = if cfg.has_any_fps_item() {
+/// A pure request plan maps visible HUD metrics to hardware groups. Normalize
+/// the configured layout once per tick, not once per item.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HudSamplePlan {
+    fps: bool,
+    sensors: sensors::HudSensorRequest,
+    cpu_temp_acpi: bool,
+    cpu_power: bool,
+    cpu_freq: bool,
+    cpu_voltage: bool,
+}
+
+fn hud_sample_plan(cfg: &GameModeConfig) -> HudSamplePlan {
+    let layout = cfg.normalized_hud_layout();
+    let enabled = |section: &str, item: &str| {
+        layout.iter().any(|s| {
+            s.id == section && s.enabled && s.items.iter().any(|i| i.id == item && i.enabled)
+        })
+    };
+    let any = |section: &str| {
+        layout
+            .iter()
+            .any(|s| s.id == section && s.enabled && s.items.iter().any(|i| i.enabled))
+    };
+    HudSamplePlan {
+        fps: any("fps"),
+        sensors: sensors::HudSensorRequest {
+            cpu_load: enabled("cpu", "load"),
+            cpu_ec_temp: enabled("cpu", "temp") && cfg.cpu_temp_source == CpuTempSource::Ec,
+            gpu: any("gpu") || any("vram"),
+            gpu_load: enabled("gpu", "load"),
+            gpu_temp: enabled("gpu", "temp"),
+            ram: enabled("sys", "ram_pct") || enabled("sys", "ram_used"),
+        },
+        cpu_temp_acpi: enabled("cpu", "temp") && cfg.cpu_temp_source == CpuTempSource::Acpi,
+        cpu_power: enabled("cpu", "power") && cfg.cpu_power_source != CpuPowerSource::Off,
+        cpu_freq: enabled("cpu", "freq"),
+        cpu_voltage: enabled("cpu", "volt"),
+    }
+}
+
+fn collect_hud_sample(cfg: &GameModeConfig) -> CachedHudSample {
+    let plan = hud_sample_plan(cfg);
+    let fps = if plan.fps {
         game_fps_etw::read_snapshot()
     } else {
         game_fps_etw::FpsSnapshot::default()
     };
-    let sens = sensors::read_all();
-    let cpu_temp_override = if cfg.cpu_temp_source == CpuTempSource::Acpi
-        && cfg.has_enabled_item("cpu", "temp")
-    {
+    let sens = sensors::read_hud(plan.sensors);
+    let cpu_temp_override = if plan.cpu_temp_acpi {
         gpu_load::sample_acpi_temp_c()
     } else {
         None
     };
-    let cpu_power_w = if cfg.has_enabled_item("cpu", "power") {
+    let cpu_power_w = if plan.cpu_power {
         match cfg.cpu_power_source {
             CpuPowerSource::Pkg => gpu_load::sample_cpu_power_w(false),
             CpuPowerSource::Pp0 => gpu_load::sample_cpu_power_w(true),
@@ -1522,25 +1708,33 @@ fn sample_and_render_hud(state: &mut HudState, cfg: &GameModeConfig, target_hwnd
     } else {
         None
     };
-    let cpu_freq_mhz = if cfg.has_enabled_item("cpu", "freq") {
+    let cpu_freq_mhz = if plan.cpu_freq {
         gpu_load::sample_cpu_freq_mhz()
     } else {
         None
     };
-    let cpu_voltage_v = if cfg.has_enabled_item("cpu", "volt") {
+    let cpu_voltage_v = if plan.cpu_voltage {
         gpu_load::sample_cpu_voltage_v()
     } else {
         None
     };
 
-    let sample = CachedHudSample {
+    CachedHudSample {
         fps,
         sens,
         cpu_temp_override,
         cpu_power_w,
         cpu_freq_mhz,
         cpu_voltage_v,
-    };
+    }
+}
+
+fn apply_hud_sample(
+    state: &mut HudState,
+    cfg: &GameModeConfig,
+    target_hwnd: Option<isize>,
+    sample: CachedHudSample,
+) {
     let animate = !cfg.hud_reduce_motion;
     if !state.visible {
         state.fade_alpha = if animate { 0.15 } else { 1.0 };
@@ -1549,11 +1743,80 @@ fn sample_and_render_hud(state: &mut HudState, cfg: &GameModeConfig, target_hwnd
     }
     state.smoother.ingest(cfg, &sample, animate);
     state.cached_sample = sample;
-    state.last_cfg = Some(cfg.clone());
+    // Animation/tracking timers now only clone an Rc, not the entire config
+    // and its nested metric layouts. A fresh Rc is needed only on real edits.
+    if state.last_cfg.as_deref() != Some(cfg) {
+        state.last_cfg = Some(Rc::new(cfg.clone()));
+    }
     state.last_target_hwnd = target_hwnd;
 
     paint_hud(state, cfg, target_hwnd);
     sync_anim_timer(state, animate);
+}
+
+fn run_hud_sampler_loop() {
+    let (lock, cvar) = hud_sampler();
+    loop {
+        let (hwnd_raw, sample_gen, cfg, target) = {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if st.shutdown {
+                    st.pending = None;
+                    st.running = false;
+                    return;
+                }
+                if let Some(req) = st.pending.take() {
+                    break req;
+                }
+                st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        if sample_gen != HUD_SESSION_GEN.load(Ordering::SeqCst) {
+            continue;
+        }
+        let sample = collect_hud_sample(&cfg);
+        if sample_gen != HUD_SESSION_GEN.load(Ordering::SeqCst) {
+            continue;
+        }
+        *PENDING_HUD_SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((sample_gen, sample, cfg, target));
+        unsafe {
+            let _ = PostMessageW(
+                HWND(hwnd_raw as *mut _),
+                WM_APP_GAME_HUD_SAMPLE_READY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+fn spawn_async_hud_sample(hwnd: HWND, cfg: GameModeConfig, target: SampleTarget) {
+    let sample_gen = HUD_SESSION_GEN.load(Ordering::SeqCst);
+    let hwnd_raw = hwnd.0 as isize;
+    let (lock, cvar) = hud_sampler();
+    let need_spawn = {
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending = Some((hwnd_raw, sample_gen, cfg, target));
+        st.shutdown = false;
+        if st.running {
+            false
+        } else {
+            st.running = true;
+            true
+        }
+    };
+    if need_spawn {
+        let spawned = std::thread::Builder::new()
+            .name("md-hud-sampler".into())
+            .spawn(run_hud_sampler_loop);
+        if spawned.is_err() {
+            lock.lock().unwrap_or_else(|e| e.into_inner()).running = false;
+        }
+    } else {
+        cvar.notify_one();
+    }
 }
 
 fn pt(x: f32, y: f32) -> D2D_POINT_2F {
@@ -1732,7 +1995,11 @@ unsafe fn draw_value_text(
     shadow: bool,
 ) {
     let vwide: Vec<u16> = text.encode_utf16().collect();
-    let Ok(layout) = res.d2d.dwrite.CreateTextLayout(&vwide, &res.value_fmt, slot_w, h) else {
+    let Ok(layout) = res
+        .d2d
+        .dwrite
+        .CreateTextLayout(&vwide, &res.value_fmt, slot_w, h)
+    else {
         return;
     };
     let _ = layout.SetTypography(
@@ -1752,12 +2019,36 @@ unsafe fn draw_value_text(
         );
     }
     res.brush.SetColor(&color.to_d2d());
-    res.rt.DrawTextLayout(
-        pt(x, top),
-        &layout,
-        &res.brush,
-        D2D1_DRAW_TEXT_OPTIONS_NONE,
-    );
+    res.rt
+        .DrawTextLayout(pt(x, top), &layout, &res.brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+}
+
+/// Tracking ticks detect geometry/Z-order changes cheaply. Static windows do
+/// not allocate the cell/layout vectors or rebuild render signatures at 80 ms.
+fn track_hud(state: &mut HudState, cfg: &GameModeConfig, target_hwnd: Option<isize>) {
+    let preview = PREVIEW_MODE.load(Ordering::SeqCst);
+    let bounds = resolve_target_bounds(target_hwnd, cfg.hud_anchor_game_window, preview);
+    if bounds.minimized {
+        sync_track_timer(state, &bounds, false);
+        if state.visible {
+            paint_hud(state, cfg, target_hwnd);
+        }
+        return;
+    }
+    let rect = bounds.rect;
+    let scale = monitor_dpi_scale(rect.0 + (rect.2 - rect.0) / 2, rect.1 + 10);
+    let anchored_fg = !bounds.window_anchored || bounds.target_is_fg;
+    let unchanged = state.visible
+        && state.last_sig.as_ref().is_some_and(|sig| {
+            sig.target_rect == rect
+                && sig.scale_x100 == (scale * 100.0).round() as u32
+                && sig.anchored_fg == anchored_fg
+        });
+    sync_track_timer(state, &bounds, !unchanged);
+    if unchanged {
+        return;
+    }
+    paint_hud(state, cfg, target_hwnd);
 }
 
 fn paint_hud(state: &mut HudState, cfg: &GameModeConfig, target_hwnd: Option<isize>) {
@@ -1797,13 +2088,18 @@ fn paint_hud(state: &mut HudState, cfg: &GameModeConfig, target_hwnd: Option<isi
             state.visible = false;
             state.last_sig = None;
         }
-        sync_track_timer(state, true);
+        sync_track_timer(state, &bounds, false);
         return;
     }
-    sync_track_timer(state, bounds.window_anchored && bounds.windowed_non_fs);
 
     let mon = bounds.rect;
     let scale = monitor_dpi_scale(mon.0 + (mon.2 - mon.0) / 2, mon.1 + 10);
+    let scale_x100 = (scale * 100.0).round() as u32;
+    let anchored_fg = !bounds.window_anchored || bounds.target_is_fg;
+    let geom_changed = state.last_sig.as_ref().is_none_or(|sig| {
+        sig.target_rect != mon || sig.scale_x100 != scale_x100 || sig.anchored_fg != anchored_fg
+    });
+    sync_track_timer(state, &bounds, geom_changed);
     let fade = state.fade_alpha.clamp(0.0, 1.0);
     let sig = RenderSignature {
         cells: cells.clone(),
@@ -1817,8 +2113,8 @@ fn paint_hud(state: &mut HudState, cfg: &GameModeConfig, target_hwnd: Option<isi
         font_family: font_family.to_string(),
         font_size,
         target_rect: mon,
-        scale_x100: (scale * 100.0).round() as u32,
-        anchored_fg: !bounds.window_anchored || bounds.target_is_fg,
+        scale_x100,
+        anchored_fg,
     };
 
     if state.visible && state.last_sig.as_ref() == Some(&sig) {
@@ -1878,7 +2174,10 @@ fn paint_hud(state: &mut HudState, cfg: &GameModeConfig, target_hwnd: Option<isi
         let mut fps_indices: Vec<usize> = Vec::new();
         let mut body_indices: Vec<usize> = Vec::new();
         for (i, c) in cells.iter().enumerate() {
-            if matches!(c.kind, SectionKind::Fps | SectionKind::Low1 | SectionKind::Ft) {
+            if matches!(
+                c.kind,
+                SectionKind::Fps | SectionKind::Low1 | SectionKind::Ft
+            ) {
                 fps_indices.push(i);
             } else {
                 body_indices.push(i);
@@ -1894,7 +2193,11 @@ fn paint_hud(state: &mut HudState, cfg: &GameModeConfig, target_hwnd: Option<isi
         } else {
             (10.0 * size_scale).round()
         };
-        let accent_w = if style == HudStyle::SideCard { 3.0 } else { 0.0 };
+        let accent_w = if style == HudStyle::SideCard {
+            3.0
+        } else {
+            0.0
+        };
         let accent_gap = if style == HudStyle::SideCard {
             (8.0 * size_scale).round()
         } else {
@@ -1905,9 +2208,8 @@ fn paint_hud(state: &mut HudState, cfg: &GameModeConfig, target_hwnd: Option<isi
         let fps_sep_gap = (14.0 * size_scale).round();
         let row_h = (line_h + 6.0 * size_scale).ceil().max(20.0);
         let row_gap = (3.0 * size_scale).round().max(2.0);
-        let has_divider = style == HudStyle::SideCard
-            && !fps_indices.is_empty()
-            && !body_indices.is_empty();
+        let has_divider =
+            style == HudStyle::SideCard && !fps_indices.is_empty() && !body_indices.is_empty();
         let div_extra = if has_divider { 9.0 } else { 0.0 };
 
         let max_body_lbl = body_indices
@@ -2000,8 +2302,7 @@ fn paint_hud(state: &mut HudState, cfg: &GameModeConfig, target_hwnd: Option<isi
                             rad,
                             1,
                         ) {
-                            res.brush
-                                .SetColor(&Rgba::new(255, 255, 255, 0.14).to_d2d());
+                            res.brush.SetColor(&Rgba::new(255, 255, 255, 0.14).to_d2d());
                             res.rt.DrawGeometry(&stroke, &res.brush, 1.0, None);
                         }
                     }
@@ -2028,8 +2329,7 @@ fn paint_hud(state: &mut HudState, cfg: &GameModeConfig, target_hwnd: Option<isi
                             rad,
                             2,
                         ) {
-                            res.brush
-                                .SetColor(&Rgba::new(255, 255, 255, 0.14).to_d2d());
+                            res.brush.SetColor(&Rgba::new(255, 255, 255, 0.14).to_d2d());
                             res.rt.DrawGeometry(&stroke, &res.brush, 1.0, None);
                         }
                     }
@@ -2045,8 +2345,7 @@ fn paint_hud(state: &mut HudState, cfg: &GameModeConfig, target_hwnd: Option<isi
                             radiusY: rad,
                         };
                         res.rt.FillRoundedRectangle(&rr, &res.brush);
-                        res.brush
-                            .SetColor(&Rgba::new(255, 255, 255, 0.14).to_d2d());
+                        res.brush.SetColor(&Rgba::new(255, 255, 255, 0.14).to_d2d());
                         res.rt.DrawRoundedRectangle(&rr, &res.brush, 1.0, None);
                     }
                 }
@@ -2116,15 +2415,9 @@ fn paint_hud(state: &mut HudState, cfg: &GameModeConfig, target_hwnd: Option<isi
                 y += row_h;
                 if has_divider {
                     let dy = y + div_extra * 0.5;
-                    res.brush
-                        .SetColor(&Rgba::new(255, 255, 255, 0.12).to_d2d());
-                    res.rt.DrawLine(
-                        pt(pad_x, dy),
-                        pt(card_w - pad_x, dy),
-                        &res.brush,
-                        1.0,
-                        None,
-                    );
+                    res.brush.SetColor(&Rgba::new(255, 255, 255, 0.12).to_d2d());
+                    res.rt
+                        .DrawLine(pt(pad_x, dy), pt(card_w - pad_x, dy), &res.brush, 1.0, None);
                     y += div_extra;
                 } else if !body_indices.is_empty() {
                     y += row_gap;
@@ -2360,8 +2653,7 @@ fn paint_hud(state: &mut HudState, cfg: &GameModeConfig, target_hwnd: Option<isi
                         rad,
                         0,
                     ) {
-                        res.brush
-                            .SetColor(&Rgba::new(255, 255, 255, 0.14).to_d2d());
+                        res.brush.SetColor(&Rgba::new(255, 255, 255, 0.14).to_d2d());
                         res.rt.DrawGeometry(&stroke, &res.brush, 1.0, None);
                     }
                 }
@@ -2380,8 +2672,7 @@ fn paint_hud(state: &mut HudState, cfg: &GameModeConfig, target_hwnd: Option<isi
                     res.brush
                         .SetColor(&Rgba::new(14, 16, 20, bg_alpha).to_d2d());
                     res.rt.FillRoundedRectangle(&pill, &res.brush);
-                    res.brush
-                        .SetColor(&Rgba::new(255, 255, 255, 0.16).to_d2d());
+                    res.brush.SetColor(&Rgba::new(255, 255, 255, 0.16).to_d2d());
                     res.rt.DrawRoundedRectangle(&pill, &res.brush, 1.0, None);
                 }
                 HudStyle::MinimalText | HudStyle::SideCard => {}
@@ -2392,8 +2683,7 @@ fn paint_hud(state: &mut HudState, cfg: &GameModeConfig, target_hwnd: Option<isi
                 if idx > 0 {
                     if draw_dividers {
                         let dx = x - group_gap * 0.5;
-                        res.brush
-                            .SetColor(&Rgba::new(255, 255, 255, 0.13).to_d2d());
+                        res.brush.SetColor(&Rgba::new(255, 255, 255, 0.13).to_d2d());
                         res.rt.DrawLine(
                             pt(dx, div_pad_y),
                             pt(dx, bar_h - div_pad_y),
@@ -2526,14 +2816,16 @@ fn present_hud_window(
                 }
                 HudPosition::TopRight => (mon.2 - win_w - margin_px, mon.1 + top_pill_y),
                 HudPosition::BottomLeft => (mon.0 + margin_px, mon.3 - win_h - margin_px),
-                HudPosition::BottomCenter => {
-                    (mon.0 + (mon.2 - mon.0 - win_w) / 2, mon.3 - win_h - margin_px)
-                }
+                HudPosition::BottomCenter => (
+                    mon.0 + (mon.2 - mon.0 - win_w) / 2,
+                    mon.3 - win_h - margin_px,
+                ),
                 HudPosition::BottomRight => (mon.2 - win_w - margin_px, mon.3 - win_h - margin_px),
                 HudPosition::MiddleLeft => (mon.0 + margin_px, mon.1 + (mon.3 - mon.1 - win_h) / 2),
-                HudPosition::MiddleRight => {
-                    (mon.2 - win_w - margin_px, mon.1 + (mon.3 - mon.1 - win_h) / 2)
-                }
+                HudPosition::MiddleRight => (
+                    mon.2 - win_w - margin_px,
+                    mon.1 + (mon.3 - mon.1 - win_h) / 2,
+                ),
             };
             (bx + off_x_px, by + off_y_px)
         }
@@ -2652,11 +2944,7 @@ fn ensure_hud_state() -> bool {
 
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST
-                | WS_EX_TOOLWINDOW
-                | WS_EX_NOACTIVATE
-                | WS_EX_LAYERED
-                | WS_EX_TRANSPARENT,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
             cls,
             w!("MagicDeckGameHUD"),
             WS_POPUP,
@@ -2683,10 +2971,12 @@ fn ensure_hud_state() -> bool {
             visible: false,
             timer_ms: 0,
             anim_active: false,
-            track_active: false,
+            track_ms: 0,
+            last_track_change: None,
             fade_alpha: 0.0,
             last_anim_tick: None,
             last_cfg: None,
+            target: None,
             last_target_hwnd: None,
             cached_sample: CachedHudSample::default(),
             smoother: MetricSmoother::default(),
@@ -2701,11 +2991,18 @@ fn ensure_hud_state() -> bool {
 pub fn sync_now() {
     let cfg = app_profiles::read_config();
     let live = app_profiles::read_live_status();
-    let preview = PREVIEW_MODE.load(Ordering::SeqCst);
+    let mut preview = PREVIEW_MODE.load(Ordering::SeqCst);
+    if preview
+        && !crate::native::win32::is_single_instance_running("Local\\MagicDeckUiSingleInstance")
+    {
+        PREVIEW_MODE.store(false, Ordering::SeqCst);
+        invalidate_hud_samples();
+        preview = false;
+    }
     let hidden = MANUAL_HIDDEN.load(Ordering::SeqCst);
 
-    let want_hud = !hidden
-        && (preview || (cfg.hud_enabled && live.hud_wanted && live.active_exe.is_some()));
+    let want_hud =
+        !hidden && (preview || (cfg.hud_enabled && live.hud_wanted && live.active_exe.is_some()));
     let want_etw = !hidden
         && !preview
         && cfg.etw_enabled
@@ -2727,8 +3024,10 @@ pub fn sync_now() {
     }
 
     if !want_hud {
+        invalidate_hud_samples();
         gpu_load::release_cpu_freq_pdh();
         gpu_load::release_gpu_pdh();
+        crate::native::win32::note_gpu_consumer_idle();
         HUD.with(|c| {
             if let Some(s) = c.borrow_mut().as_mut() {
                 if s.timer_ms != 0 {
@@ -2749,13 +3048,34 @@ pub fn sync_now() {
     let desired_ms = app_profiles::normalize_hud_refresh_ms(cfg.hud_refresh_ms);
     HUD.with(|c| {
         if let Some(s) = c.borrow_mut().as_mut() {
+            let target = SampleTarget::from_live(&live, preview);
+            if s.target != Some(target) {
+                if s.target.is_some_and(|prev| prev.same_session(target)) {
+                    // Same game session recreated its HWND: rebind without hiding or resetting metrics.
+                    s.target = Some(target);
+                    s.last_target_hwnd = target.hwnd;
+                    s.last_sig = None;
+                } else {
+                    invalidate_hud_samples();
+                    // Never repaint another game's cache or interpolate its metrics.
+                    hide_hwnd(s);
+                    s.target = Some(target);
+                    s.last_cfg = None;
+                    s.last_target_hwnd = None;
+                    s.cached_sample = CachedHudSample::default();
+                }
+            }
             if s.timer_ms != desired_ms {
                 unsafe {
                     let _ = SetTimer(s.hwnd, TIMER_TICK, desired_ms, None);
                 }
                 s.timer_ms = desired_ms;
             }
-            sample_and_render_hud(s, &cfg, live.active_hwnd);
+            // Keep sync_now() non-blocking on the tray message loop: repaint immediately from cache if visible.
+            if s.visible {
+                paint_hud(s, &cfg, live.active_hwnd);
+            }
+            spawn_async_hud_sample(s.hwnd, cfg, target);
         }
     });
 }
@@ -2773,9 +3093,17 @@ pub fn invalidate_display_cache() {
 
 pub fn shutdown() {
     PREVIEW_MODE.store(false, Ordering::SeqCst);
+    invalidate_hud_samples();
+    if let Some((lock, cvar)) = HUD_SAMPLER.get() {
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.shutdown = true;
+        st.pending = None;
+        cvar.notify_one();
+    }
     game_fps_etw::stop();
     gpu_load::release_cpu_freq_pdh();
     gpu_load::release_gpu_pdh();
+    crate::native::win32::note_gpu_consumer_idle();
     HUD.with(|c| {
         if let Some(s) = c.borrow_mut().take() {
             if !s.hwnd.0.is_null() {
@@ -2803,6 +3131,10 @@ unsafe extern "system" fn hud_wnd_proc(
             let preview = PREVIEW_MODE.load(Ordering::SeqCst);
             let hidden = MANUAL_HIDDEN.load(Ordering::SeqCst);
             if hidden
+                || (preview
+                    && !crate::native::win32::is_single_instance_running(
+                        "Local\\MagicDeckUiSingleInstance",
+                    ))
                 || (!preview && !(cfg.hud_enabled && live.hud_wanted && live.active_exe.is_some()))
             {
                 sync_now();
@@ -2811,13 +3143,50 @@ unsafe extern "system" fn hud_wnd_proc(
                     .active_pid
                     .is_some_and(|pid| !app_profiles::is_process_alive(pid))
             {
-                std::thread::spawn(app_profiles::restore_baseline_if_active);
+                if let Some(pid) = live.active_pid {
+                    app_profiles::notify_process_exited(pid, live.generation);
+                }
             } else {
-                HUD.with(|c| {
-                    if let Some(s) = c.borrow_mut().as_mut() {
-                        sample_and_render_hud(s, &cfg, live.active_hwnd);
-                    }
-                });
+                // Keep sensor/PDH/EC sampling off the HUD paint/message thread (U04).
+                let target = SampleTarget::from_live(&live, preview);
+                if HUD.with(|c| c.borrow().as_ref().and_then(|s| s.target)) != Some(target) {
+                    sync_now();
+                } else {
+                    spawn_async_hud_sample(hwnd, cfg, target);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_GAME_HUD_SAMPLE_READY => {
+            let pending = PENDING_HUD_SAMPLE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some((sample_gen, sample, cfg, target)) = pending {
+                let current_cfg = app_profiles::read_config();
+                let live = app_profiles::read_live_status();
+                let preview = PREVIEW_MODE.load(Ordering::SeqCst);
+                let hidden = MANUAL_HIDDEN.load(Ordering::SeqCst);
+                let want_hud_now = preview
+                    || (current_cfg.hud_enabled && live.hud_wanted && live.active_exe.is_some());
+                let current_gen = HUD_SESSION_GEN.load(Ordering::SeqCst);
+                let current = SampleTarget::from_live(&live, preview);
+                if current.accepts(target, sample_gen, current_gen, hidden, want_hud_now) {
+                    HUD.with(|c| {
+                        if let Some(s) = c
+                            .borrow_mut()
+                            .as_mut()
+                            .filter(|s| s.target.is_some_and(|t| t.same_session(target)))
+                        {
+                            if s.target != Some(current) {
+                                s.target = Some(current);
+                                s.last_target_hwnd = current.hwnd;
+                                s.last_sig = None;
+                            }
+                            apply_hud_sample(s, &cfg, current.hwnd, sample);
+                        }
+                    });
+                }
             }
             LRESULT(0)
         }
@@ -2831,7 +3200,10 @@ unsafe extern "system" fn hud_wnd_proc(
                     let now = Instant::now();
                     let dt_ms = s
                         .last_anim_tick
-                        .map(|t| (now.saturating_duration_since(t).as_secs_f32() * 1000.0).clamp(1.0, 100.0))
+                        .map(|t| {
+                            (now.saturating_duration_since(t).as_secs_f32() * 1000.0)
+                                .clamp(1.0, 100.0)
+                        })
                         .unwrap_or(ANIM_INTERVAL_MS as f32);
                     s.last_anim_tick = Some(now);
                     let mut still_anim = s.smoother.advance(dt_ms);
@@ -2857,7 +3229,7 @@ unsafe extern "system" fn hud_wnd_proc(
                 if let Some(s) = c.borrow_mut().as_mut() {
                     if let Some(cfg) = s.last_cfg.clone() {
                         let target_hwnd = s.last_target_hwnd;
-                        paint_hud(s, &cfg, target_hwnd);
+                        track_hud(s, &cfg, target_hwnd);
                     } else {
                         stop_track_timer(s);
                     }
@@ -2873,6 +3245,46 @@ unsafe extern "system" fn hud_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fps_only_plan_does_not_request_any_hardware() {
+        let mut cfg = GameModeConfig::default();
+        for section in ["cpu", "gpu", "vram", "sys"] {
+            cfg.set_hud_section_enabled(section, false);
+        }
+        cfg.set_hud_section_enabled("fps", true);
+        cfg.set_hud_item_enabled("fps", "fps", true);
+        let plan = hud_sample_plan(&cfg);
+        assert!(plan.fps);
+        assert!(plan.sensors.is_empty());
+        assert!(!plan.cpu_temp_acpi && !plan.cpu_power && !plan.cpu_freq && !plan.cpu_voltage);
+    }
+
+    #[test]
+    fn ram_clock_and_temperature_source_choose_only_enabled_groups() {
+        let mut cfg = GameModeConfig::default();
+        for section in ["fps", "cpu", "gpu", "vram", "sys"] {
+            cfg.set_hud_section_enabled(section, false);
+        }
+        cfg.set_hud_section_enabled("sys", true);
+        cfg.set_hud_item_enabled("sys", "ram_pct", false);
+        cfg.set_hud_item_enabled("sys", "ram_used", false);
+        cfg.set_hud_item_enabled("sys", "clock", true);
+        assert!(hud_sample_plan(&cfg).sensors.is_empty());
+        cfg.set_hud_item_enabled("sys", "ram_pct", true);
+        assert!(hud_sample_plan(&cfg).sensors.ram);
+        cfg.set_hud_section_enabled("cpu", true);
+        for item in ["load", "freq", "power", "volt"] {
+            cfg.set_hud_item_enabled("cpu", item, false);
+        }
+        cfg.set_hud_item_enabled("cpu", "temp", true);
+        cfg.cpu_temp_source = CpuTempSource::Ec;
+        assert!(hud_sample_plan(&cfg).sensors.cpu_ec_temp);
+        cfg.cpu_temp_source = CpuTempSource::Acpi;
+        let plan = hud_sample_plan(&cfg);
+        assert!(plan.cpu_temp_acpi && !plan.sensors.cpu_ec_temp);
+        assert!(!plan.sensors.gpu && !plan.sensors.cpu_load);
+    }
 
     #[test]
     fn animated_metric_glides_and_converges_without_stalling() {
@@ -2936,7 +3348,12 @@ mod tests {
             let c = part_color(6, colored);
             assert_eq!(
                 (c.r, c.g, c.b, c.a),
-                (expected_green.r, expected_green.g, expected_green.b, expected_green.a)
+                (
+                    expected_green.r,
+                    expected_green.g,
+                    expected_green.b,
+                    expected_green.a
+                )
             );
         }
         let fps_only_cfg = GameModeConfig {
@@ -3011,6 +3428,78 @@ mod tests {
         assert_eq!(cells2[4].parts[1].text, "11401MHz");
     }
 
+    #[cfg(feature = "ui-winui")]
+    #[test]
+    fn cpu_frequency_animates_display_and_settles_at_exact_sample() {
+        for refresh in [250, 500, 1000, 2000] {
+            let mut cfg = GameModeConfig {
+                hud_refresh_ms: refresh,
+                ..Default::default()
+            };
+            cfg.move_hud_item("cpu", "freq", -2);
+            cfg.set_hud_item_enabled("cpu", "temp", false);
+            let mut sm = MetricSmoother::default();
+            let mut sample = CachedHudSample {
+                cpu_freq_mhz: Some(3710),
+                ..Default::default()
+            };
+            sm.ingest(&cfg, &sample, true);
+            assert!(!sm.is_animating());
+            let mut previous = 3710.0;
+            for next in [4291, 4299, 3587] {
+                sample.cpu_freq_mhz = Some(next);
+                sm.ingest(&cfg, &sample, true);
+                assert_eq!(sm.cpu_freq_mhz.value(), Some(previous));
+                assert!(sm.is_animating());
+                assert!(sm.advance(ANIM_INTERVAL_MS as f32));
+                let mid = sm.cpu_freq_mhz.value().unwrap();
+                let target = next as f32;
+                assert!(mid > previous.min(target) && mid < previous.max(target));
+                let cells = build_cells(&cfg, &sample, &sm);
+                let cpu = cells.iter().find(|c| c.label == "CPU").unwrap();
+                assert_eq!(cpu.parts[0].text, format!("{}MHz", mid.round() as u32));
+                assert!(!sm.advance(anim_duration_for_refresh(refresh)));
+                assert_eq!(sm.cpu_freq_mhz.value(), Some(target));
+                assert!(!sm.is_animating());
+                previous = target;
+            }
+        }
+    }
+
+    #[cfg(feature = "ui-winui")]
+    #[test]
+    fn cpu_frequency_retargets_without_jumps_and_respects_motion_and_sample_loss() {
+        let cfg = GameModeConfig::default();
+        let mut sm = MetricSmoother::default();
+        let mut sample = CachedHudSample {
+            cpu_freq_mhz: Some(3200),
+            ..Default::default()
+        };
+        sm.ingest(&cfg, &sample, true);
+        sample.cpu_freq_mhz = Some(4500);
+        sm.ingest(&cfg, &sample, true);
+        assert!(sm.advance(33.0));
+        let mid = sm.cpu_freq_mhz.value().unwrap();
+        sample.cpu_freq_mhz = Some(2700);
+        sm.ingest(&cfg, &sample, true);
+        assert_eq!(sm.cpu_freq_mhz.value(), Some(mid));
+        assert!(sm.advance(33.0));
+        assert!(sm.cpu_freq_mhz.value().unwrap() < mid);
+        sm.ingest(&cfg, &sample, false);
+        assert_eq!(sm.cpu_freq_mhz.value(), Some(2700.0));
+        assert!(!sm.is_animating());
+        sample.cpu_freq_mhz = Some(4100);
+        sm.ingest(&cfg, &sample, true);
+        sample.cpu_freq_mhz = None;
+        sm.ingest(&cfg, &sample, true);
+        assert_eq!(sm.cpu_freq_mhz.value(), None);
+        assert!(!sm.is_animating());
+        sample.cpu_freq_mhz = Some(3910);
+        sm.ingest(&cfg, &sample, true);
+        assert_eq!(sm.cpu_freq_mhz.value(), Some(3910.0));
+        assert!(!sm.is_animating());
+    }
+
     #[test]
     fn topstrip_feathered_shadow_falls_off_smoothly() {
         let peak = 0.56f32;
@@ -3021,17 +3510,46 @@ mod tests {
         let rad = 9.0f32;
 
         // Flush top inside text band reaches ~peak alpha with no top gap.
-        let top_mid = eval_topstrip_shadow_alpha(300.0, 2.0, core_l, core_r, core_b, rad, sigma, peak);
+        let top_mid =
+            eval_topstrip_shadow_alpha(300.0, 2.0, core_l, core_r, core_b, rad, sigma, peak);
         assert!(top_mid > 0.54 && top_mid <= peak);
 
         // At core bottom edge, Gaussian feather is ~half peak.
-        let edge_b = eval_topstrip_shadow_alpha(300.0, core_b, core_l, core_r, core_b, rad, sigma, peak);
+        let edge_b =
+            eval_topstrip_shadow_alpha(300.0, core_b, core_l, core_r, core_b, rad, sigma, peak);
         assert!((edge_b - peak * 0.5).abs() < 0.03, "edge_b={edge_b}");
 
         // Monotonic fade-out downward to exact 0 before layered window bottom.
-        let below1 = eval_topstrip_shadow_alpha(300.0, core_b + 6.0, core_l, core_r, core_b, rad, sigma, peak);
-        let below2 = eval_topstrip_shadow_alpha(300.0, core_b + 12.0, core_l, core_r, core_b, rad, sigma, peak);
-        let bottom = eval_topstrip_shadow_alpha(300.0, core_b + 17.0, core_l, core_r, core_b, rad, sigma, peak);
+        let below1 = eval_topstrip_shadow_alpha(
+            300.0,
+            core_b + 6.0,
+            core_l,
+            core_r,
+            core_b,
+            rad,
+            sigma,
+            peak,
+        );
+        let below2 = eval_topstrip_shadow_alpha(
+            300.0,
+            core_b + 12.0,
+            core_l,
+            core_r,
+            core_b,
+            rad,
+            sigma,
+            peak,
+        );
+        let bottom = eval_topstrip_shadow_alpha(
+            300.0,
+            core_b + 17.0,
+            core_l,
+            core_r,
+            core_b,
+            rad,
+            sigma,
+            peak,
+        );
         assert!(edge_b > below1 && below1 > below2 && below2 > bottom);
         assert_eq!(bottom, 0.0);
 
@@ -3041,8 +3559,73 @@ mod tests {
             0.0
         );
         assert_eq!(
-            eval_topstrip_shadow_alpha(core_r + 17.0, 10.0, core_l, core_r, core_b, rad, sigma, peak),
+            eval_topstrip_shadow_alpha(
+                core_r + 17.0,
+                10.0,
+                core_l,
+                core_r,
+                core_b,
+                rad,
+                sigma,
+                peak
+            ),
             0.0
         );
+    }
+
+    #[test]
+    fn hud_visible_target_switch_rejects_old_sample() {
+        let a = SampleTarget {
+            pid: Some(21),
+            hwnd: Some(8),
+            preview: false,
+            session: 9,
+        };
+        let rebound = SampleTarget { hwnd: Some(9), ..a };
+        assert!(a.same_session(rebound));
+        assert!(rebound.accepts(a, 8, 8, false, true));
+
+        for b in [
+            SampleTarget { pid: Some(22), ..a },
+            SampleTarget { preview: true, ..a },
+            SampleTarget { session: 10, ..a },
+        ] {
+            assert!(!a.same_session(b));
+            assert!(!b.accepts(a, 8, 8, false, true)); // before the queued sync
+            assert!(!b.accepts(a, 8, 9, false, true));
+            assert!(b.accepts(b, 9, 9, false, true));
+        }
+    }
+
+    #[test]
+    fn adaptive_track_interval_matches_window_state() {
+        assert_eq!(desired_track_interval_ms(false, false, false, true), 0);
+        assert_eq!(desired_track_interval_ms(true, false, false, true), 0);
+        assert_eq!(
+            desired_track_interval_ms(true, true, true, true),
+            TRACK_MINIMIZED_MS
+        );
+        assert_eq!(
+            desired_track_interval_ms(true, true, true, false),
+            TRACK_MINIMIZED_MS
+        );
+        assert_eq!(
+            desired_track_interval_ms(true, true, false, true),
+            TRACK_ACTIVE_MS
+        );
+        assert_eq!(
+            desired_track_interval_ms(true, true, false, false),
+            TRACK_IDLE_MS
+        );
+    }
+
+    #[test]
+    fn hud_sample_acceptance_rejects_stale_or_hidden_samples() {
+        assert!(should_accept_hud_sample(5, 5, false, true));
+        assert!(!should_accept_hud_sample(4, 5, false, true));
+        assert!(!should_accept_hud_sample(6, 5, false, true));
+        assert!(!should_accept_hud_sample(5, 5, true, true));
+        assert!(!should_accept_hud_sample(5, 5, false, false));
+        assert!(!should_accept_hud_sample(4, 5, true, false));
     }
 }

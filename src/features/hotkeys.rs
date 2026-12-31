@@ -11,14 +11,14 @@ const PRESS_CAMERA: u32 = 0x288;
 const PRESS_WIFI: u32 = 0x289; // 649 (F9ID in Huawei OSD_Daemon)
 const PRESS_F10: u32 = 0x28A;
 const PRESS_F11: u32 = 0x28B;
-const WIN_KEY_ON: u32 = 0x28C;  // 652 (F3ID_EN / IDS_OSD_WIN_KEY_ON)
+const WIN_KEY_ON: u32 = 0x28C; // 652 (F3ID_EN / IDS_OSD_WIN_KEY_ON)
 const WIN_KEY_OFF: u32 = 0x28D; // 653 (F3ID_NO / IDS_OSD_WIN_KEY_OFF)
 const PRESS_SNIP: u32 = 0x28E;
 
-const PD_ERROR: u32 = 0x293;            // 659 (wrong USB-C port for charging)
-const VIDEO_OUT_ERROR: u32 = 0x294;     // 660 (USB-C port without video output)
-const UNSTANDARD_CHARGER: u32 = 0x296;  // 662 (low-wattage / non-standard charger)
-const PD_ERROR_TBT: u32 = 0x2C2;        // 706 (Thunderbolt PD port error)
+const PD_ERROR: u32 = 0x293; // 659 (wrong USB-C port for charging)
+const VIDEO_OUT_ERROR: u32 = 0x294; // 660 (USB-C port without video output)
+const UNSTANDARD_CHARGER: u32 = 0x296; // 662 (low-wattage / non-standard charger)
+const PD_ERROR_TBT: u32 = 0x2C2; // 706 (Thunderbolt PD port error)
 
 const TOUCHPAD_ON: u32 = 0x283;
 const TOUCHPAD_OFF: u32 = 0x2A3;
@@ -30,16 +30,16 @@ const LIGHT_AUTO: u32 = 0x2B4;
 
 const CAMERA_REMOVED: u32 = 0x2E0;
 const CAMERA_ATTACHED: u32 = 0x2E1;
-const HUAWEI_CAMERA_ON: u32 = 0x2BC;  // 700 (CAMERA_ID_ON in Huawei OSD_Daemon)
+const HUAWEI_CAMERA_ON: u32 = 0x2BC; // 700 (CAMERA_ID_ON in Huawei OSD_Daemon)
 const HUAWEI_CAMERA_OFF: u32 = 0x2BD; // 701 (CAMERA_ID_OFF in Huawei OSD_Daemon)
 
 const PERF_OFF: u32 = 0x2A0;
 const PERF_ON: u32 = 0x2A1;
 const PERF_SWITCH_UNSTANDARD: u32 = 0x2A5; // 677 (PERF_ID_SWITCH_UNSTANDRAD)
-const PERF_SWITCH_FAILED: u32 = 0x2A6;     // 678 (PERF_ID_SWITCH_FALED)
+const PERF_SWITCH_FAILED: u32 = 0x2A6; // 678 (PERF_ID_SWITCH_FALED)
 const PERF_HUNTER: u32 = 0x2A8;
 
-const REFRESH_TOGGLE: u32 = 0x2A7;        // 679 (REFRESH_RATE in HONOR OSD_Daemon)
+const REFRESH_TOGGLE: u32 = 0x2A7; // 679 (REFRESH_RATE in HONOR OSD_Daemon)
 const HUAWEI_REFRESH_TOGGLE: u32 = 0x2C0; // 704 (REFR_ID_RATE_CHANGE in Huawei OSD_Daemon)
 
 static DEBOUNCE: OnceLock<Mutex<std::collections::HashMap<u32, Instant>>> = OnceLock::new();
@@ -67,8 +67,8 @@ fn should_handle(code: u32, min_ms: u64) -> bool {
 pub fn is_legacy_f11_f12_model(product_name: &str) -> bool {
     let up = product_name.trim().to_ascii_uppercase();
     const PREFIXES: &[&str] = &[
-        "HBB-", "KPL-", "MACH-", "NBL-", "BOH-", "BOD-", "BBR-", "HLY-", "HLYL-",
-        "LYL-", "HYM-", "MRC-", "WT-W", "WRT-", "WRTB-", "KLVC-", "KLVL-",
+        "HBB-", "KPL-", "MACH-", "NBL-", "BOH-", "BOD-", "BBR-", "HLY-", "HLYL-", "LYL-", "HYM-",
+        "MRC-", "WT-W", "WRT-", "WRTB-", "KLVC-", "KLVL-",
     ];
     PREFIXES.iter().any(|p| up.starts_with(p))
 }
@@ -79,11 +79,9 @@ pub fn f11_f12_supported() -> bool {
     if registry::read_hkcu_flag(H_SUPER_KEY, "Keys.F11F12Seen").unwrap_or(false) {
         return true;
     }
-    let product = registry::read_hklm_string(
-        r"HARDWARE\DESCRIPTION\System\BIOS",
-        "SystemProductName",
-    )
-    .unwrap_or_default();
+    let product =
+        registry::read_hklm_string(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemProductName")
+            .unwrap_or_default();
     !is_legacy_f11_f12_model(&product)
 }
 
@@ -191,6 +189,76 @@ where
     *guard = Some(spawn_bios_key_listener(use_cb));
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum PerfHotkeyRoute {
+    IgnoreEcho,
+    InGame {
+        show_osd: bool,
+        record_manual_override: bool,
+    },
+    Normal {
+        update_ac_pref: bool,
+        show_osd: bool,
+    },
+}
+
+fn route_perf_hotkey(is_echo: bool, in_game: bool, from_unplug: bool) -> PerfHotkeyRoute {
+    if is_echo {
+        return PerfHotkeyRoute::IgnoreEcho;
+    }
+    if in_game {
+        PerfHotkeyRoute::InGame {
+            show_osd: !from_unplug,
+            record_manual_override: !from_unplug,
+        }
+    } else {
+        PerfHotkeyRoute::Normal {
+            update_ac_pref: !from_unplug,
+            show_osd: !from_unplug,
+        }
+    }
+}
+
+fn handle_perf_hotkey(mode: &str, cb: &dyn Fn()) {
+    let is_echo = performance_mode::is_recent_ephemeral_mode_write(mode);
+    // If BIOS dropped to Smart because charger was unplugged, preserve AC preference
+    // and let the unplug OSD speak without clobbering it.
+    let from_unplug = mode == "Smart" && performance_mode::is_recent_unplug_or_battery();
+    let in_game = crate::features::app_profiles::is_game_session_active();
+    match route_perf_hotkey(is_echo, in_game, from_unplug) {
+        PerfHotkeyRoute::IgnoreEcho => {
+            crate::maintenance::logger::info(&format!(
+                "Hotkeys: ignored BIOS echo for ephemeral performance mode {mode}"
+            ));
+        }
+        PerfHotkeyRoute::InGame {
+            show_osd,
+            record_manual_override,
+        } => {
+            performance_mode::store_state(mode, false);
+            if record_manual_override {
+                crate::features::app_profiles::notify_manual_override(
+                    crate::features::app_profiles::ManualOverrideField::PerformanceMode,
+                );
+            }
+            if show_osd {
+                show_perf_osd(mode);
+            }
+            crate::reactor::notify_ui_refresh_only();
+        }
+        PerfHotkeyRoute::Normal {
+            update_ac_pref,
+            show_osd,
+        } => {
+            performance_mode::store_state(mode, update_ac_pref);
+            if show_osd {
+                show_perf_osd(mode);
+            }
+            cb();
+        }
+    }
+}
+
 fn spawn_bios_key_listener(cb: std::sync::Arc<dyn Fn() + Send + Sync>) -> wmi::OemWmiWatcher {
     wmi::watch_oem_wmi_events(move |code| {
         if !win32::is_active_console_session()
@@ -284,10 +352,8 @@ fn spawn_bios_key_listener(cb: std::sync::Arc<dyn Fn() + Send + Sync>) -> wmi::O
                 cb();
             }
             LIGHT_BRIGHT if should_handle(LIGHT_BRIGHT, 150) => {
-                let _ =
-                    registry::write_hkcu_string(H_SUPER_KEY, "Light.Current", Some("Bright"));
-                let _ =
-                    registry::write_hkcu_string(H_SUPER_KEY, "Light.Chosen", Some("Bright"));
+                let _ = registry::write_hkcu_string(H_SUPER_KEY, "Light.Current", Some("Bright"));
+                let _ = registry::write_hkcu_string(H_SUPER_KEY, "Light.Chosen", Some("Bright"));
                 let _ = registry::write_hkcu_string(H_SUPER_KEY, "Light.Emulated", None);
                 crate::features::keyboard_light::note_manual_override();
                 osd_window::post_popup(
@@ -340,42 +406,55 @@ fn spawn_bios_key_listener(cb: std::sync::Arc<dyn Fn() + Send + Sync>) -> wmi::O
                 run_binding(&act, cmd.as_deref());
             }
             PERF_OFF if should_handle(PERF_OFF, 120) => {
-                // If BIOS dropped to Smart because charger was unplugged, preserve AC preference
-                // and let the unplug OSD speak without clobbering it.
-                let from_unplug = performance_mode::is_recent_unplug_or_battery();
-                performance_mode::store_state("Smart", !from_unplug);
-                if !from_unplug {
-                    show_perf_osd("Smart");
-                }
-                cb();
+                handle_perf_hotkey("Smart", cb.as_ref());
             }
             PERF_ON if should_handle(PERF_ON, 120) => {
-                performance_mode::store_state("Performance", true);
-                show_perf_osd("Performance");
-                cb();
+                handle_perf_hotkey("Performance", cb.as_ref());
             }
             PERF_HUNTER if should_handle(PERF_HUNTER, 120) => {
-                performance_mode::store_state("Hunter", true);
-                show_perf_osd("Hunter");
-                cb();
+                handle_perf_hotkey("Hunter", cb.as_ref());
             }
-            PERF_SWITCH_FAILED | PERF_SWITCH_UNSTANDARD if should_handle(PERF_SWITCH_FAILED, 250) => {
+            PERF_SWITCH_FAILED | PERF_SWITCH_UNSTANDARD
+                if should_handle(PERF_SWITCH_FAILED, 250) =>
+            {
                 let _ = performance_mode::sync_from_bios();
                 show_perf_fail_osd();
                 cb();
             }
             REFRESH_TOGGLE | HUAWEI_REFRESH_TOGGLE if should_handle(REFRESH_TOGGLE, 250) => {
-                if let Ok(hz) = display::cycle_refresh_rate() {
-                    let hzs = hz.to_string();
-                    osd_window::post_popup_sized(
-                        PopupIcon::RefreshRate,
-                        t("Refresh rate"),
-                        Some(tf("{0} Hz", &[&hzs])),
-                        None,
-                        Some(280.0),
-                    );
+                if crate::features::app_profiles::is_game_session_active() {
+                    if let Some(hz) = win32::get_built_in_display_info()
+                        .and_then(|info| {
+                            display::next_refresh_rate(&info.available_hz, info.current_hz)
+                        })
+                        .filter(|&next| display::set_refresh_rate_ephemeral(next).is_ok())
+                    {
+                        crate::features::app_profiles::notify_manual_override(
+                            crate::features::app_profiles::ManualOverrideField::RefreshRate,
+                        );
+                        let hzs = hz.to_string();
+                        osd_window::post_popup_sized(
+                            PopupIcon::RefreshRate,
+                            t("Refresh rate"),
+                            Some(tf("{0} Hz", &[&hzs])),
+                            None,
+                            Some(280.0),
+                        );
+                    }
+                    crate::reactor::notify_ui_refresh_only();
+                } else {
+                    if let Ok(hz) = display::cycle_refresh_rate() {
+                        let hzs = hz.to_string();
+                        osd_window::post_popup_sized(
+                            PopupIcon::RefreshRate,
+                            t("Refresh rate"),
+                            Some(tf("{0} Hz", &[&hzs])),
+                            None,
+                            Some(280.0),
+                        );
+                    }
+                    cb();
                 }
-                cb();
             }
             WIN_KEY_ON if should_handle(WIN_KEY_ON, 250) => {
                 osd_window::post_popup(PopupIcon::Info, t("Win key enabled"), None, None);
@@ -459,7 +538,9 @@ pub fn run_binding(action: &str, custom_command: Option<&str>) {
         let _ = display::set_external_only(next);
         return;
     }
-    if action.eq_ignore_ascii_case("clipboardsidebar") || action.eq_ignore_ascii_case("winclipboard") {
+    if action.eq_ignore_ascii_case("clipboardsidebar")
+        || action.eq_ignore_ascii_case("winclipboard")
+    {
         let _ = win32::trigger_win_v();
         return;
     }
@@ -541,11 +622,26 @@ mod tests {
 
     #[test]
     fn resolves_hotkey_action_targets_and_rejects_blank_custom() {
-        assert_eq!(resolve_action_target("calculator", None), Some("calculator:"));
-        assert_eq!(resolve_action_target("TaskManager", None), Some("taskmgr.exe"));
-        assert_eq!(resolve_action_target("snipping", None), Some("ms-screenclip:"));
-        assert_eq!(resolve_action_target("settings", None), Some("ms-settings:"));
-        assert_eq!(resolve_action_target("explorer", None), Some("explorer.exe"));
+        assert_eq!(
+            resolve_action_target("calculator", None),
+            Some("calculator:")
+        );
+        assert_eq!(
+            resolve_action_target("TaskManager", None),
+            Some("taskmgr.exe")
+        );
+        assert_eq!(
+            resolve_action_target("snipping", None),
+            Some("ms-screenclip:")
+        );
+        assert_eq!(
+            resolve_action_target("settings", None),
+            Some("ms-settings:")
+        );
+        assert_eq!(
+            resolve_action_target("explorer", None),
+            Some("explorer.exe")
+        );
         assert_eq!(
             resolve_action_target("custom", Some("  notepad.exe  ")),
             Some("notepad.exe")
@@ -588,9 +684,53 @@ mod tests {
             HUAWEI_REFRESH_TOGGLE,
         ];
         let unique: std::collections::HashSet<u32> = codes.iter().copied().collect();
-        assert_eq!(unique.len(), codes.len(), "Duplicate WMI event code detected");
+        assert_eq!(
+            unique.len(),
+            codes.len(),
+            "Duplicate WMI event code detected"
+        );
         assert_eq!(PRESS_WIFI, 0x289);
         assert_eq!(PERF_SWITCH_FAILED, 0x2A6);
         assert_eq!(HUAWEI_REFRESH_TOGGLE, 0x2C0);
+    }
+
+    #[test]
+    fn routes_perf_hotkeys_for_echo_ingame_and_desktop() {
+        assert_eq!(
+            route_perf_hotkey(true, false, false),
+            PerfHotkeyRoute::IgnoreEcho
+        );
+        assert_eq!(
+            route_perf_hotkey(true, true, true),
+            PerfHotkeyRoute::IgnoreEcho
+        );
+        assert_eq!(
+            route_perf_hotkey(false, true, false),
+            PerfHotkeyRoute::InGame {
+                show_osd: true,
+                record_manual_override: true,
+            }
+        );
+        assert_eq!(
+            route_perf_hotkey(false, true, true),
+            PerfHotkeyRoute::InGame {
+                show_osd: false,
+                record_manual_override: false,
+            }
+        );
+        assert_eq!(
+            route_perf_hotkey(false, false, false),
+            PerfHotkeyRoute::Normal {
+                update_ac_pref: true,
+                show_osd: true
+            }
+        );
+        assert_eq!(
+            route_perf_hotkey(false, false, true),
+            PerfHotkeyRoute::Normal {
+                update_ac_pref: false,
+                show_osd: false
+            }
+        );
     }
 }
