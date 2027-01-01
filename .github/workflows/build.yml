@@ -160,11 +160,10 @@ jobs:
 
             提供单个可自安装 `MagicDeck.exe` 与 `SHA256SUMS.txt` 校验文件（自动更新执行严格 SHA-256 fail-closed 校验）：
 
-            - **自动深浅主题切换（SolarSwitch P5）**：支持本机日出/日落计算（结合 WinRT 定位）与固定时间调度、推迟 1 小时 / 跳过本次 / 重置默认、鼠标光标随深浅模式自动切换，支持简体中文 / English / Русский；修复 `Hold` 期间 `manual_pending` 跨周期泄漏、瞬态定位错误误降级权限及长光标方案截断问题。
-            - **Windows 安全中心集成**：按需查询 WSC / Microsoft Defender / 防火墙健康状态并提供快捷入口，不捆绑第三方杀毒引擎或后台轮询守护；修复 `MpCmdRun.exe` 管道死锁、非 UTF-8 输出乱码与排除项边界校验。
-            - **8 区域 NT 内存清理引擎**：参考 Mem Reduct 架构以纯 Rust 重写 8 区域 Windows NT 内核清理管线，补齐关键系统与反作弊进程保护名单，并在游戏期手动整理时自动保护当前游戏进程树。
-            - **游戏模式后端仲裁与悬浮窗增强**：引入 `GameBoost > GameThrottle` 租约仲裁、游戏内手动改动识别与有序退出恢复、仅游戏模式生效的 NVIDIA P0 超频读回校验与 `NvAPI_Unload` 安全卸载、支持加权 CPU 频率与系统统计的增强型悬浮窗（热重绑与 32 位测试帧过滤），以及可逆且崩溃可恢复的 Xbox 按需捕获基线。
-            - **WinUI 3 与稳定性加固**：统一原生动态宽度 `ComboBox`、补全动态 `Accent` 按钮圆角重建；优化托盘菜单响应与开机自启可靠性；修复双显 MUX 切换竞态、离电 HDMI 占用漏检、`list_power_schemes()` 内存对齐 UB、电源策略恢复前误清快照、弹窗拦截通配符防绕过与 30s PID 复用校验、安装覆盖失败自动回滚 `.old` 及配置备份大小写无关过滤。
+            - **电源切换串行化与显示刷新率稳定性**：新增跨进程 `Local\MagicDeckPowerTransition` 互斥锁，统一串行化电源叠加层、睿频/核显电源/自适应亮度、刷新率变更与智能显卡热插拔；`set_display_refresh_rate_with_flags` 在几何尺寸/位深大于 0 时显式附带 `DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL`；`apply_refresh_for_power_source` 增加目标比对与单次 500 ms 重试；离电解锁（`WTS_SESSION_UNLOCK`）延迟 400 ms 重新对齐刷新率。
+            - **智能显卡（Smart GPU）与冷启动/恢复时序**：新增 `sync_for_power_source_sync` 与 `note_deferred_power_unplug`，在 `apply_mode("Smart")` 与 AC/DC 切换稳定后重新对齐刷新率，并在游戏模式期间安全延后离电独显断电；`--apply-startup` 解耦插电/离电启动顺序，离电先对齐显卡与刷新率再执行 WMI 查询，线程启动失败时回退内联等待。
+            - **性能与狂战模式写入校验及队列化**：`write_bios_mode_verified` 增加读回校验与单次 120 ms 重试，切入狂战后等待 180 ms 下发 SPPM 档位并向上传递档位错误；Fn+P 插电切入狂战时自动补发已保存档位；AC 恢复仅在报错时重试最多 3 次；主窗口合并性能模式与档位写入为单一顺序队列（`md-perf-write`），托盘与主窗口失败时统一弹出 `PowerFail` OSD。
+            - **Win32 与 PnP 通用增强**：新增基于 `PowerReadFriendlyName` 的 `read_power_scheme_name` 与 `power_scheme_exists`；`set_class_devices_by_friendly_name` 同步匹配 `SPDRP_FRIENDLYNAME` 与 `SPDRP_DEVICEDESC`。
 
             ---
 
@@ -172,11 +171,10 @@ jobs:
 
             Ships a self-installing `MagicDeck.exe` alongside `SHA256SUMS.txt` (required by the fail-closed SHA-256 auto-updater):
 
-            - **Auto Theme (SolarSwitch P5)**: Local sunrise/sunset calculation with WinRT geolocation and fixed schedules, 1-hour postpone / skip-once / reset controls, light/dark cursor scheme switching, and EN/ZH/RU localization. Fixes `manual_pending` carryover across `Hold` cycles, transient geolocation permission downgrades, and long cursor scheme truncation.
-            - **Windows Security Center**: On-demand WSC / Defender / Firewall health view and quick links without any bundled AV engine or background polling daemon. Fixes `MpCmdRun.exe` pipe deadlocks, non-UTF-8 output decoding, and exclusion path validation.
-            - **8-Region NT Memory Cleaner**: Independently implemented Rust 8-region Windows NT kernel purge pipeline (inspired by Mem Reduct) with system/anti-cheat exclusions and automatic game-tree protection during in-game trims.
-            - **Game Mode Backend & Enhanced HUD**: Adds `GameBoost > GameThrottle` lease arbitration, in-game manual override detection, ordered exit recovery, game-mode-only NVIDIA P0 OC with readback verification and safe `NvAPI_Unload`, enhanced HUD with weighted CPU frequency and system stats (plus hot rebind and 32-bit test-frame filtering), and crash-recoverable Xbox capture toggles.
-            - **WinUI 3 & Pre-GA Hardening**: Native dynamic-width `ComboBox` controls, consistent dynamic `Accent` button corner radii, faster tray menus, reliable autostart, and fixes across GPU MUX switching, DC HDMI detection, `list_power_schemes()` alignment, power-policy snapshot restoration, popup wildcard/PID-reuse checks, installer `.old` rollback, and case-insensitive backup filtering.
+            - **Power Transition Serialization & Refresh Rate Stability**: Added the cross-process `Local\MagicDeckPowerTransition` mutex across power overlay, turbo/iGPU/adaptive-brightness, refresh-rate, and Smart GPU transitions; included `DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL` alongside `DM_DISPLAYFREQUENCY` when geometry/bpp > 0; added mismatch checks and a single 500 ms retry to `apply_refresh_for_power_source`; reconciled DC refresh rate 400 ms after `WTS_SESSION_UNLOCK` when unprotected by Game Mode.
+            - **Smart GPU & Startup/Resume Ordering**: Added `sync_for_power_source_sync` and `note_deferred_power_unplug`, reconciled refresh rates after Smart GPU settle on both AC and DC, deferred dGPU unplug during Game Mode, decoupled AC and DC startup paths in `--apply-startup` (aligning dGPU/refresh before slow WMI reads on battery), and added an inline wait fallback if `md-startup-wait` cannot spawn.
+            - **Performance & Hunter Mode Verification and Queueing**: Added BIOS readback verification with a single 120 ms retry in `write_bios_mode_verified`, waited 180 ms before Hunter SPPM gear writes and propagated gear errors, reapplied saved Hunter gear on Fn+P AC Hunter switches, bounded AC restore retries (up to 3 attempts on error), and serialized UI/tray mode and gear writes through a single `md-perf-write` queue with `PowerFail` OSD feedback.
+            - **Win32 & PnP Helpers**: Added S0ix-safe `read_power_scheme_name` and `power_scheme_exists` helpers via `PowerReadFriendlyName`, and matched `SPDRP_DEVICEDESC` alongside `SPDRP_FRIENDLYNAME` in `set_class_devices_by_friendly_name`.
           fail_on_unmatched_files: true
           files: |
             dist/MagicDeck.exe

@@ -4,7 +4,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Disable_DevNode, CM_Enable_DevNode, CM_Get_DevNode_Status, SetupDiDestroyDeviceInfoList,
     SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceRegistryPropertyW,
     CM_DEVNODE_STATUS_FLAGS, CM_DISABLE_UI_NOT_OK, CM_PROB, CR_SUCCESS, DIGCF_PRESENT, DN_STARTED,
-    SPDRP_FRIENDLYNAME, SPDRP_HARDWAREID, SP_DEVINFO_DATA,
+    SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME, SPDRP_HARDWAREID, SP_DEVINFO_DATA,
 };
 use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
 
@@ -110,8 +110,21 @@ pub fn set_class_devices_by_hardware_id(
     }
 }
 
-/// Enables or disables present devices in `class_guid` whose `SPDRP_FRIENDLYNAME` matches any entry
-/// in `friendly_names` (case-insensitive) when current started state differs from `enable`.
+fn matches_device_names(
+    friendly: Option<&[String]>,
+    desc: Option<&[String]>,
+    targets: &[&str],
+) -> bool {
+    friendly
+        .into_iter()
+        .chain(desc)
+        .flatten()
+        .any(|n| targets.iter().any(|t| n.eq_ignore_ascii_case(t)))
+}
+
+/// Enables or disables present devices in `class_guid` whose `SPDRP_FRIENDLYNAME` or
+/// `SPDRP_DEVICEDESC` matches any entry in `friendly_names` (case-insensitive) when current
+/// started state differs from `enable`.
 pub fn set_class_devices_by_friendly_name(
     class_guid: &GUID,
     friendly_names: &[&str],
@@ -136,13 +149,9 @@ pub fn set_class_devices_by_friendly_name(
             break;
         }
         index += 1;
-        let Some(names) = read_property_utf16(set.0, &data, SPDRP_FRIENDLYNAME) else {
-            continue;
-        };
-        let is_match = names
-            .iter()
-            .any(|n| friendly_names.iter().any(|t| n.eq_ignore_ascii_case(t)));
-        if !is_match {
+        let friendly = read_property_utf16(set.0, &data, SPDRP_FRIENDLYNAME);
+        let desc = read_property_utf16(set.0, &data, SPDRP_DEVICEDESC);
+        if !matches_device_names(friendly.as_deref(), desc.as_deref(), friendly_names) {
             continue;
         }
         let mut status = CM_DEVNODE_STATUS_FLAGS(0);
@@ -164,4 +173,30 @@ pub fn set_class_devices_by_friendly_name(
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_friendly_or_device_desc_case_insensitively() {
+        let targets = ["Virtual Display Adapter", "USB Audio Device"];
+
+        let vdisp_desc = vec!["virtual display adapter".to_string()];
+        let audio_desc = vec!["USB Audio Device".to_string()];
+        let other_desc = vec!["Integrated Display Adapter".to_string()];
+        let vdisp_friendly = vec!["Virtual Display Adapter".to_string()];
+
+        assert!(matches_device_names(None, Some(&vdisp_desc), &targets));
+        assert!(matches_device_names(None, Some(&audio_desc), &targets));
+        assert!(matches_device_names(Some(&vdisp_friendly), None, &targets));
+        assert!(matches_device_names(
+            Some(&other_desc),
+            Some(&audio_desc),
+            &targets
+        ));
+        assert!(!matches_device_names(None, Some(&other_desc), &targets));
+        assert!(!matches_device_names(None, None, &targets));
+    }
 }

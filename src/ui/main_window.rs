@@ -21,6 +21,7 @@ use crate::state::{
 use super::snapshot_policy::{RefreshKind, choose_refresh};
 use crate::ui::osd_window;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -270,7 +271,7 @@ pub enum MainMsg {
     CustomChargeDone(Result<String, String>),
     CustomChargeDeleted(String, Result<bool, String>),
     HunterGear(u8),
-    HunterGearDone(Result<(), String>),
+    HunterGearDone { gear: u8, res: Result<(), String> },
     SetRamTrimTier(u8),
     RunRamTrim(u8),
     RamTrimDone(Result<crate::features::memory_trim::MemoryTrimReport, String>),
@@ -343,6 +344,12 @@ pub enum MainMsg {
     AutoDismissInfo(u64),
 }
 
+#[derive(Clone, Copy)]
+enum PerformanceWrite {
+    Mode(&'static str),
+    HunterGear(u8),
+}
+
 /// A snapshot becomes accessible only after bootstrap succeeds. The loading
 /// view never presents hardware controls; update guards all messages until
 /// the real snapshot arrives.
@@ -404,6 +411,8 @@ pub struct MainWindow {
     custom_charge_name_draft: String,
     charge_writes_pending: u32,
     performance_writes_pending: u32,
+    performance_write_queue: VecDeque<PerformanceWrite>,
+    performance_write_active: bool,
     ram_trimming: bool,
     oem_osd_busy: bool,
     cleaner_state: super::cleaner_page::CleanerState,
@@ -566,6 +575,8 @@ impl Component for MainWindow {
             custom_charge_name_draft,
             charge_writes_pending: 0,
             performance_writes_pending: 0,
+            performance_write_queue: VecDeque::new(),
+            performance_write_active: false,
             ram_trimming: false,
             oem_osd_busy: false,
             cleaner_state: Default::default(),
@@ -1302,13 +1313,12 @@ impl Component for MainWindow {
                 self.snap.performance.honor_mode = val.to_string();
                 self.snap.performance.ac_preferred_mode = val.to_string();
                 self.error = None;
-                let done = ctx.completion();
-                std::thread::spawn(move || {
-                    let res = privileged::run_action("performance-mode", val, true);
-                    let _ = done.complete(MainMsg::PerfModeDone { mode: val, res });
-                });
+                self.performance_write_queue
+                    .push_back(PerformanceWrite::Mode(val));
+                self.start_next_performance_write(ctx);
             }
             MainMsg::PerfModeDone { mode, res } => {
+                self.performance_write_active = false;
                 self.performance_writes_pending = self.performance_writes_pending.saturating_sub(1);
                 match res {
                     Ok(()) => {
@@ -1325,9 +1335,20 @@ impl Component for MainWindow {
                             Some(300.0),
                         );
                         self.error = Some(msg);
+                        if mode == "Hunter" {
+                            while matches!(
+                                self.performance_write_queue.front(),
+                                Some(PerformanceWrite::HunterGear(_))
+                            ) {
+                                self.performance_write_queue.pop_front();
+                                self.performance_writes_pending =
+                                    self.performance_writes_pending.saturating_sub(1);
+                            }
+                        }
                     }
                 }
                 self.refresh(ctx);
+                self.start_next_performance_write(ctx);
             }
             MainMsg::TogglePerfRestoreOnAc(on) => {
                 if let Err(e) = crate::features::performance_mode::set_restore_on_ac(on) {
@@ -1338,7 +1359,7 @@ impl Component for MainWindow {
                 }
             }
             MainMsg::WinPowerMode(val) => {
-                if let Err(e) = win32::set_power_overlay_mode(val) {
+                if let Err(e) = crate::features::power_tuning::set_power_overlay_mode_guarded(val) {
                     self.error = Some(e);
                 } else {
                     self.error = None;
@@ -1776,24 +1797,42 @@ impl Component for MainWindow {
                 let g = gear.clamp(1, 5);
                 self.snap.performance.hunter_gear = g;
                 self.performance_writes_pending = self.performance_writes_pending.saturating_add(1);
-                let arg = g.to_string();
-                let done = ctx.completion();
-                std::thread::spawn(move || {
-                    let res = privileged::run_action("hunter-gear", &arg, true);
-                    let _ = done.complete(MainMsg::HunterGearDone(res));
-                });
-                osd_window::post_popup_dots(
-                    osd_window::PopupIcon::PowerHunter,
-                    format!("狂战 {g} 档"),
-                    Some(crate::features::performance_mode::hunter_gear_label(g).to_string()),
-                    (g, 5),
-                    None,
-                );
+                self.error = None;
+                self.performance_write_queue
+                    .push_back(PerformanceWrite::HunterGear(g));
+                self.start_next_performance_write(ctx);
             }
-            MainMsg::HunterGearDone(res) => {
+            MainMsg::HunterGearDone { gear, res } => {
+                self.performance_write_active = false;
                 self.performance_writes_pending = self.performance_writes_pending.saturating_sub(1);
-                self.error = res.err().map(|s| t(&s));
+                match res {
+                    Ok(()) => {
+                        self.error = None;
+                        osd_window::post_popup_dots(
+                            osd_window::PopupIcon::PowerHunter,
+                            format!("狂战 {gear} 档"),
+                            Some(
+                                crate::features::performance_mode::hunter_gear_label(gear)
+                                    .to_string(),
+                            ),
+                            (gear, 5),
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = t(&e);
+                        osd_window::post_popup_sized(
+                            osd_window::PopupIcon::PowerFail,
+                            t("Power mode"),
+                            Some(msg.clone()),
+                            None,
+                            Some(300.0),
+                        );
+                        self.error = Some(msg);
+                    }
+                }
                 self.refresh(ctx);
+                self.start_next_performance_write(ctx);
             }
             MainMsg::SetRamTrimTier(tier) => {
                 match crate::features::memory_trim::set_saved_tier(tier) {
@@ -3214,6 +3253,46 @@ impl Component for MainWindow {
 }
 
 impl MainWindow {
+    fn start_next_performance_write(&mut self, ctx: &ComponentContext<Self>) {
+        if self.performance_write_active {
+            return;
+        }
+        let Some(request) = self.performance_write_queue.pop_front() else {
+            return;
+        };
+        self.performance_write_active = true;
+        let done = ctx.completion();
+        if let Err(e) = std::thread::Builder::new()
+            .name("md-perf-write".into())
+            .spawn(move || {
+                let message = match request {
+                    PerformanceWrite::Mode(mode) => MainMsg::PerfModeDone {
+                        mode,
+                        res: privileged::run_action("performance-mode", mode, true),
+                    },
+                    PerformanceWrite::HunterGear(gear) => {
+                        let arg = gear.to_string();
+                        MainMsg::HunterGearDone {
+                            gear,
+                            res: privileged::run_action("hunter-gear", &arg, true),
+                        }
+                    }
+                };
+                let _ = done.complete(message);
+            })
+        {
+            self.performance_write_active = false;
+            let dropped = u32::try_from(self.performance_write_queue.len())
+                .unwrap_or(u32::MAX)
+                .saturating_add(1);
+            self.performance_write_queue.clear();
+            self.performance_writes_pending =
+                self.performance_writes_pending.saturating_sub(dropped);
+            self.error = Some(format!("无法启动性能设置任务：{e}"));
+            self.refresh(ctx);
+        }
+    }
+
     fn enqueue_charge_write(
         &mut self,
         ctx: &ComponentContext<Self>,

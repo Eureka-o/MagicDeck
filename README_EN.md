@@ -2,7 +2,7 @@
 
 # MagicDeck
 
-![Version](https://img.shields.io/badge/version-0.9.0-blue)
+![Version](https://img.shields.io/badge/version-0.9.1-blue)
 ![License](https://img.shields.io/badge/license-GPL--3.0-orange)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4)
 ![Stack](https://img.shields.io/badge/built%20with-Rust%20%2B%20WinUI%203%20%2F%20Direct2D-DEA584)

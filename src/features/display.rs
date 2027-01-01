@@ -64,6 +64,7 @@ pub fn read_state() -> DisplayState {
 }
 
 pub fn set_refresh_rate(hz: u32) -> Result<(), String> {
+    let _transition = crate::features::power_tuning::acquire_power_transition_lock()?;
     registry::write_hkcu_flag(H_SUPER_KEY, "Display.AutoRate", Some(false))?;
     registry::write_hkcu_dword(H_SUPER_KEY, "Display.RefreshRate", Some(hz))?;
     win32::set_built_in_refresh_rate(hz)
@@ -71,6 +72,7 @@ pub fn set_refresh_rate(hz: u32) -> Result<(), String> {
 
 /// Applies a refresh rate temporarily without overwriting saved auto/manual display preferences.
 pub fn set_refresh_rate_ephemeral(hz: u32) -> Result<(), String> {
+    let _transition = crate::features::power_tuning::acquire_power_transition_lock()?;
     win32::set_built_in_refresh_rate_ephemeral(hz)
 }
 
@@ -99,6 +101,7 @@ pub fn cycle_refresh_rate() -> Result<u32, String> {
 }
 
 pub fn set_auto_rate(auto: bool) -> Result<(), String> {
+    let _transition = crate::features::power_tuning::acquire_power_transition_lock()?;
     registry::write_hkcu_flag(H_SUPER_KEY, "Display.AutoRate", Some(auto))?;
     if auto {
         if let Some(info) = win32::get_built_in_display_info() {

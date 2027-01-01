@@ -251,6 +251,12 @@ fn handle_perf_hotkey(mode: &str, cb: &dyn Fn()) {
             show_osd,
         } => {
             performance_mode::store_state(mode, update_ac_pref);
+            if mode == "Hunter" && update_ac_pref && win32::is_elevated() {
+                win32::spawn_bg(
+                    "md-hunter-gear-sync",
+                    crate::features::performance_mode::reapply_saved_hunter_gear_if_live,
+                );
+            }
             if show_osd {
                 show_perf_osd(mode);
             }

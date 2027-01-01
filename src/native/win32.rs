@@ -47,7 +47,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_TYPE, CDS_UPDATEREGISTRY, DEVMODEW,
-    DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS,
+    DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::{
@@ -1488,7 +1488,14 @@ fn set_display_refresh_rate_with_flags(hz: u32, persist_registry: bool) -> Resul
         return Ok(());
     }
     mode.dmDisplayFrequency = hz;
-    mode.dmFields = DM_DISPLAYFREQUENCY;
+    let mut fields = DM_DISPLAYFREQUENCY;
+    if mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0 {
+        fields |= DM_PELSWIDTH | DM_PELSHEIGHT;
+    }
+    if mode.dmBitsPerPel > 0 {
+        fields |= DM_BITSPERPEL;
+    }
+    mode.dmFields = fields;
     let flags = if persist_registry {
         CDS_UPDATEREGISTRY
     } else {
@@ -1671,6 +1678,44 @@ pub fn set_power_overlay_mode(mode: &str) -> Result<(), String> {
         return Err(format!("PowerSetActiveOverlayScheme failed (code {rc})"));
     }
     Ok(())
+}
+
+#[allow(dead_code)]
+pub fn read_power_scheme_name(guid_str: &str) -> Option<String> {
+    use windows::Win32::System::Power::PowerReadFriendlyName;
+
+    let g = parse_guid(guid_str)?;
+    let mut buf = [0u16; 256];
+    let mut buf_sz = (buf.len() * 2) as u32;
+    let rc = unsafe {
+        PowerReadFriendlyName(
+            None,
+            Some(&g),
+            None,
+            None,
+            Some(buf.as_mut_ptr() as *mut u8),
+            &mut buf_sz,
+        )
+    };
+    if rc.0 == 0 && buf_sz >= 2 {
+        let len = ((buf_sz as usize) / 2).min(buf.len());
+        let name = String::from_utf16_lossy(&buf[..len])
+            .trim_end_matches('\0')
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            Some("Power Plan".into())
+        } else {
+            Some(name)
+        }
+    } else {
+        None
+    }
+}
+
+#[allow(dead_code)]
+pub fn power_scheme_exists(guid_str: &str) -> bool {
+    read_power_scheme_name(guid_str).is_some()
 }
 
 // ---- Compatibility wrappers & additional Win32 helpers ----

@@ -144,6 +144,15 @@ static OWN_POWER_WRITE_UNTIL_MS: std::sync::atomic::AtomicU64 =
 static ACTIVE_OWN_POWER_WRITES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+const POWER_TRANSITION_MUTEX: &str = r"Local\MagicDeckPowerTransition";
+
+/// Serializes hardware changes that can alter the display topology or the active
+/// AC/DC power state across tray, startup, window-only, and watcher processes.
+pub(crate) fn acquire_power_transition_lock(
+) -> Result<crate::native::named_mutex::Guard, String> {
+    crate::native::named_mutex::Guard::acquire(POWER_TRANSITION_MUTEX, 30_000)
+}
+
 pub(crate) struct OwnPowerWriteGuard;
 
 impl OwnPowerWriteGuard {
@@ -178,6 +187,15 @@ pub(crate) fn note_own_power_write(window_ms: u64) {
 pub(crate) fn is_recent_own_power_write() -> bool {
     ACTIVE_OWN_POWER_WRITES.load(std::sync::atomic::Ordering::SeqCst) > 0
         || monotonic_ms() <= OWN_POWER_WRITE_UNTIL_MS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub(crate) fn set_power_overlay_mode_guarded(mode: &str) -> Result<(), String> {
+    let _transition = acquire_power_transition_lock()?;
+    let _own = OwnPowerWriteGuard::enter();
+    note_own_power_write(600);
+    let res = win32::set_power_overlay_mode(mode);
+    note_own_power_write(600);
+    res
 }
 
 fn flush_active_scheme_if_current(scheme: Option<&GUID>) {
@@ -260,6 +278,7 @@ fn write_power_value(
     dc: bool,
     value: u32,
 ) -> Result<(), String> {
+    let _transition = acquire_power_transition_lock()?;
     write_power_value_for(None, subgroup, setting, ac, dc, value)
 }
 
@@ -396,14 +415,22 @@ impl TurboTarget {
 
     pub(crate) fn write(&self, expected: TurboValues, values: TurboValues) -> Result<(), String> {
         let scheme = win32::parse_guid(&self.scheme_guid).ok_or("Invalid turbo target")?;
+        let _transition = acquire_power_transition_lock()?;
         let _lock = crate::native::named_mutex::Guard::acquire(r"Local\MagicDeckTurbo", 3000)?;
+        let source_matches = || confirmed_power_source() == Some(self.plugged_in);
+        if !source_matches() {
+            return Err("Power source changed before turbo write".into());
+        }
         let _own = OwnPowerWriteGuard::enter();
         note_own_power_write(600);
         let result = write_turbo_values(
             expected,
             values,
-            || self.read(),
+            || source_matches().then(|| self.read()).flatten(),
             |field, value| {
+                if !source_matches() {
+                    return Err("Power source changed during turbo write".into());
+                }
                 let setting = match field {
                     TurboField::Boost => &PERFBOOSTMODE,
                     TurboField::Freq0 => &PROCFREQMAX,
@@ -423,7 +450,11 @@ impl TurboTarget {
         flush_active_scheme_if_current(Some(&scheme));
         invalidate_state_cache();
         note_own_power_write(600);
-        result
+        if !source_matches() {
+            Err("Power source changed after turbo write".into())
+        } else {
+            result
+        }
     }
 }
 
@@ -564,7 +595,8 @@ pub fn read_igpu_mode() -> String {
 
 pub fn set_igpu_mode(mode: &str) -> Result<(), String> {
     let (intel_v, amd_v) = encode_igpu_mode(mode)?;
-    let plugged = win32::get_power_state().plugged_in;
+    let _transition = acquire_power_transition_lock()?;
+    let plugged = confirmed_power_source().ok_or("Cannot determine the current power source")?;
     let r_intel = write_power_value(
         &SUB_INTEL_GRAPHICS,
         &INTEL_GRAPHICS_PLAN,
@@ -572,6 +604,9 @@ pub fn set_igpu_mode(mode: &str) -> Result<(), String> {
         !plugged,
         intel_v,
     );
+    if confirmed_power_source() != Some(plugged) {
+        return Err("Power source changed while applying iGPU mode".into());
+    }
     let r_amd = write_power_value(
         &SUB_SWITCHABLE_GRAPHICS,
         &SWITCHABLE_GRAPHICS_SETTING,
@@ -581,6 +616,9 @@ pub fn set_igpu_mode(mode: &str) -> Result<(), String> {
     );
     if r_intel.is_err() && r_amd.is_err() {
         return r_intel;
+    }
+    if confirmed_power_source() != Some(plugged) {
+        return Err("Power source changed while applying iGPU mode".into());
     }
     let canonical = decode_igpu_mode(Some(intel_v), Some(amd_v));
     let _ = registry::write_hkcu_string(H_SUPER_KEY, "Power.IgpuMode", Some(canonical));
@@ -595,7 +633,8 @@ pub fn read_adaptive_brightness() -> bool {
 
 pub fn set_adaptive_brightness(enabled: bool) -> Result<(), String> {
     let val = if enabled { 1u32 } else { 0u32 };
-    let plugged = win32::get_power_state().plugged_in;
+    let _transition = acquire_power_transition_lock()?;
+    let plugged = confirmed_power_source().ok_or("Cannot determine the current power source")?;
     write_power_value(&SUB_VIDEO, &ADAPTBRIGHT, plugged, !plugged, val)?;
     let _ = registry::write_hkcu_flag(H_SUPER_KEY, "Display.AdaptiveBrightness", Some(enabled));
     invalidate_state_cache();
@@ -622,6 +661,16 @@ pub fn set_auto_saver(enabled: bool, disable_turbo: bool, dim_delta: u32) -> Res
 
 /// Applies or reverts Extended Battery Auto-Saver on AC/DC transitions (DC index only).
 pub fn handle_power_source_change(plugged_in: bool) {
+    let Ok(_transition) = acquire_power_transition_lock() else {
+        logger::warn("Could not acquire power transition lock for auto-saver");
+        return;
+    };
+    if win32::get_power_state().plugged_in != plugged_in {
+        logger::info(&format!(
+            "Ignoring stale auto-saver power source hint (hint={plugged_in})"
+        ));
+        return;
+    }
     let enabled = registry::read_hkcu_flag(H_SUPER_KEY, "Power.AutoSaverEnabled").unwrap_or(false);
     if !enabled {
         return;
@@ -732,13 +781,63 @@ fn resolve_autosaver_restore(current: TurboValues, before: TurboValues) -> Optio
     }
 }
 
+fn set_refresh_with_retry(target: u32, expected_plugged: bool) -> bool {
+    if win32::get_power_state().plugged_in != expected_plugged
+        || crate::features::app_profiles::protect_game_settings()
+    {
+        return false;
+    }
+    match win32::set_built_in_refresh_rate(target) {
+        Ok(()) => {
+            logger::info(&format!(
+                "Switched built-in refresh rate to {target} Hz (plugged_in={expected_plugged})"
+            ));
+            true
+        }
+        Err(e) => {
+            logger::warn(&format!(
+                "Refresh rate switch to {target} Hz failed (attempt 1): {e}"
+            ));
+            std::thread::sleep(Duration::from_millis(500));
+            if win32::get_power_state().plugged_in != expected_plugged
+                || crate::features::app_profiles::protect_game_settings()
+            {
+                return false;
+            }
+            match win32::set_built_in_refresh_rate(target) {
+                Ok(()) => {
+                    logger::info(&format!(
+                        "Switched built-in refresh rate to {target} Hz on retry (plugged_in={expected_plugged})"
+                    ));
+                    true
+                }
+                Err(e2) => {
+                    logger::warn(&format!(
+                        "Refresh rate switch to {target} Hz failed (attempt 2): {e2}"
+                    ));
+                    false
+                }
+            }
+        }
+    }
+}
+
 /// Switches built-in panel refresh rate on AC/DC transitions when `Display.AutoRate` is enabled.
 pub fn apply_refresh_for_power_source(plugged_in: bool) -> Option<u32> {
+    let Ok(_transition) = acquire_power_transition_lock() else {
+        logger::warn("Could not acquire power transition lock for refresh reconciliation");
+        return None;
+    };
+    if win32::get_power_state().plugged_in != plugged_in {
+        return None;
+    }
     if registry::read_hkcu_flag(H_SUPER_KEY, "Display.AutoRate").unwrap_or(false) {
         if let Some(info) = win32::get_built_in_display_info() {
             let wanted = if plugged_in { info.highest_hz } else { 60 };
             if wanted > 0 {
-                let _ = win32::set_built_in_refresh_rate(wanted);
+                if info.current_hz != Some(wanted) {
+                    let _ = set_refresh_with_retry(wanted, plugged_in);
+                }
                 return Some(wanted);
             }
         }

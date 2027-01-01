@@ -2,6 +2,16 @@
 
 所有正式版本变更均通过 `Cargo.toml` 单一版本源与编译期 Git 信息关联区分。
 
+## [0.9.1] - 2027-01-01
+- **电源切换串行化与显示刷新率稳定性**：新增跨进程 `Local\MagicDeckPowerTransition` 互斥锁，统一串行化电源叠加层切换、睿频/核显电源/自适应亮度写入、刷新率变更与智能显卡热插拔；`set_display_refresh_rate_with_flags` 在几何尺寸/位深大于 0 时显式附带 `DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL`；`apply_refresh_for_power_source` 仅在当前刷新率不同于目标值时触发并增加一次 500 ms 重试；会话解锁（`WTS_SESSION_UNLOCK`）在离电且未受游戏模式保护时等待 400 ms 后重新对齐刷新率。
+- **智能显卡（Smart GPU）与冷启动/恢复时序**：新增 `sync_for_power_source_sync` 与 `note_deferred_power_unplug`，在 `apply_mode("Smart")` 与 AC/DC 切换后待拓扑稳定再重新对齐刷新率，并在游戏模式期间安全延后离电独显断电；冷启动 `--apply-startup` 解耦插电与离电路径，离电启动优先完成显卡与刷新率对齐再执行 WMI 充电与性能模式查询；`md-startup-wait` 线程启动失败时回退至内联等待。
+- **狂战与性能模式写入校验及队列化**：`write_bios_mode_verified` 增加 BIOS 读回校验与单次 120 ms 重试（已处于目标模式时提前返回且不污染临时写入时间戳），切入狂战后等待 180 ms 再下发 SPPM 档位并将档位失败向上抛出；Fn+P 切入狂战（插电）时异步补发已保存档位；AC 恢复改为仅在报错时最多重试 3 次；主窗口将性能模式与狂战档位写入合并为顺序队列（`md-perf-write`），托盘与主窗口仅在写入确认成功后显示对应 OSD，失败时弹出 `PowerFail` OSD 并丢弃主窗口紧随其后的待发档位写入。
+- **Win32 与 PnP 通用增强**：新增直接调用 `PowerReadFriendlyName` 的 S0ix 安全查询函数 `read_power_scheme_name` 与 `power_scheme_exists`；`set_class_devices_by_friendly_name` 同步匹配 `SPDRP_FRIENDLYNAME` 与 `SPDRP_DEVICEDESC`。
+- **Power Transition Serialization & Refresh Rate Stability**: Added the cross-process `Local\MagicDeckPowerTransition` mutex across power overlay changes, turbo/iGPU/adaptive-brightness writes, display refresh-rate switches, and Smart GPU hot-plug transitions; included `DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL` alongside `DM_DISPLAYFREQUENCY` when geometry/bpp > 0; added a target mismatch check and single 500 ms retry to `apply_refresh_for_power_source`; reconciled DC refresh rate 400 ms after `WTS_SESSION_UNLOCK` when unprotected by Game Mode.
+- **Smart GPU & Startup/Resume Ordering**: Added `sync_for_power_source_sync` and `note_deferred_power_unplug`, reconciled refresh rate after Smart GPU settle on both AC and DC, deferred dGPU unplug cleanly during Game Mode, decoupled AC and DC paths in `--apply-startup` (aligning dGPU/refresh before slow WMI reads on battery), and added an inline wait fallback when spawning `md-startup-wait` fails.
+- **Performance & Hunter Mode Verification and Queueing**: Added BIOS readback verification with a single 120 ms retry in `write_bios_mode_verified` (early-returning when already live without touching ephemeral write tracking), waited 180 ms before Hunter SPPM gear writes and propagated gear errors, reapplied saved Hunter gear on Fn+P AC Hunter switches, bounded AC restore retries (up to 3 attempts on error), serialized UI mode and Hunter gear writes in a single `md-perf-write` queue (dropping trailing gear writes on Hunter mode failure), and showed success or `PowerFail` OSD accurately in both tray and UI.
+- **Win32 & PnP Helpers**: Added S0ix-safe `read_power_scheme_name` and `power_scheme_exists` helpers via `PowerReadFriendlyName`, and matched `SPDRP_DEVICEDESC` alongside `SPDRP_FRIENDLYNAME` in `set_class_devices_by_friendly_name`.
+
 ## [0.9.0] - 2027-01-01
 - **自动深浅主题切换（SolarSwitch P5）**：新增 `auto_theme` 页面与调度后端，支持本机日出/日落计算（结合 WinRT 定位）与固定时间调度、推迟 1 小时 / 跳过本次 / 重置默认、鼠标光标随深浅模式自动切换，支持简中 / English / Русский；修复 `Hold` 期间 `manual_pending` 跨周期泄漏、瞬态定位错误误降级权限及长光标方案截断问题。
 - **Windows 安全中心集成**：新增 `security` 页面，按需查询 WSC / Microsoft Defender / 防火墙健康状态并提供快捷入口，不捆绑第三方杀毒引擎或后台轮询守护；修复 `MpCmdRun.exe` 管道死锁、非 UTF-8 输出乱码与排除项边界校验。

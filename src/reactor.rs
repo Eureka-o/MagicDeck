@@ -1823,8 +1823,15 @@ fn handle_tray_cmd(cmd: &str, hwnd: HWND) {
             _ => "Smart",
         };
         win32::spawn_bg("md-tray-perf", move || {
-            if privileged::run_action("performance-mode", mode, true).is_ok() {
-                hotkeys::show_perf_osd(mode);
+            match privileged::run_action("performance-mode", mode, true) {
+                Ok(()) => hotkeys::show_perf_osd(mode),
+                Err(e) => osd_window::post_popup_sized(
+                    osd_window::PopupIcon::PowerFail,
+                    t("Power mode"),
+                    Some(t(&e)),
+                    None,
+                    Some(300.0),
+                ),
             }
             notify_refresh();
         });
@@ -1832,8 +1839,15 @@ fn handle_tray_cmd(cmd: &str, hwnd: HWND) {
     } else if let Some(g_str) = cmd.strip_prefix("perf_gear_") {
         if let Ok(g) = g_str.parse::<u8>() {
             win32::spawn_bg("md-tray-perf", move || {
-                if privileged::run_action("hunter-gear", &g.to_string(), true).is_ok() {
-                    hotkeys::show_perf_osd("Hunter");
+                match privileged::run_action("hunter-gear", &g.to_string(), true) {
+                    Ok(()) => hotkeys::show_perf_osd("Hunter"),
+                    Err(e) => osd_window::post_popup_sized(
+                        osd_window::PopupIcon::PowerFail,
+                        t("Power mode"),
+                        Some(t(&e)),
+                        None,
+                        Some(300.0),
+                    ),
                 }
                 notify_refresh();
             });
@@ -1846,7 +1860,7 @@ fn handle_tray_cmd(cmd: &str, hwnd: HWND) {
             _ => "Balanced",
         };
         win32::spawn_bg("md-tray-winpwr", move || {
-            let _ = win32::set_power_overlay_mode(mode);
+            let _ = crate::features::power_tuning::set_power_overlay_mode_guarded(mode);
             notify_refresh();
         });
         return;
@@ -2270,23 +2284,35 @@ pub fn run_apply_startup_cli() -> i32 {
     let oem_thread = (crate::features::pc_manager_compat::read_mode() == "full")
         .then(|| std::thread::spawn(move || reconcile_startup_osd(ready, recovering_game)));
 
-    if let Err(err) = charge_limit::restore_on_startup(initial_plugged) {
-        crate::maintenance::logger::warn(&format!("Charge-once startup reconcile: {err}"));
-    }
     let automatic = || {
         (!recovering_game)
             .then(crate::features::app_profiles::automatic_settings_guard)
             .flatten()
     };
-    if let Some(_guard) = automatic() {
-        if initial_plugged {
-            let _ = crate::features::performance_mode::restore_ac_preference_on_boot_or_resume();
-        } else {
+    if !initial_plugged {
+        // DC cold boot: align dGPU/refresh before slow WMI, strictly decoupled from AC.
+        if let Some(_guard) = automatic() {
+            let _ = crate::features::gpu_mux::sync_for_power_source_sync(false);
+            let _ = crate::features::power_tuning::apply_refresh_for_power_source(false);
+            crate::features::power_tuning::handle_power_source_change(false);
+            if let Err(err) = charge_limit::restore_on_startup(false) {
+                crate::maintenance::logger::warn(&format!("Charge-once startup reconcile: {err}"));
+            }
             let _ = crate::features::performance_mode::sync_from_bios();
+        } else if let Err(err) = charge_limit::restore_on_startup(false) {
+            crate::maintenance::logger::warn(&format!("Charge-once startup reconcile: {err}"));
         }
-
-        let _ = crate::features::power_tuning::apply_refresh_for_power_source(initial_plugged);
-        crate::features::power_tuning::handle_power_source_change(initial_plugged);
+    } else if let Some(_guard) = automatic() {
+        // AC cold boot: strictly decoupled from DC tuning.
+        let _ = crate::features::gpu_mux::sync_for_power_source_sync(true);
+        let _ = crate::features::power_tuning::apply_refresh_for_power_source(true);
+        crate::features::power_tuning::handle_power_source_change(true);
+        if let Err(err) = charge_limit::restore_on_startup(true) {
+            crate::maintenance::logger::warn(&format!("Charge-once startup reconcile: {err}"));
+        }
+        let _ = crate::features::performance_mode::restore_ac_preference_on_boot_or_resume();
+    } else if let Err(err) = charge_limit::restore_on_startup(true) {
+        crate::maintenance::logger::warn(&format!("Charge-once startup reconcile: {err}"));
     }
 
     crate::features::cooling::apply_startup();
@@ -2329,7 +2355,7 @@ fn spawn_apply_startup_helper(recovering_game: bool) {
         .arg("--apply-startup")
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
-    let mut child = match child {
+    let child = match child {
         Ok(c) => c,
         Err(e) => {
             crate::maintenance::logger::warn(&format!("Failed to spawn --apply-startup: {e}"));
@@ -2340,42 +2366,63 @@ fn spawn_apply_startup_helper(recovering_game: bool) {
         "Spawned --apply-startup helper (pid={})",
         child.id()
     ));
-    std::thread::Builder::new()
+    let child_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+    let thread_slot = std::sync::Arc::clone(&child_slot);
+    if let Err(e) = std::thread::Builder::new()
         .name("md-startup-wait".into())
         .spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        crate::maintenance::logger::info(&format!(
-                            "--apply-startup exited with status={status}"
-                        ));
-                        break;
-                    }
-                    Ok(None) if std::time::Instant::now() < deadline => {
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                    }
-                    Ok(None) => {
-                        crate::maintenance::logger::warn(
-                            "--apply-startup timed out after 60s; terminating helper",
-                        );
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                    Err(e) => {
-                        crate::maintenance::logger::warn(&format!(
-                            "--apply-startup wait error: {e}"
-                        ));
-                        break;
-                    }
-                }
+            if let Some(child) = thread_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                wait_for_apply_startup_helper(child);
             }
-            sync_watchers();
-            notify_refresh();
-            win32::trim_idle_memory();
         })
-        .ok();
+    {
+        crate::maintenance::logger::warn(&format!(
+            "Failed to spawn md-startup-wait thread: {e}; waiting inline"
+        ));
+        if let Some(child) = child_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            wait_for_apply_startup_helper(child);
+        }
+    }
+}
+
+fn wait_for_apply_startup_helper(mut child: std::process::Child) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                crate::maintenance::logger::info(&format!(
+                    "--apply-startup exited with status={status}"
+                ));
+                break;
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Ok(None) => {
+                crate::maintenance::logger::warn(
+                    "--apply-startup timed out after 60s; terminating helper",
+                );
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            Err(e) => {
+                crate::maintenance::logger::warn(&format!("--apply-startup wait error: {e}"));
+                break;
+            }
+        }
+    }
+    sync_watchers();
+    notify_refresh();
+    win32::trim_idle_memory();
 }
 
 fn apply_early_boot_hardware_defaults() {
@@ -3027,28 +3074,33 @@ fn reconcile_charge_power_event(plugged: bool, resumed: bool) {
 fn execute_unchanged_resume(plugged: bool) {
     reconcile_charge_power_event(plugged, true);
     if let Some(_guard) = crate::features::app_profiles::automatic_settings_guard() {
+        let _ = crate::features::gpu_mux::sync_for_power_source_sync(plugged);
+        let _ = crate::features::power_tuning::apply_refresh_for_power_source(plugged);
         if plugged {
             let _ = crate::features::performance_mode::restore_ac_preference_on_boot_or_resume();
         } else {
             let _ = crate::features::performance_mode::sync_from_bios();
         }
+    } else if !plugged && crate::features::app_profiles::protect_game_settings() {
+        crate::features::gpu_mux::note_deferred_power_unplug();
     }
     crate::features::app_profiles::on_power_source_change();
 }
 
 fn execute_power_transition_serialized(target_plugged: bool, resumed: bool) {
     crate::features::performance_mode::note_power_transition(target_plugged);
-    if let Some(_guard) = crate::features::app_profiles::automatic_settings_guard() {
-        let _ = crate::features::power_tuning::apply_refresh_for_power_source(target_plugged);
-    }
-    crate::features::gpu_mux::on_power_change(target_plugged);
     let restored_perf = if let Some(_guard) =
         crate::features::app_profiles::automatic_settings_guard()
     {
+        let _ = crate::features::gpu_mux::sync_for_power_source_sync(target_plugged);
+        let _ = crate::features::power_tuning::apply_refresh_for_power_source(target_plugged);
         // Extended auto-saver also writes turbo and display brightness.
         crate::features::power_tuning::handle_power_source_change(target_plugged);
         crate::features::performance_mode::handle_power_source_change(target_plugged)
     } else {
+        if !target_plugged && crate::features::app_profiles::protect_game_settings() {
+            crate::features::gpu_mux::note_deferred_power_unplug();
+        }
         None
     };
     crate::features::app_profiles::on_power_source_change();
@@ -3442,6 +3494,24 @@ unsafe extern "system" fn tray_wnd_proc(
                 win32::spawn_bg("md-session-unlock", || {
                     crate::features::popup_blocker::reconcile_pause_expiry();
                     crate::features::keyboard_light::on_session_lock_change(false);
+                    if win32::is_elevated()
+                        && !crate::features::app_profiles::protect_game_settings()
+                        && !win32::get_power_state().plugged_in
+                    {
+                        // Let Winlogon -> Default desktop transition settle before ChangeDisplaySettingsExW.
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        if !win32::get_power_state().plugged_in {
+                            if let Some(_guard) =
+                                crate::features::app_profiles::automatic_settings_guard()
+                            {
+                                let _ =
+                                    crate::features::power_tuning::apply_refresh_for_power_source(
+                                        false,
+                                    );
+                                notify_refresh();
+                            }
+                        }
+                    }
                 });
             }
             LRESULT(0)

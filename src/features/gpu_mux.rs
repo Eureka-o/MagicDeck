@@ -253,8 +253,9 @@ pub fn apply_mode(mode: &str) -> Result<bool, String> {
         _ => return Err(format!("Unknown GPU mode: {mode}")),
     };
 
-    let _my_gen = MUX_OP_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let my_gen = MUX_OP_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let _op_lock = MUX_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _transition = crate::features::power_tuning::acquire_power_transition_lock()?;
 
     let cur_bios =
         read_bios_setup().ok_or_else(|| "无法读取 BIOS 显卡模式，请稍后重试".to_string())?;
@@ -266,12 +267,18 @@ pub fn apply_mode(mode: &str) -> Result<bool, String> {
             if cur_bios != BIOS_DISCRETE {
                 let _ = send_gpu_cmd([0x06, 0x3A, BIOS_DISCRETE, 0x00])?;
                 needs_reboot = true;
+                crate::maintenance::logger::info(&format!(
+                    "GPU mode changed BIOS setup {cur_bios:#04x} -> Discrete (reboot required)"
+                ));
             }
         }
         "Hybrid" => {
             if cur_bios != BIOS_HYBRID {
                 let _ = send_gpu_cmd([0x06, 0x3A, BIOS_HYBRID, 0x00])?;
                 needs_reboot = true;
+                crate::maintenance::logger::info(&format!(
+                    "GPU mode changed BIOS setup {cur_bios:#04x} -> Hybrid (reboot required)"
+                ));
             } else if read_runtime_state() == Some(0) {
                 let _ = send_gpu_power_cmd(GPU_OP_PLUGIN)?;
                 let observed = wait_for_runtime_state(1, 4500);
@@ -283,6 +290,7 @@ pub fn apply_mode(mode: &str) -> Result<bool, String> {
                     return Err("等待独显恢复超时，请稍后重试".into());
                 }
                 confirmed_runtime = Some(1);
+                crate::maintenance::logger::info("GPU mode Hybrid plugged dGPU in (runtime -> 1)");
                 std::thread::sleep(Duration::from_millis(800));
                 win32::resume_nvml();
             } else {
@@ -297,6 +305,9 @@ pub fn apply_mode(mode: &str) -> Result<bool, String> {
             if cur_bios != BIOS_HYBRID {
                 let _ = send_gpu_cmd([0x06, 0x3A, BIOS_HYBRID, 0x00])?;
                 needs_reboot = true;
+                crate::maintenance::logger::info(&format!(
+                    "GPU mode changed BIOS setup {cur_bios:#04x} -> Hybrid/Integrated (reboot required)"
+                ));
             } else if read_runtime_state() != Some(0) {
                 // Must unload NVAPI and shut down NVML BEFORE unplugging dGPU so neither AVs on stale handle.
                 let _ = send_gpu_power_cmd(GPU_OP_UNPLUG)?;
@@ -307,6 +318,9 @@ pub fn apply_mode(mode: &str) -> Result<bool, String> {
                     return Err("等待独显关闭超时，请稍后重试".into());
                 }
                 confirmed_runtime = Some(0);
+                crate::maintenance::logger::info(
+                    "GPU mode Integrated unplugged dGPU (runtime -> 0)",
+                );
             } else {
                 confirmed_runtime = Some(0);
                 win32::suspend_nvml();
@@ -316,6 +330,9 @@ pub fn apply_mode(mode: &str) -> Result<bool, String> {
             if cur_bios != BIOS_HYBRID {
                 let _ = send_gpu_cmd([0x06, 0x3A, BIOS_HYBRID, 0x00])?;
                 needs_reboot = true;
+                crate::maintenance::logger::info(&format!(
+                    "GPU mode changed BIOS setup {cur_bios:#04x} -> Hybrid/Smart (reboot required)"
+                ));
             } else {
                 let plugged = win32::get_power_state().plugged_in;
                 if !plugged {
@@ -344,9 +361,27 @@ pub fn apply_mode(mode: &str) -> Result<bool, String> {
                     return Err("等待显卡模式切换超时，请稍后重试".into());
                 }
                 confirmed_runtime = Some(expected);
+                crate::maintenance::logger::info(&format!(
+                    "GPU mode Smart applied (plugged_in={plugged}, runtime -> {expected})"
+                ));
                 if plugged {
                     std::thread::sleep(Duration::from_millis(800));
                     win32::resume_nvml();
+                    if MUX_OP_GEN.load(Ordering::Acquire) == my_gen
+                        && crate::features::power_tuning::confirmed_power_source() == Some(true)
+                        && !crate::features::app_profiles::protect_game_settings()
+                    {
+                        let _ = crate::features::power_tuning::apply_refresh_for_power_source(true);
+                    }
+                } else {
+                    // Let Hybrid -> iGPU-only display topology settle before reconciling DC refresh.
+                    std::thread::sleep(Duration::from_millis(600));
+                    if MUX_OP_GEN.load(Ordering::Acquire) == my_gen
+                        && !win32::get_power_state().plugged_in
+                        && !crate::features::app_profiles::protect_game_settings()
+                    {
+                        let _ = crate::features::power_tuning::apply_refresh_for_power_source(false);
+                    }
                 }
             }
         }
@@ -377,13 +412,164 @@ fn should_defer_power_mux(plugged_in: bool, protect_game: bool) -> bool {
     false
 }
 
+pub fn note_deferred_power_unplug() {
+    if !is_supported() || saved_mode() != "Smart" {
+        return;
+    }
+    MUX_OP_GEN.fetch_add(1, Ordering::SeqCst);
+    if !PENDING_POWER_MUX.swap(true, Ordering::SeqCst) {
+        crate::maintenance::logger::info(
+            "Deferring Smart GPU dGPU unplug while Game Mode is active",
+        );
+    }
+}
+
+fn sync_smart_gpu_locked(
+    my_gen: u64,
+    plugin_settle_ms: u64,
+    reconcile_ac_refresh: bool,
+    context: &str,
+) -> bool {
+    let _op_lock = MUX_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(_transition) = crate::features::power_tuning::acquire_power_transition_lock() else {
+        crate::maintenance::logger::warn(
+            "Could not acquire power transition lock for Smart GPU synchronization",
+        );
+        return false;
+    };
+    if MUX_OP_GEN.load(Ordering::Acquire) != my_gen
+        || saved_mode() != "Smart"
+        || read_bios_setup() != Some(BIOS_HYBRID)
+    {
+        return false;
+    }
+    let live_plugged = win32::get_power_state().plugged_in;
+    if should_defer_power_mux(
+        live_plugged,
+        crate::features::app_profiles::protect_game_settings(),
+    ) {
+        crate::maintenance::logger::info(
+            "Deferring Smart GPU dGPU unplug while Game Mode is active",
+        );
+        return false;
+    }
+    let expected = if live_plugged { 1u8 } else { 0u8 };
+    let cur_rt = read_runtime_state();
+    if cur_rt == Some(expected) {
+        if let Ok(mut g) = CACHED_HW.lock() {
+            *g = Some((Some(BIOS_HYBRID), Some(expected), Instant::now()));
+        }
+        if expected == 0 {
+            win32::suspend_nvml();
+        } else {
+            win32::resume_nvml();
+        }
+        crate::maintenance::logger::info(&format!(
+            "Smart GPU {context} already aligned (plugged_in={live_plugged}, runtime={expected})"
+        ));
+        return false;
+    }
+    if !live_plugged {
+        if let Some(reason) = check_hdmi_dgpu_in_use() {
+            crate::maintenance::logger::info(&format!(
+                "Deferring Smart GPU dGPU unplug: {reason}"
+            ));
+            return false;
+        }
+    }
+    let op = if live_plugged {
+        GPU_OP_PLUGIN
+    } else {
+        GPU_OP_UNPLUG
+    };
+    if let Err(err) = send_gpu_power_cmd(op) {
+        invalidate_hw_cache();
+        crate::maintenance::logger::warn(&format!(
+            "Smart GPU {context} command failed (plugged_in={live_plugged}, expected={expected}): {err}"
+        ));
+        return false;
+    }
+    let observed = wait_for_runtime_state(expected, 4500);
+    if observed == Some(expected) {
+        if let Ok(mut g) = CACHED_HW.lock() {
+            *g = Some((Some(BIOS_HYBRID), Some(expected), Instant::now()));
+        }
+        crate::maintenance::logger::info(&format!(
+            "Smart GPU {context} transitioned (plugged_in={live_plugged}, runtime={cur_rt:?} -> {expected})"
+        ));
+        if live_plugged {
+            std::thread::sleep(Duration::from_millis(plugin_settle_ms));
+            if MUX_OP_GEN.load(Ordering::Acquire) == my_gen {
+                win32::resume_nvml();
+                if reconcile_ac_refresh
+                    && win32::get_power_state().plugged_in
+                    && !crate::features::app_profiles::protect_game_settings()
+                {
+                    let _ = crate::features::power_tuning::apply_refresh_for_power_source(true);
+                }
+            }
+        } else {
+            // Let Hybrid -> iGPU-only display topology settle before reconciling DC refresh.
+            std::thread::sleep(Duration::from_millis(600));
+            if MUX_OP_GEN.load(Ordering::Acquire) == my_gen
+                && !win32::get_power_state().plugged_in
+                && !crate::features::app_profiles::protect_game_settings()
+            {
+                let _ = crate::features::power_tuning::apply_refresh_for_power_source(false);
+            }
+        }
+        true
+    } else {
+        invalidate_hw_cache();
+        crate::maintenance::logger::warn(&format!(
+            "Smart GPU {context} transition unconfirmed (plugged_in={live_plugged}, expected={expected}, observed={observed:?})"
+        ));
+        if observed != Some(0) && MUX_OP_GEN.load(Ordering::Acquire) == my_gen {
+            win32::resume_nvml();
+        }
+        false
+    }
+}
+
+/// Synchronizes Smart GPU mode for the current power source during startup or resume.
+/// Returns `true` only when a hardware transition was confirmed.
+pub fn sync_for_power_source_sync(plugged_in: bool) -> bool {
+    if !win32::is_elevated() || !is_supported() || saved_mode() != "Smart" {
+        return false;
+    }
+    let live_plugged = win32::get_power_state().plugged_in;
+    if live_plugged != plugged_in {
+        crate::maintenance::logger::info(&format!(
+            "Ignoring stale power source hint (hint={plugged_in}, live={live_plugged})"
+        ));
+    }
+    if should_defer_power_mux(
+        live_plugged,
+        crate::features::app_profiles::protect_game_settings(),
+    ) {
+        MUX_OP_GEN.fetch_add(1, Ordering::AcqRel);
+        crate::maintenance::logger::info(
+            "Deferring Smart GPU dGPU unplug while Game Mode is active",
+        );
+        return false;
+    }
+    let my_gen = MUX_OP_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    sync_smart_gpu_locked(my_gen, 800, true, "startup/resume")
+}
+
 /// Called automatically on AC/DC power state transitions when Smart GPU mode is active.
 pub fn on_power_change(plugged_in: bool) {
     if !win32::is_elevated() || !is_supported() || saved_mode() != "Smart" {
         return;
     }
+    let live_plugged = win32::get_power_state().plugged_in;
+    if live_plugged != plugged_in {
+        crate::maintenance::logger::info(&format!(
+            "Ignoring stale power transition hint (hint={plugged_in}, live={live_plugged})"
+        ));
+    }
     if should_defer_power_mux(
-        plugged_in,
+        live_plugged,
         crate::features::app_profiles::protect_game_settings(),
     ) {
         MUX_OP_GEN.fetch_add(1, Ordering::AcqRel);
@@ -394,44 +580,7 @@ pub fn on_power_change(plugged_in: bool) {
     }
     let my_gen = MUX_OP_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     std::thread::spawn(move || {
-        let _op_lock = MUX_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if MUX_OP_GEN.load(Ordering::Acquire) != my_gen {
-            return;
-        }
-        if saved_mode() != "Smart" || read_bios_setup() != Some(BIOS_HYBRID) {
-            return;
-        }
-        let live_plugged = win32::get_power_state().plugged_in;
-        if should_defer_power_mux(
-            live_plugged,
-            crate::features::app_profiles::protect_game_settings(),
-        ) {
-            crate::maintenance::logger::info(
-                "Deferring Smart GPU dGPU unplug while Game Mode is active",
-            );
-            return;
-        }
-        if !live_plugged {
-            if let Some(reason) = check_hdmi_dgpu_in_use() {
-                crate::maintenance::logger::info(&format!(
-                    "Deferring Smart GPU dGPU unplug: {reason}"
-                ));
-                return;
-            }
-        }
-        let op = if live_plugged {
-            GPU_OP_PLUGIN
-        } else {
-            GPU_OP_UNPLUG
-        };
-        let res = send_gpu_power_cmd(op);
-        invalidate_hw_cache();
-        if res.is_ok() && live_plugged {
-            std::thread::sleep(Duration::from_millis(1500));
-            if MUX_OP_GEN.load(Ordering::Acquire) == my_gen {
-                win32::resume_nvml();
-            }
-        }
+        let _ = sync_smart_gpu_locked(my_gen, 1200, true, "power transition");
     });
 }
 

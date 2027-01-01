@@ -94,7 +94,7 @@ pub(crate) fn write_game_mode(expected: &str, mode: &str) -> Result<(), String> 
     if read_live_mode().as_deref() != Some(expected) {
         return Err("Performance mode unavailable or changed".into());
     }
-    set_state_inner(mode, false)?;
+    write_bios_mode_verified(mode, false)?;
     // Let the HONOR EC finish switching into Hunter before a follow-up SPPM 07/0D gear write.
     if mode == "Hunter" && expected != "Hunter" {
         std::thread::sleep(std::time::Duration::from_millis(180));
@@ -128,50 +128,107 @@ pub fn sync_from_bios() -> Option<String> {
 }
 
 pub fn set_state(state: &str) -> Result<(), String> {
-    set_state_inner(state, true)
+    let _lock = performance_lock()?;
+    let (canonical, prev_live) = write_bios_mode_verified(state, true)?;
+    if canonical == "Hunter" {
+        if prev_live.as_deref() != Some("Hunter") {
+            std::thread::sleep(std::time::Duration::from_millis(180));
+        }
+        let gear = current_hunter_gear();
+        if let Err(e) = write_sppm_gear_locked(gear, true) {
+            logger::warn(&format!(
+                "Failed to apply saved Hunter gear {gear} after switching to Hunter: {e}"
+            ));
+            return Err(format!("Hunter mode applied, but gear {gear} failed: {e}"));
+        }
+    }
+    Ok(())
 }
 
 pub fn set_state_ephemeral(state: &str) -> Result<(), String> {
-    set_state_inner(state, false)
+    let _lock = performance_lock()?;
+    write_bios_mode_verified(state, false).map(|_| ())
 }
 
-fn set_state_inner(state: &str, update_ac_pref: bool) -> Result<(), String> {
-    let _lock = performance_lock()?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BiosVerifyOutcome {
+    Confirmed,
+    MismatchRetry,
+}
+
+fn evaluate_bios_readback(actual: Option<&str>, expected: &str) -> BiosVerifyOutcome {
+    match actual {
+        Some(a) if !a.eq_ignore_ascii_case(expected) => BiosVerifyOutcome::MismatchRetry,
+        // Trust SET_CMD Ok when readback matches or returns None transiently.
+        _ => BiosVerifyOutcome::Confirmed,
+    }
+}
+
+// Caller must hold performance_lock().
+fn write_bios_mode_verified(
+    state: &str,
+    update_ac_pref: bool,
+) -> Result<(&'static str, Option<String>), String> {
     let code = encode_state(state)?;
     if code == 1 || code == 3 {
         check_boost_power_eligibility()?;
     }
-    let canonical = decode_state(code);
+    let canonical =
+        decode_state(code).ok_or_else(|| format!("Unknown performance state: {state}"))?;
+    let prev_live = read_live_mode();
+    if prev_live.as_deref() == Some(canonical) {
+        store_state(canonical, update_ac_pref);
+        return Ok((canonical, prev_live));
+    }
     let prev_ephemeral = if !update_ac_pref {
-        canonical.map(|name| {
-            let mut guard = LAST_EPHEMERAL_WRITE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let prev = guard.clone();
-            *guard = Some((name.to_string(), std::time::Instant::now()));
-            prev
-        })
+        let mut guard = LAST_EPHEMERAL_WRITE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = guard.clone();
+        *guard = Some((canonical.to_string(), std::time::Instant::now()));
+        Some(prev)
     } else {
         None
     };
-    if let Err(e) = bios::run(bios::command(GROUP, SET_CMD, &[code])) {
-        if let Some(prev) = prev_ephemeral {
+    let rollback_ephemeral = |prev: Option<Option<(String, std::time::Instant)>>| {
+        if let Some(prev) = prev {
             *LAST_EPHEMERAL_WRITE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = prev;
         }
+    };
+    if let Err(e) = bios::run(bios::command(GROUP, SET_CMD, &[code])) {
+        rollback_ephemeral(prev_ephemeral);
         return Err(e.to_string());
     }
-    if let Some(canonical) = canonical {
-        if !update_ac_pref {
-            *LAST_EPHEMERAL_WRITE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) =
-                Some((canonical.to_string(), std::time::Instant::now()));
+    let first_read = read_live_mode();
+    if evaluate_bios_readback(first_read.as_deref(), canonical) == BiosVerifyOutcome::MismatchRetry
+    {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        if let Err(e) = bios::run(bios::command(GROUP, SET_CMD, &[code])) {
+            rollback_ephemeral(prev_ephemeral);
+            return Err(e.to_string());
         }
-        store_state(canonical, update_ac_pref);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let second_read = read_live_mode();
+        if let Some(actual) = second_read.filter(|a| {
+            evaluate_bios_readback(Some(a.as_str()), canonical) == BiosVerifyOutcome::MismatchRetry
+        }) {
+            rollback_ephemeral(prev_ephemeral);
+            logger::warn(&format!(
+                "BIOS performance mode readback mismatch: wanted={canonical}, actual={actual}"
+            ));
+            return Err(format!("切换性能模式失败：硬件当前仍处于 {actual}"));
+        }
     }
-    Ok(())
+    if !update_ac_pref {
+        *LAST_EPHEMERAL_WRITE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some((canonical.to_string(), std::time::Instant::now()));
+    }
+    store_state(canonical, update_ac_pref);
+    Ok((canonical, prev_live))
 }
 
 /// Checks AC & battery >= 20% before enabling Performance or Hunter mode.
@@ -297,9 +354,19 @@ fn set_hunter_gear_inner(gear_1_to_5: u8, update_ac_pref: bool) -> Result<u8, St
         if !update_ac_pref {
             return Err("Cannot verify live Hunter mode".into());
         }
-        set_state_inner("Hunter", true)?;
+        write_bios_mode_verified("Hunter", true)?;
+        // Let the HONOR EC finish switching into Hunter before sending SPPM 0x07 0x0D.
+        std::thread::sleep(std::time::Duration::from_millis(180));
     } else if update_ac_pref {
-        registry::write_hkcu_string(H_SUPER_KEY, "Performance.AcMode", Some("Hunter"))?;
+        store_state("Hunter", true);
+    }
+    write_sppm_gear_locked(gear_1_to_5, update_ac_pref)
+}
+
+// Caller must hold performance_lock() and verify live Hunter mode.
+fn write_sppm_gear_locked(gear_1_to_5: u8, update_ac_pref: bool) -> Result<u8, String> {
+    if !(1..=5).contains(&gear_1_to_5) {
+        return Err(format!("无效的狂战档位: {gear_1_to_5}（需 1..=5）"));
     }
     let prior = registry::read_hkcu_string_checked(H_SUPER_KEY, HUNTER_COMMAND)?;
     let intent = hunter_intent();
@@ -332,6 +399,33 @@ fn set_hunter_gear_inner(gear_1_to_5: u8, update_ac_pref: bool) -> Result<u8, St
         registry::write_hkcu_string(H_SUPER_KEY, HUNTER_COMMAND, None)?;
     }
     Ok(gear_1_to_5)
+}
+
+/// Best-effort sync of the saved Hunter SPPM gear after an external/hotkey switch into Hunter.
+pub fn reapply_saved_hunter_gear_if_live() {
+    if !win32::is_elevated()
+        || !win32::get_power_state().plugged_in
+        || crate::features::app_profiles::protect_game_settings()
+    {
+        return;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(180));
+    if !win32::get_power_state().plugged_in {
+        return;
+    }
+    let Some(_game_guard) = crate::features::app_profiles::automatic_settings_guard() else {
+        return;
+    };
+    let Ok(_lock) = performance_lock() else {
+        return;
+    };
+    if read_live_mode().as_deref() != Some("Hunter") || check_boost_power_eligibility().is_err() {
+        return;
+    }
+    let gear = current_hunter_gear();
+    if let Err(e) = write_sppm_gear_locked(gear, false) {
+        logger::warn(&format!("Failed to reapply saved Hunter gear {gear}: {e}"));
+    }
 }
 
 pub fn hunter_gear_label(gear_1_to_5: u8) -> &'static str {
@@ -388,17 +482,40 @@ pub fn preferred_ac_mode() -> String {
 /// Restores the user's preferred AC performance mode (and Hunter gear) when AC power is active.
 /// Returns `Some(("Performance" | "Hunter", gear))` if BIOS mode was changed back on AC.
 pub fn restore_ac_preference_if_needed() -> Option<(&'static str, Option<u8>)> {
-    restore_ac_preference_inner(false)
+    match restore_ac_preference_inner(false) {
+        Ok(applied) => applied,
+        Err(e) => {
+            logger::warn(&format!("AC performance restore failed: {e}"));
+            None
+        }
+    }
 }
 
 /// Forces re-application of the saved AC performance mode (and Hunter SPPM gear) at cold boot
 /// or sleep resume, with short retries while WMI/EC initializes.
 pub fn restore_ac_preference_on_boot_or_resume() -> Option<(&'static str, Option<u8>)> {
-    for attempt in 0..3 {
+    restore_ac_preference_with_retries(true, 3, 400)
+}
+
+fn should_continue_restore_retry(
+    result: &Result<Option<(&'static str, Option<u8>)>, String>,
+    attempt: usize,
+    max_attempts: usize,
+) -> bool {
+    result.is_err() && attempt + 1 < max_attempts
+}
+
+fn restore_ac_preference_with_retries(
+    force_apply: bool,
+    max_attempts: usize,
+    delay_ms: u64,
+) -> Option<(&'static str, Option<u8>)> {
+    for attempt in 0..max_attempts {
         if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(400));
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         }
-        if !should_restore_on_ac() || !win32::is_elevated() {
+        if !should_restore_on_ac() || !win32::is_elevated() || !win32::get_power_state().plugged_in
+        {
             return None;
         }
         let wanted = preferred_ac_mode();
@@ -406,74 +523,108 @@ pub fn restore_ac_preference_on_boot_or_resume() -> Option<(&'static str, Option
             let _ = sync_from_bios();
             return None;
         }
-        if let res @ Some(_) = restore_ac_preference_inner(true) {
-            return res;
-        }
         if wanted == "Hunter" && !is_hunter_supported() {
             return None;
+        }
+        let result = restore_ac_preference_inner(force_apply);
+        let retry = should_continue_restore_retry(&result, attempt, max_attempts);
+        match result {
+            Ok(applied) => return applied,
+            Err(e) if retry => {
+                logger::warn(&format!(
+                    "AC performance restore attempt {} failed, retrying: {e}",
+                    attempt + 1
+                ));
+            }
+            Err(e) => {
+                logger::warn(&format!(
+                    "AC performance restore attempt {} failed: {e}",
+                    attempt + 1
+                ));
+                break;
+            }
         }
     }
     let _ = sync_from_bios();
     None
 }
 
-fn restore_ac_preference_inner(force_apply: bool) -> Option<(&'static str, Option<u8>)> {
+fn restore_ac_preference_inner(
+    force_apply: bool,
+) -> Result<Option<(&'static str, Option<u8>)>, String> {
     if !should_restore_on_ac() || !win32::is_elevated() {
-        return None;
+        return Ok(None);
     }
     let wanted = preferred_ac_mode();
     if wanted == "Smart" {
-        return None;
+        return Ok(None);
     }
     if check_boost_power_eligibility().is_err() {
-        return None;
+        return Ok(None);
     }
     let hw_now = sync_from_bios();
-    if !force_apply && hw_now.as_deref() == Some(wanted.as_str()) {
-        return None;
+    if !force_apply
+        && hw_now.as_deref() == Some(wanted.as_str())
+        && wanted != "Hunter"
+    {
+        return Ok(None);
     }
     match wanted.as_str() {
-        "Hunter" if is_hunter_supported() => match set_state_inner("Hunter", false) {
-            Ok(()) => {
-                if hw_now.as_deref() != Some("Hunter") {
-                    std::thread::sleep(std::time::Duration::from_millis(180));
+        "Hunter" if is_hunter_supported() => {
+            let _lock = performance_lock()?;
+            match write_bios_mode_verified("Hunter", false) {
+                Ok((_, prev_live)) => {
+                    if prev_live.as_deref() != Some("Hunter") {
+                        std::thread::sleep(std::time::Duration::from_millis(180));
+                    }
+                    let gear = current_hunter_gear();
+                    if let Err(e) = write_sppm_gear_locked(gear, false) {
+                        logger::warn(&format!("Failed to restore Hunter gear {gear}: {e}"));
+                        return Err(format!("Hunter mode restored, but gear {gear} failed: {e}"));
+                    }
+                    logger::info(&format!(
+                        "Applied AC performance mode Hunter gear {gear} (force={force_apply}, prev_hw={hw_now:?})"
+                    ));
+                    Ok(Some(("Hunter", Some(gear))))
                 }
-                let gear = current_hunter_gear();
-                if let Err(e) = set_hunter_gear_inner(gear, false) {
-                    logger::warn(&format!("Failed to restore Hunter gear {gear}: {e}"));
+                Err(e) => {
+                    logger::warn(&format!("Failed to restore AC performance mode Hunter: {e}"));
+                    Err(e)
                 }
-                logger::info(&format!(
-                    "Applied AC performance mode Hunter gear {gear} (force={force_apply}, prev_hw={hw_now:?})"
-                ));
-                return Some(("Hunter", Some(gear)));
             }
-            Err(e) => {
-                logger::warn(&format!("Failed to restore AC performance mode Hunter: {e}"));
+        }
+        "Performance" => {
+            let _lock = performance_lock()?;
+            match write_bios_mode_verified("Performance", false) {
+                Ok(_) => {
+                    logger::info(&format!(
+                        "Applied AC performance mode Performance (force={force_apply}, prev_hw={hw_now:?})"
+                    ));
+                    Ok(Some(("Performance", None)))
+                }
+                Err(e) => {
+                    logger::warn(&format!(
+                        "Failed to restore AC performance mode Performance: {e}"
+                    ));
+                    Err(e)
+                }
             }
-        },
-        "Performance" => match set_state_inner("Performance", false) {
-            Ok(()) => {
-                logger::info(&format!(
-                    "Applied AC performance mode Performance (force={force_apply}, prev_hw={hw_now:?})"
-                ));
-                return Some(("Performance", None));
-            }
-            Err(e) => {
-                logger::warn(&format!(
-                    "Failed to restore AC performance mode Performance: {e}"
-                ));
-            }
-        },
-        _ => {}
+        }
+        _ => Ok(None),
     }
-    None
 }
 
 /// Synchronizes BIOS performance mode on AC/DC transitions without forgetting AC preference.
 pub fn handle_power_source_change(plugged_in: bool) -> Option<(&'static str, Option<u8>)> {
+    if win32::get_power_state().plugged_in != plugged_in {
+        logger::info(&format!(
+            "Ignoring stale performance power source hint (hint={plugged_in})"
+        ));
+        return None;
+    }
     note_power_transition(plugged_in);
     if plugged_in {
-        restore_ac_preference_if_needed()
+        restore_ac_preference_with_retries(false, 3, 450)
     } else {
         // On battery: EC drops to Smart; sync live readout only so Performance.AcMode stays intact.
         let _ = sync_from_bios();
@@ -564,5 +715,42 @@ mod tests {
         ));
         assert!(!is_recent_ephemeral_mode_match(None, "Hunter", base));
         assert!(!is_recent_ephemeral_mode_write(""));
+    }
+
+    #[test]
+    fn evaluates_bios_readback_confirmation_and_retry() {
+        assert_eq!(
+            evaluate_bios_readback(Some("Hunter"), "Hunter"),
+            BiosVerifyOutcome::Confirmed
+        );
+        assert_eq!(
+            evaluate_bios_readback(Some("hunter"), "Hunter"),
+            BiosVerifyOutcome::Confirmed
+        );
+        assert_eq!(
+            evaluate_bios_readback(None, "Hunter"),
+            BiosVerifyOutcome::Confirmed
+        );
+        assert_eq!(
+            evaluate_bios_readback(Some("Smart"), "Hunter"),
+            BiosVerifyOutcome::MismatchRetry
+        );
+        assert_eq!(
+            evaluate_bios_readback(Some("Performance"), "Smart"),
+            BiosVerifyOutcome::MismatchRetry
+        );
+    }
+
+    #[test]
+    fn retries_ac_restore_only_on_error_before_last_attempt() {
+        assert!(!should_continue_restore_retry(&Ok(None), 0, 3));
+        assert!(!should_continue_restore_retry(
+            &Ok(Some(("Hunter", Some(3)))),
+            0,
+            3
+        ));
+        assert!(should_continue_restore_retry(&Err("busy".into()), 0, 3));
+        assert!(should_continue_restore_retry(&Err("busy".into()), 1, 3));
+        assert!(!should_continue_restore_retry(&Err("busy".into()), 2, 3));
     }
 }
